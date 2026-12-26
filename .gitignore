@@ -1,0 +1,6 @@
+# Generated and local-only artifacts
+/tmp/
+output/
+docs/**/*.html
+docs/**/*.pdf
+docs/**/*.mp4

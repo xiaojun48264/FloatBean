@@ -1,0 +1,15 @@
+[package]
+name = "fb-ui-check"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fb-core-check = { path = "../core" }
+rune.workspace = true
+
+[[bin]]
+name = "fb-link-check"
+path = "src/main.rs"
+test = false
+bench = false

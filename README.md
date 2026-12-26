@@ -1,0 +1,21 @@
+# 浮豆 FloatBean
+
+一款以桌面灵动岛为入口的效率工具箱。抬眼看状态，框选即翻译。
+
+## 阅读与评审
+
+| 需要解决的问题 | 从这里开始 |
+| --- | --- |
+| 软件如何划分进程、组件与依赖 | [架构交互版](docs/architecture/FloatBean-Architecture.html) 第 01 至 05 章。选择工作区成员可查看变更影响。 |
+| 界面、动效和设备读数如何实现 | [架构设计正文](docs/architecture/FloatBean-Architecture.md) 第 06 至 17 章。交互版第 06 章可按帧号对照原片。 |
+| 如何加快日常编译、控制回归 | [编译实测与回归方案](docs/architecture/FloatBean-Architecture.html#s18) 第 18 至 23 章、[验证工程与复测指南](docs/architecture/verification/README.md)。 |
+| 如何开展产品验收 | [26 项验收矩阵](docs/architecture/verification/regression-matrix.csv)可在表格软件中填写。原始用例在[产品设计文档](docs/FloatBean.md)第 18、19 章。 |
+| 如何打印或批注 | [架构评审稿 27 页](output/pdf/FloatBean-Architecture.pdf) · [产品设计稿 22 页](output/pdf/FloatBean.pdf) |
+
+请将交付包完整解压，使用本地浏览器打开 HTML。正文、图表与动效支持离线阅读。附件使用相对路径，外部技术参考需联网。运行验证项目首次需要获取锁定依赖。
+
+## 基线与实施范围
+
+[产品交互版](docs/FloatBean.html)收录原始设计与动效。已有视觉以[定位简报](docs/reference/浮豆FloatBean-产品定位.pdf)、[动效原片](docs/reference/浮豆FloatBean-灵动岛动效.mp4)和独立 [SVG](assets/brand/FloatBean.svg)、[PNG](assets/brand/FloatBean.png)、[ICO](assets/brand/FloatBean.ico) 为准。
+
+架构评审稿 v1.0 采用 Rust 和 [Rune](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)，首轮目标暂定 Windows 11 x64。[实测记录](docs/architecture/verification/results/tests.txt)和[计时汇总](docs/architecture/verification/results/summary.csv)只覆盖独立验证工程。客户端和安装包尚未实现，实机验收待执行。
