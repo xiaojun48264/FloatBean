@@ -63,7 +63,11 @@ try {
     if ($Offline) { $metadataArgs += '--offline' }
     $raw = @(& cargo @metadataArgs 2>&1)
     if ($LASTEXITCODE -ne 0) { throw (($raw -join [Environment]::NewLine) + "`n无法解析锁定依赖") }
-    $meta = ConvertFrom-Json -InputObject ($raw -join [Environment]::NewLine) -Depth 100
+    $metadataText = $raw -join [Environment]::NewLine
+    $jsonStart = $metadataText.IndexOf('{')
+    $jsonEnd = $metadataText.LastIndexOf('}')
+    if ($jsonStart -lt 0 -or $jsonEnd -lt $jsonStart) { throw 'cargo metadata 未返回 JSON' }
+    $meta = ConvertFrom-Json -InputObject $metadataText.Substring($jsonStart, $jsonEnd - $jsonStart + 1) -Depth 100
     $packages = @($meta.packages)
     $script:byId = @{}
     $script:nodeById = @{}
