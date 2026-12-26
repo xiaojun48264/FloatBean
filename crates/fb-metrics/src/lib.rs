@@ -233,36 +233,64 @@ impl MetricHistory {
         self.series.retain(|key, _| key.device != device);
     }
 
-    fn snapshot_at(&self, at: MonoTime, device_filter: Option<DeviceIdentity>) -> MetricsSnapshot {
+    fn snapshot_at(
+        &self,
+        at: MonoTime,
+        device_filter: Option<DeviceIdentity>,
+        gap_after_ms: u64,
+    ) -> MetricsSnapshot {
         let cutoff = if at.as_millis() >= HISTORY_WINDOW_MS {
             Some(at.as_millis() - HISTORY_WINDOW_MS)
         } else {
             None
         };
-        let series = self
-            .series
-            .iter()
-            .filter(|(key, _)| device_filter.is_none_or(|device| key.device == device))
-            .filter_map(|(key, points)| {
-                let points = points
-                    .iter()
-                    .filter(|point| {
-                        cutoff.is_none_or(|cutoff| point.at.as_millis() > cutoff)
-                            && point.at.as_millis() <= at.as_millis()
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if points.is_empty() {
-                    None
-                } else {
-                    Some(MetricSeriesSnapshot {
-                        device: key.device,
-                        metric: key.metric,
-                        points,
-                    })
-                }
-            })
-            .collect();
+        let series =
+            self.series
+                .iter()
+                .filter(|(key, _)| device_filter.is_none_or(|device| key.device == device))
+                .filter_map(|(key, points)| {
+                    let latest = points
+                        .iter()
+                        .rev()
+                        .find(|point| point.at.as_millis() <= at.as_millis());
+                    let mut points = points
+                        .iter()
+                        .filter(|point| {
+                            cutoff.is_none_or(|cutoff| point.at.as_millis() > cutoff)
+                                && point.at.as_millis() <= at.as_millis()
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let stale = latest
+                        .is_some_and(|point| at.saturating_duration_since(point.at) > gap_after_ms);
+                    if stale {
+                        points.push(MetricPoint::new(
+                            at,
+                            None,
+                            SampleQuality::Gap,
+                            points.last().map(MetricPoint::unit).unwrap_or_else(|| {
+                                match key.metric {
+                                    MetricKind::CpuTotal
+                                    | MetricKind::CpuLogical(_)
+                                    | MetricKind::MemoryFraction => MetricUnit::Fraction,
+                                    MetricKind::MemoryUsed
+                                    | MetricKind::MemoryAvailable
+                                    | MetricKind::MemoryTotal => MetricUnit::Bytes,
+                                }
+                            }),
+                        ));
+                    }
+                    if points.is_empty() {
+                        None
+                    } else {
+                        Some(MetricSeriesSnapshot {
+                            device: key.device,
+                            metric: key.metric,
+                            points,
+                        })
+                    }
+                })
+                .collect();
         MetricsSnapshot { at, series }
     }
 }
@@ -625,15 +653,21 @@ impl<C: MonotonicClock> MetricsCollector<C> {
     }
 
     pub fn snapshot_at(&self, at: MonoTime) -> MetricsSnapshot {
-        self.history.snapshot_at(at, None)
+        self.history
+            .snapshot_at(at, None, self.interval_ms.saturating_mul(2))
     }
 
     pub fn snapshot_for(&self, device: DeviceIdentity) -> MetricsSnapshot {
-        self.history.snapshot_at(self.current_time(), Some(device))
+        self.history.snapshot_at(
+            self.current_time(),
+            Some(device),
+            self.interval_ms.saturating_mul(2),
+        )
     }
 
     pub fn snapshot_for_at(&self, device: DeviceIdentity, at: MonoTime) -> MetricsSnapshot {
-        self.history.snapshot_at(at, Some(device))
+        self.history
+            .snapshot_at(at, Some(device), self.interval_ms.saturating_mul(2))
     }
 
     fn prepare_device(&mut self, device: DeviceIdentity) {
@@ -954,5 +988,30 @@ mod tests {
                 .as_millis(),
             10_000
         );
+    }
+}
+
+#[cfg(test)]
+mod snapshot_gap_regression {
+    use super::*;
+    use fb_core::{DeviceGeneration, MemoryCounterSnapshot, TestClock};
+
+    #[test]
+    fn snapshot_marks_unseen_device_gap_after_two_intervals() {
+        let clock = TestClock::new(0);
+        let mut collector = MetricsCollector::with_interval(clock.clone(), 1_000);
+        let first = DeviceIdentity::memory(1, DeviceGeneration::new(1));
+        let second = DeviceIdentity::memory(2, DeviceGeneration::new(1));
+        collector.sample_memory(first, MemoryCounterSnapshot::new(100, 50));
+        collector.sample_memory(second, MemoryCounterSnapshot::new(100, 60));
+        clock.set(3_001);
+        let snapshot = collector.snapshot_at(MonoTime::from_millis(3_001));
+        let latest = snapshot
+            .points(second, MetricKind::MemoryUsed)
+            .last()
+            .expect("stale device remains visible in snapshot");
+        assert_eq!(latest.at(), MonoTime::from_millis(3_001));
+        assert_eq!(latest.value(), None);
+        assert_eq!(latest.quality(), SampleQuality::Gap);
     }
 }
