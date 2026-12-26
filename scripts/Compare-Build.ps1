@@ -162,6 +162,8 @@ try {
     Write-Error $_
 } finally {
     if (-not $ReportPath) { $ReportPath = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Sample), '.q6.json') }
+    $reportParent = Split-Path -Parent ([IO.Path]::GetFullPath($ReportPath))
+    if ($reportParent) { New-Item -ItemType Directory -Force -Path $reportParent | Out-Null }
     $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encoding utf8
     Write-Output "Q6 report $ReportPath"
 }

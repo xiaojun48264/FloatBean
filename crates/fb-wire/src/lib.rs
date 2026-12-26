@@ -16,6 +16,9 @@ pub enum MessageType {
     CancelAck = 7,
 }
 
+/// Alias used by callers that refer to the routed field as a frame type.
+pub type FrameType = MessageType;
+
 impl MessageType {
     const fn from_u8(value: u8) -> Option<Self> {
         match value {
@@ -79,6 +82,27 @@ impl FrameHeader {
             revision,
             job,
         }
+    }
+
+    /// Compatibility spelling for the routed constructor.
+    pub const fn new_routed(
+        message_type: MessageType,
+        flags: u8,
+        payload_len: u32,
+        epoch: u32,
+        session: u64,
+        revision: u64,
+        job: u64,
+    ) -> Self {
+        Self::routed(
+            message_type,
+            flags,
+            payload_len,
+            epoch,
+            session,
+            revision,
+            job,
+        )
     }
 
     pub fn encode(self) -> [u8; HEADER_LEN] {
