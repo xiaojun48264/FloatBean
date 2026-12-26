@@ -381,6 +381,15 @@ impl RevisionSet {
     }
     pub fn mark_export(&mut self, revision: Revision) -> bool {
         if self.translation_input == Some(revision) && revision == self.input {
+            if self.export_input != Some(revision) {
+                let next_counter = revision.next();
+                if self.export_counter < next_counter {
+                    self.export_counter = next_counter;
+                }
+                self.export = Some(revision);
+                self.export_input = Some(revision);
+                return true;
+            }
             if self.translation == Some(revision) && self.export_counter < revision {
                 self.export_counter = revision;
             }
@@ -393,10 +402,10 @@ impl RevisionSet {
         }
     }
     pub fn translation_is_current(&self, revision: Revision) -> bool {
-        self.translation_input == Some(revision) && revision == self.input
+        self.translation == Some(revision) && self.translation_input == Some(self.input)
     }
     pub fn export_is_current(&self, revision: Revision) -> bool {
-        self.export_input == Some(revision) && revision == self.input
+        self.export == Some(revision) && self.export_input == Some(self.input)
     }
 }
 

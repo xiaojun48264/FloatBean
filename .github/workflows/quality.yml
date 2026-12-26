@@ -58,6 +58,24 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1 -ReportDirectory ./artifacts/build-gate
 
+      - name: Production Q6 build gate (configured baseline)
+        if: ${{ vars.FLOATBEAN_Q6_BASELINE != '' }}
+        shell: pwsh
+        env:
+          FLOATBEAN_Q6_BASELINE: ${{ vars.FLOATBEAN_Q6_BASELINE }}
+          FLOATBEAN_Q6_SAMPLE: ${{ vars.FLOATBEAN_Q6_SAMPLE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sample = $env:FLOATBEAN_Q6_SAMPLE
+          if ([string]::IsNullOrWhiteSpace($sample)) {
+            $sampleDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts/q6-production'
+            pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope Full -Rounds 5 -OutputDirectory $sampleDirectory
+            $sample = Join-Path $sampleDirectory 'samples.csv'
+          }
+          if (-not (Test-Path -LiteralPath $env:FLOATBEAN_Q6_BASELINE -PathType Leaf)) { throw "Configured Q6 baseline does not exist: $env:FLOATBEAN_Q6_BASELINE" }
+          if (-not (Test-Path -LiteralPath $sample -PathType Leaf)) { throw "Configured Q6 sample does not exist: $sample" }
+          pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline $env:FLOATBEAN_Q6_BASELINE -Sample $sample -FailOnSlowdown -ReportPath ./artifacts/q6-production/q6-report.json
+
       - name: Verification build comparison checks
         shell: pwsh
         run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1

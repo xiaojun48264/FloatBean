@@ -15,9 +15,11 @@ $timed = @('warm_core_test','edit_core_test','warm_check','warm_dev','warm_works
 $single = @('cold_core_test','cold_check','cold_dev','tests_after_dev','restore_ui','restored_tests')
 $affectedTimed = @('warm_affected')
 $affectedSingle = @('cold_affected')
+$languageTimed = @('warm_language_binary')
+$languageSingle = @('language_binary')
 $slowdownAllowsRune = @('cold_check','cold_dev','cold_affected','cold_release')
-$known = $timed + $single + $affectedTimed + $affectedSingle + @('cold_release')
-$phaseColumns = @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms','cache_hit','affected_packages')
+$known = $timed + $single + $affectedTimed + $affectedSingle + $languageTimed + $languageSingle + @('cold_release')
+$phaseColumns = @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms','cache_hit','phase_status','affected_packages')
 $report = [ordered]@{
     format = 1
     threshold_ms = $thresholdMs
@@ -61,7 +63,9 @@ function Read-FloatBeanStamp {
         throw "计时元数据不完整或工具链不符合 Rust 1.99.1 MSVC 基线 $metadataPath"
     }
     if ($stamp.format -eq 2 -and ([string]$stamp.scope -notin @('Core','UI','Windows','Language','Full') -or
-        [string]::IsNullOrWhiteSpace([string]$stamp.cache_key) -or @($stamp.affected_packages).Count -eq 0)) {
+        [string]::IsNullOrWhiteSpace([string]$stamp.cache_key) -or @($stamp.scope_packages).Count -eq 0 -or
+        @($stamp.affected_packages).Count -eq 0 -or
+        $stamp.build_input_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or @($stamp.input_files).Count -eq 0)) {
         throw "分阶段计时元数据缺少范围、缓存键或受影响包 $metadataPath"
     }
     return $stamp
@@ -72,16 +76,40 @@ function Assert-SameStamp {
     if ($Expected.format -eq 2) {
         $expectedPackages = @($Expected.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
         $actualPackages = @($Actual.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
-        $sameExtendedStamp = [string]$Expected.cache_key -ceq [string]$Actual.cache_key -and (($expectedPackages -join ',') -ceq ($actualPackages -join ','))
+        $expectedScopePackages = @($Expected.scope_packages | ForEach-Object { [string]$_ } | Sort-Object)
+        $actualScopePackages = @($Actual.scope_packages | ForEach-Object { [string]$_ } | Sort-Object)
+        $sameExtendedStamp = [string]$Expected.scope -ceq [string]$Actual.scope -and
+            [string]$Expected.cache_key -ceq [string]$Actual.cache_key -and
+            (($expectedPackages -join ',') -ceq ($actualPackages -join ',')) -and
+            (($expectedScopePackages -join ',') -ceq ($actualScopePackages -join ','))
     }
     if ($Expected.format -ne $Actual.format -or $Expected.preset -cne $Actual.preset -or
         $Expected.jobs -ne $Actual.jobs -or $Expected.rounds -ne $Actual.rounds -or
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
         [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
+        ($Expected.format -eq 2 -and [string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256) -or
         ($Expected.format -eq 2 -and -not $sameExtendedStamp)) {
         throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
     }
+}
+function Read-PhaseStatus {
+    param([object]$Row, [string]$Scenario)
+    $raw = [string]$Row.phase_status
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw "缺少分阶段状态 $Scenario" }
+    $status = @{}
+    foreach ($entry in ($raw -split ';')) {
+        $parts = $entry -split '=', 2
+        if ($parts.Count -ne 2 -or $parts[0] -notin @('compile','link','queue','test','cache_restore') -or
+            $parts[1] -notmatch '^(measured|invalid:.+)$') {
+            throw "无效分阶段状态 $Scenario"
+        }
+        $status[$parts[0]] = $parts[1]
+    }
+    foreach ($name in @('compile','link','queue','test','cache_restore')) {
+        if (-not $status.ContainsKey($name)) { throw "缺少分阶段状态 $name $Scenario" }
+    }
+    return $status
 }
 function Read-FloatBeanRows {
     param([string]$Path, [object]$Stamp)
@@ -97,19 +125,20 @@ function Read-FloatBeanRows {
             'Windows' { $requiredSingle = @('cold_check','cold_dev','tests_after_dev'); $requiredTimed = @('warm_check','warm_dev','warm_workspace_test') }
             default { }
         }
+        $requiredSingle += 'cold_affected'
+        $requiredTimed += 'warm_affected'
     }
     if (@($rows | Where-Object scenario -eq 'cold_release').Count -gt 1) { throw "发布构建样本重复 $Path" }
     foreach ($scene in $requiredSingle) {
         if (@($rows | Where-Object scenario -eq $scene).Count -ne 1) { throw "缺少或重复 $scene" }
     }
-    foreach ($scene in ($requiredTimed + $affectedTimed)) {
+    foreach ($scene in $requiredTimed) {
         $trials = @($rows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.trial } | Sort-Object)
-        if ($trials.Count -eq 0) { continue }
         if (($trials -join ',') -ne ((1..$Stamp.rounds) -join ',')) { throw "试次与元数据不一致 $scene" }
     }
     foreach ($row in $rows) {
         if ($row.scenario -cnotin $known -or $row.trial -notmatch '^[1-9][0-9]*$' -or
-            ($row.scenario -notin ($timed + $affectedTimed) -and $row.trial -ne '1')) { throw "未知场景或无效序号 $($row.scenario)" }
+            ($row.scenario -notin ($timed + $affectedTimed + $languageTimed) -and $row.trial -ne '1')) { throw "未知场景或无效序号 $($row.scenario)" }
         if ($row.command -notmatch '^cargo .+ -j [1-9][0-9]*$' -or [int]$row.jobs -ne $Stamp.jobs -or
             $row.command -notmatch (' -j ' + $row.jobs + '$')) { throw "命令或并行度不一致 $($row.scenario)" }
         if ($row.exit -ne '0' -or $row.units -notmatch '^\d+$' -or $row.rune_units -notmatch '^\d+$' -or
@@ -125,10 +154,21 @@ function Read-FloatBeanRows {
             foreach ($column in $phaseColumns) {
                 if ($column -notin $names) { throw "缺少分阶段计时列 $column $($row.scenario)" }
             }
-            foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
-                if ($row.$column -notmatch '^\d+(\.\d+)?$' -or [double]$row.$column -lt 0) {
+            $phaseStatus = Read-PhaseStatus $row $row.scenario
+            $phaseNames = @{ compile_ms='compile'; link_ms='link'; queue_ms='queue'; test_ms='test'; cache_restore_ms='cache_restore' }
+            foreach ($column in $phaseNames.Keys) {
+                $value = [string]$row.$column
+                $name = $phaseNames[$column]
+                if ($value -match '^invalid:.+') {
+                    if ($phaseStatus[$name] -notmatch '^invalid:') { throw "无效分阶段状态 $($row.scenario)" }
+                    continue
+                }
+                if ($value -notmatch '^\d+(\.\d+)?$' -or [double]$value -lt 0 -or $phaseStatus[$name] -ne 'measured') {
                     $label = switch ($column) { 'compile_ms' { '编译阶段' } 'link_ms' { '链接阶段' } 'queue_ms' { '排队阶段' } 'test_ms' { '测试阶段' } default { '缓存恢复阶段' } }
                     throw "无效${label}计时 $($row.scenario)"
+                }
+                if ($column -eq 'compile_ms' -and $units -gt 0 -and [double]$value -le 0) {
+                    throw "无效编译阶段计时 $($row.scenario)"
                 }
             }
             if ($row.cache_hit -notin @('0','1')) { throw "无效缓存命中标记 $($row.scenario)" }
@@ -140,7 +180,7 @@ function Read-FloatBeanRows {
             }
         }
     }
-    foreach ($scene in ($timed + $affectedTimed)) {
+    foreach ($scene in ($timed + $affectedTimed + $languageTimed)) {
         $sceneRows = @($rows | Where-Object scenario -eq $scene)
         if ($sceneRows.Count -eq 0) { continue }
         $command = [string]$sceneRows[0].command
@@ -172,6 +212,11 @@ function Get-FloatBeanMedian {
     $m = [int][math]::Floor($numbers.Count / 2)
     if ($numbers.Count % 2 -eq 1) { return $numbers[$m] }
     return ($numbers[$m - 1] + $numbers[$m]) / 2
+}
+function Get-FloatBeanPhaseMedian {
+    param([object[]]$Rows, [string]$Column)
+    if (@($Rows | Where-Object { [string]$_.$Column -match '^invalid:' }).Count -gt 0) { return $null }
+    return Get-FloatBeanMedian @($Rows | ForEach-Object { [pscustomobject]@{ wall_ms = $_.$Column } })
 }
 try {
     if ($reportPathWasExplicit) {
@@ -227,8 +272,8 @@ try {
             $baseMetricSummary = [ordered]@{}
             $sampleMetricSummary = [ordered]@{}
             foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
-                $baseMetricSummary[$column] = Get-FloatBeanMedian @($baseRows | Where-Object scenario -eq $scene | ForEach-Object { [pscustomobject]@{ wall_ms = $_.$column } })
-                $sampleMetricSummary[$column] = Get-FloatBeanMedian @($sampleRows | Where-Object scenario -eq $scene | ForEach-Object { [pscustomobject]@{ wall_ms = $_.$column } })
+                $baseMetricSummary[$column] = Get-FloatBeanPhaseMedian @($baseRows | Where-Object scenario -eq $scene) $column
+                $sampleMetricSummary[$column] = Get-FloatBeanPhaseMedian @($sampleRows | Where-Object scenario -eq $scene) $column
             }
             $baseMetricSummary['cache_hit'] = @($baseRows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.cache_hit } | Sort-Object | Select-Object -Last 1)
             $sampleMetricSummary['cache_hit'] = @($sampleRows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.cache_hit } | Sort-Object | Select-Object -Last 1)
