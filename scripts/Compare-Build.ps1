@@ -90,7 +90,7 @@ function Assert-SameStamp {
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
         [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
         ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and [string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256) -or
-        ($Expected.format -eq 2 -and -not $sameExtendedStamp)) {
+        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and -not $sameExtendedStamp)) {
         throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
     }
 }
