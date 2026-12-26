@@ -53,12 +53,14 @@ fn same_input_old_translation_and_export_tokens_are_stale_after_each_bump() {
     let input = versions.input();
     versions.mark_translation(input);
     let translation_before = versions.translation().unwrap();
-    versions.mark_export(input);
+    assert!(versions.mark_export(translation_before));
     let export_before = versions.export().unwrap();
 
     let translation_after = versions.bump_translation().unwrap();
     assert!(!versions.translation_is_current(translation_before));
     assert!(versions.translation_is_current(translation_after));
+
+    assert!(!versions.mark_export(translation_before));
 
     let export_after = versions.bump_export().unwrap();
     assert!(!versions.export_is_current(export_before));

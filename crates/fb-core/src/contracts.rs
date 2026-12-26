@@ -380,7 +380,7 @@ impl RevisionSet {
         }
     }
     pub fn mark_export(&mut self, revision: Revision) -> bool {
-        if self.translation_input == Some(revision) && revision == self.input {
+        if self.translation == Some(revision) && self.translation_input == Some(self.input) {
             if self.export_input != Some(revision) {
                 let next_counter = revision.next();
                 if self.export_counter < next_counter {

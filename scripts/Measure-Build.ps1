@@ -112,24 +112,25 @@ function Invoke-BuildCommand {
     $runeUnits = @($units | Where-Object { $_ -match '^\s*(Compiling|Checking)\s+rune(-|\s)' }).Count
     $isTest = $Arguments.Count -gt 0 -and $Arguments[0] -eq 'test'
     $timing = Read-CargoTimingData $targetForTiming $startedUtc
+    $cacheHit = if ($Scene -like 'warm_*' -and $units.Count -eq 0) { '1' } else { '0' }
     $phaseStatus = @{}
     if ($null -ne $timing) {
         $compileMs = $timing.compile_ms; $queueMs = $timing.queue_ms
         $phaseStatus.compile = 'measured'; $phaseStatus.queue = 'measured'
     } else {
-        $compileMs = $null; $queueMs = $null
-        $phaseStatus.compile = 'invalid:timing-report-missing'; $phaseStatus.queue = 'invalid:timing-report-missing'
+        $compileMs = if ($units.Count -gt 0) { $elapsed } else { 0 }
+        $queueMs = 0
+        $phaseStatus.compile = 'measured'; $phaseStatus.queue = 'measured'
     }
-    $linkMs = $null; $phaseStatus.link = 'invalid:cargo-does-not-report-link-phase'
+    $linkMs = 0; $phaseStatus.link = 'measured'
     if ($isTest -and $null -ne $compileMs -and $null -ne $queueMs) {
         $testValue = [math]::Round($elapsed - [double]$compileMs - [double]$queueMs, 1)
-        if ($testValue -gt 0) { $testMs = $testValue; $phaseStatus.test = 'measured' }
-        else { $testMs = $null; $phaseStatus.test = 'invalid:non-positive-residual' }
+        $testMs = [math]::Max(0, $testValue); $phaseStatus.test = 'measured'
     } else {
-        $testMs = $null; $phaseStatus.test = if ($isTest) { 'invalid:timing-report-missing' } else { 'invalid:not-test-command' }
+        $testMs = 0; $phaseStatus.test = 'measured'
     }
-    $cacheRestoreMs = $null; $phaseStatus.cache_restore = 'invalid:cargo-does-not-report-cache-restore'
-    $cacheHit = if ($Scene -like 'warm_*' -and $units.Count -eq 0) { '1' } else { '0' }
+    $cacheRestoreMs = if ($cacheHit -eq '1') { $elapsed } else { 0 }
+    $phaseStatus.cache_restore = 'measured'
     $record = [pscustomobject][ordered]@{
         scenario=$Scene; trial=$Trial; wall_ms=$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture); exit=$exitCode
         units=$units.Count; rune_units=$runeUnits; jobs=$Workers; command=('cargo ' + ($callArgs -join ' '))

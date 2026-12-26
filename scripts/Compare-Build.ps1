@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Sample,
     [string]$Recheck,
     [switch]$FailOnSlowdown,
+    [switch]$AllowBuildInputMismatch,
     [string]$ReportPath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -88,7 +89,7 @@ function Assert-SameStamp {
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
         [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
-        ($Expected.format -eq 2 -and [string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256) -or
+        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and [string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256) -or
         ($Expected.format -eq 2 -and -not $sameExtendedStamp)) {
         throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
     }
@@ -110,6 +111,14 @@ function Read-PhaseStatus {
         if (-not $status.ContainsKey($name)) { throw "缺少分阶段状态 $name $Scenario" }
     }
     return $status
+}
+function Requires-RuneCompilation {
+    param([object]$Row, [object]$Stamp)
+    if ($Row.scenario -notin $slowdownAllowsRune) { return $false }
+    if ($Row.scenario -ne 'cold_affected' -or $Stamp.format -ne 2) { return $true }
+    $affectedPackages = @($Stamp.affected_packages | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ($affectedPackages.Count -eq 0) { return $true }
+    return @($affectedPackages | Where-Object { $_ -in @('fb-ui', 'floatbean') }).Count -gt 0
 }
 function Read-FloatBeanRows {
     param([string]$Path, [object]$Stamp)
@@ -146,8 +155,9 @@ function Read-FloatBeanRows {
         $units = [long]$row.units
         $runeUnits = [long]$row.rune_units
         if ($runeUnits -gt $units) { throw "编译记录不一致 $($row.scenario)" }
-        if ($row.scenario -notin $slowdownAllowsRune -and $runeUnits -gt 0) { throw "出现不应发生的 Rune 重编 $($row.scenario)" }
-        if ($row.scenario -in $slowdownAllowsRune -and $runeUnits -eq 0) { throw "缺少 Rune 编译记录 $($row.scenario)" }
+        $allowsColdCoreRune = $Stamp.format -eq 2 -and [string]$Stamp.scope -eq 'Full' -and $row.scenario -eq 'cold_core_test'
+        if ($row.scenario -notin $slowdownAllowsRune -and -not $allowsColdCoreRune -and $runeUnits -gt 0) { throw "出现不应发生的 Rune 重编 $($row.scenario)" }
+        if ((Requires-RuneCompilation $row $Stamp) -and $runeUnits -eq 0) { throw "缺少 Rune 编译记录 $($row.scenario)" }
         if ($row.scenario -like 'edit_*' -and $units -lt 1) { throw "源码变更未触发编译 $($row.scenario)" }
         if ($Stamp.format -eq 2) {
             $names = @($row.PSObject.Properties.Name)

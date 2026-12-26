@@ -336,24 +336,14 @@ impl<C: MonotonicClock> MetricsCollector<C> {
         self.paused = true;
         self.cpu_resume_gap = true;
         self.memory_resume_gap = true;
-        for value in self.cpu_rebaseline.values_mut() {
-            *value = true;
-        }
-        for value in self.memory_rebaseline.values_mut() {
-            *value = true;
-        }
+        self.mark_rebaseline_devices();
     }
 
     pub fn resume(&mut self) {
         self.paused = false;
         self.cpu_resume_gap = true;
         self.memory_resume_gap = true;
-        for value in self.cpu_rebaseline.values_mut() {
-            *value = true;
-        }
-        for value in self.memory_rebaseline.values_mut() {
-            *value = true;
-        }
+        self.mark_rebaseline_devices();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -667,6 +657,17 @@ impl<C: MonotonicClock> MetricsCollector<C> {
         }
     }
 
+    fn mark_rebaseline_devices(&mut self) {
+        let cpu_devices: Vec<_> = self.cpu_baselines.keys().copied().collect();
+        for device in cpu_devices {
+            self.cpu_rebaseline.insert(device, true);
+        }
+        let memory_devices: Vec<_> = self.memory_last_at.keys().copied().collect();
+        for device in memory_devices {
+            self.memory_rebaseline.insert(device, true);
+        }
+    }
+
     fn current_time(&self) -> MonoTime {
         let observed = self.clock.now();
         let previous = self.last_now.get();
@@ -848,6 +849,76 @@ mod tests {
             .unwrap();
         assert_eq!(latest.value(), None);
         assert_eq!(latest.quality(), SampleQuality::Gap);
+    }
+
+    #[test]
+    fn pause_resume_marks_every_existing_memory_device_as_gap() {
+        let clock = TestClock::new(0);
+        let mut collector = MetricsCollector::new(clock);
+        let first = memory_device(1);
+        let second = DeviceIdentity::memory(2, DeviceGeneration::new(1));
+        assert_eq!(
+            collector
+                .sample_memory(first, MemoryCounterSnapshot::new(100, 50))
+                .quality,
+            SampleQuality::Valid
+        );
+        assert_eq!(
+            collector
+                .sample_memory(second, MemoryCounterSnapshot::new(100, 60))
+                .quality,
+            SampleQuality::Valid
+        );
+
+        collector.pause();
+        collector.resume();
+        assert_eq!(
+            collector
+                .sample_memory(first, MemoryCounterSnapshot::new(100, 40))
+                .quality,
+            SampleQuality::Gap
+        );
+        assert_eq!(
+            collector
+                .sample_memory(second, MemoryCounterSnapshot::new(100, 50))
+                .quality,
+            SampleQuality::Gap
+        );
+    }
+
+    #[test]
+    fn pause_resume_marks_every_existing_cpu_device_as_gap() {
+        let clock = TestClock::new(0);
+        let mut collector = MetricsCollector::new(clock);
+        let first = cpu_device(1);
+        let second = DeviceIdentity::cpu(2, DeviceGeneration::new(1));
+        assert_eq!(
+            collector
+                .sample_cpu(first, eight_processors(100, 1))
+                .quality,
+            SampleQuality::Warmup
+        );
+        assert_eq!(
+            collector
+                .sample_cpu(second, eight_processors(100, 1))
+                .quality,
+            SampleQuality::Warmup
+        );
+
+        collector.pause();
+        collector.resume();
+        assert_eq!(
+            collector
+                .sample_cpu(first, eight_processors(200, 2))
+                .quality,
+            SampleQuality::Gap
+        );
+        assert_eq!(
+            collector
+                .sample_cpu(second, eight_processors(200, 2))
+                .quality,
+            SampleQuality::Gap
+        );
     }
 
     #[test]
