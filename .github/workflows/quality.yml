@@ -81,10 +81,15 @@ jobs:
               $phaseStatus = [string]$row.phase_status
               if ([string]::IsNullOrWhiteSpace($phaseStatus)) { throw "Q6 phase status is missing for $($row.scenario)" }
               if ($phaseStatus -cne $expectedPhaseStatus) { throw "Q6 phase status is not fully measured for $($row.scenario): $phaseStatus" }
+              $phaseReason = [string]$row.phase_reason
+              if ([string]::IsNullOrWhiteSpace($phaseReason)) { throw "Q6 phase reason is missing for $($row.scenario)" }
+              if ($phaseReason -notmatch '(^|;)link=(terminal_link|no_link_stage)(;|$)') { throw "Q6 link phase reason is missing for $($row.scenario): $phaseReason" }
               foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
                 $value = [string]$row.$column
                 if ($value -notmatch '^\d+(\.\d+)?$') { throw "Q6 phase data is missing or invalid for $($row.scenario): $column" }
               }
+              if ([double]$row.link_ms -eq 0 -and $phaseReason -notmatch '(^|;)link=no_link_stage(;|$)') { throw "Q6 zero link time lacks an explicit no-link reason for $($row.scenario)" }
+              if ([double]$row.link_ms -gt 0 -and $phaseReason -notmatch '(^|;)link=terminal_link(;|$)') { throw "Q6 positive link time lacks a terminal-link reason for $($row.scenario)" }
             }
           }
           pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline $baseline -Sample $sample -Recheck $recheck -AllowBuildInputMismatch -FailOnSlowdown -ReportPath ./artifacts/q6-production/q6-report.json
