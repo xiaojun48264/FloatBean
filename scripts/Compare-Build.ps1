@@ -79,6 +79,13 @@ function Read-FloatBeanRows {
         if ($row.scenario -in $slowdownAllowsRune -and $runeUnits -eq 0) { throw "缺少 Rune 编译记录 $($row.scenario)" }
         if ($row.scenario -like 'edit_*' -and $units -lt 1) { throw "源码变更未触发编译 $($row.scenario)" }
     }
+    foreach ($scene in $timed) {
+        $sceneRows = @($rows | Where-Object scenario -eq $scene)
+        $command = [string]$sceneRows[0].command
+        if (@($sceneRows | Where-Object { [string]$_.command -cne $command }).Count -gt 0) {
+            throw "同一场景的命令身份不一致 $scene"
+        }
+    }
     return $rows
 }
 function Assert-SameCommands {
