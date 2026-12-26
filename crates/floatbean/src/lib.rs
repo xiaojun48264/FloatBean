@@ -6,6 +6,15 @@
 
 use fb_core::CoreIdentity;
 
+// Keep the desktop shell seam available from the executable crate. Production startup can
+// replace these in-memory adapters with Rune/Windows implementations without changing callers.
+pub use fb_ui::{
+    CleanupAdapter, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceLease,
+    InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray,
+    ShellAction, ShellLifecycle, ShellState, Shortcut, ShortcutAction, ShortcutBindings,
+    ShortcutModifiers, ShortcutParseError, ShortcutRegistrar, TrayAction, TrayAdapter,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Runtime {
     pub identity: CoreIdentity,
