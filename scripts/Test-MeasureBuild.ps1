@@ -21,11 +21,15 @@ if not "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" echo Compiling rune v0.0.0
 if not "%FLOATBEAN_FAKE_TIMING%"=="1" goto done
 if not exist "%CARGO_TARGET_DIR%\cargo-timings" mkdir "%CARGO_TARGET_DIR%\cargo-timings"
 if "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" goto empty_units
+if "%FLOATBEAN_FAKE_TEST_UNITS%"=="1" goto test_units
 if "%FLOATBEAN_FAKE_NO_LINK%"=="1" goto no_link
 >"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]},{"i":1,"name":"floatbean","mode":"link","target":" (bin)","start":0.001,"duration":0.001,"sections":[]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":1,"waiting":1,"inactive":0},{"t":0.002,"active":0,"waiting":0,"inactive":0}];
 goto done
 :empty_units
 >"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = []; const CONCURRENCY_DATA = [];
+goto done
+:test_units
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (test)","start":0,"duration":0.001,"sections":null},{"i":1,"name":"fb-core","mode":"compile","target":" (lib)","start":0.001,"duration":0.001,"sections":null}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.002,"active":0,"waiting":0,"inactive":0}];
 goto done
 :no_link
 >"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":0,"waiting":0,"inactive":0}];
@@ -95,6 +99,17 @@ exit /b 0
         }
     }
     Write-Output 'PASS no-link phases are measured zero with an explicit reason'
+    $testUnitsOutput = Join-Path $case 'test-units-output'
+    $env:FLOATBEAN_FAKE_TEST_UNITS = '1'
+    & pwsh -NoProfile -File $measure -Scope Core -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $testUnitsOutput -ChangedPath 'crates/fb-core/src/lib.rs' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Measure-Build failed while collecting the test-unit null-sections fixture' }
+    $testUnitRows = @(Import-Csv -LiteralPath (Join-Path $testUnitsOutput 'samples.csv'))
+    foreach ($row in $testUnitRows) {
+        if ([string]$row.link_ms -ne '0' -or [string]$row.phase_reason -notmatch '(^|;)link=no_link_stage(;|$)') {
+            throw "test-unit null-sections output misclassified compiler work as link for $($row.scenario)"
+        }
+    }
+    Write-Output 'PASS test units with null sections remain compile work'
     $emptyOutput = Join-Path $case 'empty-units-output'
     $env:FLOATBEAN_FAKE_EMPTY_UNITS = '1'
     & pwsh -NoProfile -File $measure -Scope Language -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $emptyOutput -ChangedPath 'crates/fb-language/src/main.rs' 2>&1 | Out-Null
@@ -112,6 +127,7 @@ exit /b 0
     $env:PATH = $oldPath
     Remove-Item Env:FLOATBEAN_FAKE_TIMING -ErrorAction SilentlyContinue
     Remove-Item Env:FLOATBEAN_FAKE_NO_LINK -ErrorAction SilentlyContinue
+    Remove-Item Env:FLOATBEAN_FAKE_TEST_UNITS -ErrorAction SilentlyContinue
     Remove-Item Env:FLOATBEAN_FAKE_EMPTY_UNITS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
 }

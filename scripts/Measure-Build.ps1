@@ -101,9 +101,10 @@ function Read-CargoTimingData {
         if ($end -gt $criticalPathSeconds) { $criticalPathSeconds = $end }
         $target = [string]$unit.target
         $mode = [string]$unit.mode
-        $sectionsMissing = ($unit.PSObject.Properties.Name -contains 'sections' -and $null -eq $unit.sections)
+        # Cargo test and library units can legitimately omit timing sections.
+        # Their null sections do not identify a terminal linker phase. Link
+        # work requires explicit mode or target evidence for a linkable artifact.
         $isLink = $mode -match '(?i)(^|[-_])link($|[-_])' -or
-            ($sectionsMissing -and -not [string]::IsNullOrWhiteSpace($target)) -or
             $target -match '(?i)(\((bin|cdylib|dylib|staticlib|proc-macro)(\s|\))|"(bin|cdylib|dylib|staticlib|proc-macro)")'
         if ($isLink) {
             $linkSeconds += $duration
