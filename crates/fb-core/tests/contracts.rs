@@ -270,3 +270,26 @@ fn error_codes_distinguish_failure_modes() {
         assert!(codes[index + 1..].iter().all(|other| other != code));
     }
 }
+
+#[test]
+fn export_token_currentness_tracks_export_token_and_input_lineage() {
+    let mut versions = RevisionSet::new(Revision::new(0));
+    let input = versions.input();
+    assert!(versions.mark_translation(input));
+    assert_eq!(versions.bump_translation(), Some(Revision::new(1)));
+    let translation = versions.translation().unwrap();
+    assert!(versions.mark_export(translation));
+    let old_export = versions.export().unwrap();
+    assert!(versions.export_token_is_current(old_export));
+    assert!(versions.export_is_current(input));
+
+    let current_export = versions.bump_export().unwrap();
+    assert_ne!(current_export, old_export);
+    assert!(!versions.export_token_is_current(old_export));
+    assert!(versions.export_token_is_current(current_export));
+    assert!(versions.export_is_current(input));
+
+    versions.bump_input();
+    assert!(!versions.export_token_is_current(current_export));
+    assert!(!versions.export_is_current(input));
+}

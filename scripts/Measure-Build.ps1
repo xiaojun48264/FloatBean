@@ -122,17 +122,15 @@ function Invoke-BuildCommand {
         $queueMs = $null
         $phaseStatus.compile = 'invalid:timing_unavailable'; $phaseStatus.queue = 'invalid:timing_unavailable'
     }
-    $linkMs = if ($null -ne $timing) { 0 } else { $null }
-    $phaseStatus.link = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
-    if ($isTest -and $null -ne $compileMs -and $null -ne $queueMs) {
-        $testValue = [math]::Round($elapsed - [double]$compileMs - [double]$queueMs, 1)
-        $testMs = [math]::Max(0, $testValue); $phaseStatus.test = 'measured'
-    } else {
-        $testMs = if ($null -ne $timing) { 0 } else { $null }
-        $phaseStatus.test = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
-    }
-    $cacheRestoreMs = if ($null -ne $timing) { if ($cacheHit -eq '1') { $elapsed } else { 0 } } else { $null }
-    $phaseStatus.cache_restore = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
+    # Cargo timing exposes compile and queue durations only. Link, test, and cache restore
+    # durations have no independent source here, so they must remain explicitly invalid rather
+    # than being represented by fabricated zeroes or an elapsed-time residual.
+    $linkMs = $null
+    $phaseStatus.link = 'invalid:timing_unavailable'
+    $testMs = $null
+    $phaseStatus.test = 'invalid:timing_unavailable'
+    $cacheRestoreMs = $null
+    $phaseStatus.cache_restore = 'invalid:timing_unavailable'
     $record = [pscustomobject][ordered]@{
         scenario=$Scene; trial=$Trial; wall_ms=$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture); exit=$exitCode
         units=$units.Count; rune_units=$runeUnits; jobs=$Workers; command=('cargo ' + ($callArgs -join ' '))

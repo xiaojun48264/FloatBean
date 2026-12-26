@@ -407,6 +407,15 @@ impl RevisionSet {
     pub fn export_is_current(&self, revision: Revision) -> bool {
         self.export.is_some() && self.export_input == Some(revision) && revision == self.input
     }
+    /// Reports whether an export token still belongs to the current input and translation.
+    ///
+    /// `export_is_current` remains input-oriented for compatibility with existing callers.
+    pub fn export_token_is_current(&self, export_token: Revision) -> bool {
+        self.export == Some(export_token)
+            && self.export_input == Some(self.input)
+            && self.translation.is_some()
+            && self.translation_input == Some(self.input)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -71,6 +71,22 @@ function New-MetricCase {
         $copy
     })
     $rows = @($rows) + $coldAffected
+    $languageRows = @($rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 5 | ForEach-Object {
+        $copy = [pscustomobject]@{}
+        foreach ($property in $_.PSObject.Properties) { $copy | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+        $copy.scenario = 'warm_language_binary'
+        $copy
+    })
+    $languageSingle = @($rows | Where-Object scenario -eq 'cold_check' | Select-Object -First 1 | ForEach-Object {
+        $copy = [pscustomobject]@{}
+        foreach ($property in $_.PSObject.Properties) { $copy | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+        $copy.scenario = 'language_binary'
+        $copy.trial = '1'
+        $copy.units = '0'
+        $copy.rune_units = '0'
+        $copy
+    })
+    $rows = @($rows) + $languageRows + $languageSingle
     if ($Mutate) { & $Mutate $rows }
     $csv = Join-Path $case "$Name.csv"
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
@@ -118,6 +134,17 @@ try {
     $metricReport = Join-Path $case 'metrics-valid-report.json'
     & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
+    $languageSlow = New-MetricCase 'language-slow' { param($rows)
+        foreach ($row in @($rows | Where-Object scenario -eq 'warm_language_binary')) {
+            $row.wall_ms = ([double]$row.wall_ms + 500).ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+    }
+    $languageSlowReport = Join-Path $persistentReports 'language-slow-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $languageSlow -Recheck $metricCase -FailOnSlowdown -ReportPath $languageSlowReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Language 首轮超线、复测恢复时错误阻断' }
+    $languageSlowData = Get-Content -LiteralPath $languageSlowReport -Raw | ConvertFrom-Json
+    if (@($languageSlowData.scenarios | Where-Object scenario -eq 'warm_language_binary').Count -ne 1) { throw 'Language 热场景未进入 Q6 报告' }
+    Write-Output 'PASS Language scope comparison scene'
 
     Assert-MetricFailure 'all-phase-metrics-invalid' (New-MetricCase 'all-phase-metrics-invalid' { param($rows)
         foreach ($row in $rows) {

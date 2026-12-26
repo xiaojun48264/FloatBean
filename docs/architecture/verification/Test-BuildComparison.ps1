@@ -40,6 +40,18 @@ foreach($name in @('empty','miss','exit','unused','rune','zero','slow','jobs','r
 Confirm-FloatBeanRefusal 'wrong preset' "$results/subset-j3.csv" '特性'
 Confirm-FloatBeanRefusal 'wrong jobs' "$results/repeat-j8.csv" '并行度'
 
+# Format 2 production comparison must retain the Language hot scenario in the Full scope.
+$productionJudge = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../scripts/Compare-Build.ps1'))
+$productionBaseline = Join-Path $results 'production-baseline.csv'
+$productionReport = Join-Path $caseRoot 'production-language-report.json'
+@(& $productionJudge -Baseline $productionBaseline -Sample $productionBaseline -ReportPath $productionReport 2>&1) | Out-Null
+$productionData = Get-Content -LiteralPath $productionReport -Raw | ConvertFrom-Json
+if (-not $productionData.passed) { throw "生产格式 2 基线比较失败: $($productionData.error)" }
+if (@($productionData.scenarios | Where-Object scenario -eq 'warm_language_binary').Count -ne 1) {
+    throw '生产格式 2 比较未包含 Language 热场景'
+}
+Write-Output 'PASS production Language comparison scene'
+
 } finally {
     if ([IO.Path]::GetFileName($caseRoot) -match '^FloatBean-guard-[0-9a-f]{32}$' -and
         [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($caseRoot)) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)) {

@@ -130,9 +130,10 @@ function Read-FloatBeanRows {
     if ($Stamp.format -eq 2) {
         switch ([string]$Stamp.scope) {
             'Core' { $requiredSingle = @('cold_core_test'); $requiredTimed = @('warm_core_test','edit_core_test') }
-            'Language' { $requiredSingle = @(); $requiredTimed = @() }
+            'Language' { $requiredSingle = @('language_binary'); $requiredTimed = @('warm_language_binary') }
             'UI' { $requiredSingle = @('cold_check','cold_dev','tests_after_dev'); $requiredTimed = @('warm_check','warm_dev','warm_workspace_test','edit_ui_dev') }
             'Windows' { $requiredSingle = @('cold_check','cold_dev','tests_after_dev'); $requiredTimed = @('warm_check','warm_dev','warm_workspace_test') }
+            'Full' { $requiredSingle += 'language_binary'; $requiredTimed += 'warm_language_binary' }
             default { }
         }
         $requiredSingle += 'cold_affected'
@@ -261,9 +262,10 @@ try {
     if ($baseStamp.format -eq 2) {
         switch ([string]$baseStamp.scope) {
             'Core' { $compareScenes = @('warm_core_test','edit_core_test') }
-            'Language' { $compareScenes = @() }
+            'Language' { $compareScenes = @('warm_language_binary') }
             'UI' { $compareScenes = @('warm_check','warm_dev','warm_workspace_test','edit_ui_dev') }
             'Windows' { $compareScenes = @('warm_check','warm_dev','warm_workspace_test') }
+            'Full' { $compareScenes = @('warm_core_test','edit_core_test','warm_check','warm_dev','warm_workspace_test','edit_ui_dev','edit_core_dev','warm_language_binary') }
             default { }
         }
     }
