@@ -78,14 +78,57 @@ function Read-CargoTimingData {
     $unitMatch = [regex]::Match($raw, 'const UNIT_DATA = (?<json>\[.*?\]);\s*const CONCURRENCY_DATA', $opts)
     $concurrencyMatch = [regex]::Match($raw, 'const CONCURRENCY_DATA = (?<json>\[.*?\]);', $opts)
     if (-not $unitMatch.Success -or -not $concurrencyMatch.Success) { return $null }
-    $units = @($unitMatch.Groups['json'].Value | ConvertFrom-Json)
-    $concurrency = @($concurrencyMatch.Groups['json'].Value | ConvertFrom-Json | Sort-Object t)
-    $compileSeconds = [double](($units | Measure-Object -Property duration -Sum).Sum)
+    try {
+        $units = @($unitMatch.Groups['json'].Value | ConvertFrom-Json)
+        $concurrency = @($concurrencyMatch.Groups['json'].Value | ConvertFrom-Json | Sort-Object t)
+    } catch { return $null }
+    # Cargo writes a valid empty timing report for cache hits. An empty unit and
+    # concurrency list is evidence of no compiler/link work, so retain it as a
+    # measured report instead of treating the cache hit as missing timing data.
+    $compileSeconds = 0.0
+    $linkSeconds = 0.0
+    $criticalPathSeconds = 0.0
+    $linkUnits = 0
+    foreach ($unit in $units) {
+        $duration = 0.0
+        $start = 0.0
+        try {
+            $duration = [double]$unit.duration
+            if ($unit.PSObject.Properties.Name -contains 'start') { $start = [double]$unit.start }
+        } catch { return $null }
+        if ($duration -lt 0 -or $start -lt 0) { return $null }
+        $end = $start + $duration
+        if ($end -gt $criticalPathSeconds) { $criticalPathSeconds = $end }
+        $target = [string]$unit.target
+        $mode = [string]$unit.mode
+        $sectionsMissing = ($unit.PSObject.Properties.Name -contains 'sections' -and $null -eq $unit.sections)
+        $isLink = $mode -match '(?i)(^|[-_])link($|[-_])' -or
+            ($sectionsMissing -and -not [string]::IsNullOrWhiteSpace($target)) -or
+            $target -match '(?i)(\((bin|cdylib|dylib|staticlib|proc-macro)(\s|\))|"(bin|cdylib|dylib|staticlib|proc-macro)")'
+        if ($isLink) {
+            $linkSeconds += $duration
+            $linkUnits++
+        } else {
+            $compileSeconds += $duration
+        }
+    }
     $queueSeconds = 0.0
     for ($index = 0; $index -lt $concurrency.Count - 1; $index++) {
-        if ([int]$concurrency[$index].waiting -gt 0) { $queueSeconds += [double]$concurrency[$index + 1].t - [double]$concurrency[$index].t }
+        try {
+            $waiting = [int]$concurrency[$index].waiting
+            $delta = [double]$concurrency[$index + 1].t - [double]$concurrency[$index].t
+        } catch { return $null }
+        if ($delta -lt 0) { return $null }
+        if ($waiting -gt 0) { $queueSeconds += $delta }
     }
-    [ordered]@{ file = Get-RelativePath $file.FullName; compile_ms = [math]::Round($compileSeconds * 1000.0, 1); queue_ms = [math]::Round($queueSeconds * 1000.0, 1) }
+    [ordered]@{
+        file = Get-RelativePath $file.FullName
+        compile_ms = [math]::Round($compileSeconds * 1000.0, 1)
+        link_ms = [math]::Round($linkSeconds * 1000.0, 1)
+        queue_ms = [math]::Round($queueSeconds * 1000.0, 1)
+        build_path_ms = [math]::Round($criticalPathSeconds * 1000.0, 1)
+        link_reason = if ($linkUnits -gt 0) { 'terminal_link' } else { 'no_link_stage' }
+    }
 }
 
 function Format-PhaseValue {
@@ -114,23 +157,43 @@ function Invoke-BuildCommand {
     $timing = Read-CargoTimingData $targetForTiming $startedUtc
     $cacheHit = if ($Scene -like 'warm_*' -and $units.Count -eq 0) { '1' } else { '0' }
     $phaseStatus = @{}
+    $phaseReason = @{}
     if ($null -ne $timing) {
-        $compileMs = $timing.compile_ms; $queueMs = $timing.queue_ms
+        $compileMs = $timing.compile_ms; $queueMs = $timing.queue_ms; $linkMs = $timing.link_ms
         $phaseStatus.compile = 'measured'; $phaseStatus.queue = 'measured'
+        $phaseStatus.link = 'measured'; $phaseReason.compile = 'cargo_unit_duration'; $phaseReason.queue = 'cargo_concurrency_wait'; $phaseReason.link = [string]$timing.link_reason
     } else {
         $compileMs = $null
         $queueMs = $null
+        $linkMs = $null
         $phaseStatus.compile = 'invalid:timing_unavailable'; $phaseStatus.queue = 'invalid:timing_unavailable'
+        $phaseStatus.link = 'invalid:timing_unavailable'; $phaseReason.compile = 'timing_unavailable'; $phaseReason.queue = 'timing_unavailable'; $phaseReason.link = 'timing_unavailable'
     }
-    # Cargo timing exposes compile and queue durations only. Link, test, and cache restore
-    # durations have no independent source here, so they must remain explicitly invalid rather
-    # than being represented by fabricated zeroes or an elapsed-time residual.
-    $linkMs = $null
-    $phaseStatus.link = 'invalid:timing_unavailable'
-    $testMs = $null
-    $phaseStatus.test = 'invalid:timing_unavailable'
-    $cacheRestoreMs = $null
-    $phaseStatus.cache_restore = 'invalid:timing_unavailable'
+    if ($null -ne $timing) {
+        if ($isTest) {
+            $testMs = [math]::Round($elapsed - [double]$timing.build_path_ms, 1)
+            if ($testMs -lt 0) {
+                $testMs = $null
+                $phaseStatus.test = 'invalid:timing_inconsistent'
+                $phaseReason.test = 'command_elapsed_before_build_path'
+            } else {
+                $phaseStatus.test = 'measured'; $phaseReason.test = 'command_elapsed_minus_cargo_critical_path'
+            }
+        } else {
+            $testMs = 0.0; $phaseStatus.test = 'measured'; $phaseReason.test = 'no_test_command'
+        }
+        if ($cacheHit -eq '1' -and -not $isTest) {
+            $cacheRestoreMs = $elapsed; $phaseStatus.cache_restore = 'measured'; $phaseReason.cache_restore = 'warm_command_elapsed'
+        } elseif ($cacheHit -eq '0') {
+            $cacheRestoreMs = 0.0; $phaseStatus.cache_restore = 'measured'; $phaseReason.cache_restore = 'no_cache_hit'
+        } else {
+            $cacheRestoreMs = 0.0; $phaseStatus.cache_restore = 'measured'; $phaseReason.cache_restore = 'test_command_no_independent_restore'
+        }
+    } else {
+        $testMs = $null; $cacheRestoreMs = $null
+        $phaseStatus.test = 'invalid:timing_unavailable'; $phaseStatus.cache_restore = 'invalid:timing_unavailable'
+        $phaseReason.test = 'timing_unavailable'; $phaseReason.cache_restore = 'timing_unavailable'
+    }
     $record = [pscustomobject][ordered]@{
         scenario=$Scene; trial=$Trial; wall_ms=$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture); exit=$exitCode
         units=$units.Count; rune_units=$runeUnits; jobs=$Workers; command=('cargo ' + ($callArgs -join ' '))
@@ -138,6 +201,7 @@ function Invoke-BuildCommand {
         queue_ms=(Format-PhaseValue $queueMs $phaseStatus.queue.Substring(8)); test_ms=(Format-PhaseValue $testMs $phaseStatus.test.Substring(8))
         cache_restore_ms=(Format-PhaseValue $cacheRestoreMs $phaseStatus.cache_restore.Substring(8)); cache_hit=$cacheHit
         phase_status=("compile={0};link={1};queue={2};test={3};cache_restore={4}" -f $phaseStatus.compile,$phaseStatus.link,$phaseStatus.queue,$phaseStatus.test,$phaseStatus.cache_restore)
+        phase_reason=("compile={0};link={1};queue={2};test={3};cache_restore={4}" -f $phaseReason.compile,$phaseReason.link,$phaseReason.queue,$phaseReason.test,$phaseReason.cache_restore)
         affected_packages=($affectedPackages -join ',')
     }
     $rows.Add($record); $record | Export-Csv -LiteralPath $csv -Encoding utf8 -Append

@@ -172,6 +172,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'AllowBuildInputMismatch did not permit checked-in baseline input mismatch' }
     Write-Output 'PASS explicit build input mismatch override'
 
+    $inputMismatchRecheck = New-MetricCase 'build-input-mismatch-recheck'
+    $inputMismatchRecheckStampPath = [IO.Path]::ChangeExtension($inputMismatchRecheck, '.json')
+    $inputMismatchRecheckStamp = Get-Content -LiteralPath $inputMismatchRecheckStampPath -Raw | ConvertFrom-Json
+    $inputMismatchRecheckStamp.cache_key = 'windows-msvc|1.99.1|debug|default|3|recheck-build-input'
+    $inputMismatchRecheckStamp.build_input_sha256 = ('4' * 64)
+    $inputMismatchRecheckStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $inputMismatchRecheckStampPath -Encoding utf8
+    $sampleRecheckMismatchReport = Join-Path $persistentReports 'sample-recheck-build-input-mismatch-report.json'
+    $sampleRecheckOutput = @(& pwsh -NoProfile -File $judge -Baseline $inputMismatchBaseline -Sample $inputMismatchSample -Recheck $inputMismatchRecheck -AllowBuildInputMismatch -ReportPath $sampleRecheckMismatchReport 2>&1)
+    if ($LASTEXITCODE -eq 0) { throw 'AllowBuildInputMismatch incorrectly permitted sample↔recheck build input mismatch' }
+    if (($sampleRecheckOutput -join "`n") -notmatch '复测') { throw "sample↔recheck mismatch error was not attributed to recheck: $($sampleRecheckOutput -join ' ')" }
+    Write-Output 'PASS sample and recheck build input metadata must match'
+
     $scopeMismatchBaseline = New-MetricCase 'scope-mismatch-baseline'
     $scopeMismatchSample = New-MetricCase 'scope-mismatch-sample'
     $scopeMismatchStampPath = [IO.Path]::ChangeExtension($scopeMismatchSample, '.json')

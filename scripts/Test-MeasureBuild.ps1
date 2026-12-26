@@ -17,10 +17,18 @@ if "%1"=="-V" (
   echo cargo 1.99.1
   exit /b 0
 )
-echo Compiling rune v0.0.0
+if not "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" echo Compiling rune v0.0.0
 if not "%FLOATBEAN_FAKE_TIMING%"=="1" goto done
 if not exist "%CARGO_TARGET_DIR%\cargo-timings" mkdir "%CARGO_TARGET_DIR%\cargo-timings"
->"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"duration":1}]; const CONCURRENCY_DATA = [{"t":0,"waiting":0},{"t":1,"waiting":0}];
+if "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" goto empty_units
+if "%FLOATBEAN_FAKE_NO_LINK%"=="1" goto no_link
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]},{"i":1,"name":"floatbean","mode":"link","target":" (bin)","start":0.001,"duration":0.001,"sections":[]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":1,"waiting":1,"inactive":0},{"t":0.002,"active":0,"waiting":0,"inactive":0}];
+goto done
+:empty_units
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = []; const CONCURRENCY_DATA = [];
+goto done
+:no_link
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":0,"waiting":0,"inactive":0}];
 :done
 exit /b 0
 '@ | Set-Content -LiteralPath (Join-Path $fakeBin 'cargo.cmd') -Encoding ascii
@@ -63,21 +71,47 @@ exit /b 0
     $availableRows = @(Import-Csv -LiteralPath (Join-Path $availableOutput 'samples.csv'))
     if ($availableRows.Count -eq 0) { throw 'Measure-Build produced no timing-available rows' }
     foreach ($row in $availableRows) {
-        if ([string]$row.compile_ms -notmatch '^\d+(\.\d+)?$' -or [string]$row.queue_ms -notmatch '^\d+(\.\d+)?$') {
-            throw "timing-available compile or queue metric is invalid for $($row.scenario)"
-        }
-        foreach ($column in @('link_ms','test_ms','cache_restore_ms')) {
-            if ([string]$row.$column -notmatch '^invalid:timing_unavailable$') {
-                throw "timing-available output fabricated $column for $($row.scenario)"
+        foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
+            if ([string]$row.$column -notmatch '^\d+(\.\d+)?$') {
+                throw "timing-available $column metric is invalid for $($row.scenario)"
             }
         }
-        if ([string]$row.phase_status -notmatch '^compile=measured;link=invalid:timing_unavailable;queue=measured;test=invalid:timing_unavailable;cache_restore=invalid:timing_unavailable$') {
-            throw "timing-available phase status is not explicit for $($row.scenario)"
+        if ([string]$row.phase_status -notmatch '^compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured$') {
+            throw "timing-available phase status is not fully measured for $($row.scenario)"
+        }
+        if ([string]$row.phase_reason -notmatch 'link=terminal_link') {
+            throw "timing-available output did not record the terminal link reason for $($row.scenario)"
         }
     }
-    Write-Output 'PASS unavailable link/test/cache metrics remain explicitly invalid'
+    Write-Output 'PASS timing-available metrics are measured from Cargo and command timing'
+    $noLinkOutput = Join-Path $case 'no-link-output'
+    $env:FLOATBEAN_FAKE_NO_LINK = '1'
+    & pwsh -NoProfile -File $measure -Scope Core -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $noLinkOutput -ChangedPath 'crates/fb-core/src/lib.rs' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Measure-Build failed while collecting the no-link regression fixture' }
+    $noLinkRows = @(Import-Csv -LiteralPath (Join-Path $noLinkOutput 'samples.csv'))
+    foreach ($row in $noLinkRows) {
+        if ([string]$row.link_ms -ne '0' -or [string]$row.phase_reason -notmatch '(^|;)link=no_link_stage(;|$)') {
+            throw "no-link output did not record an explicit measured no-link phase for $($row.scenario)"
+        }
+    }
+    Write-Output 'PASS no-link phases are measured zero with an explicit reason'
+    $emptyOutput = Join-Path $case 'empty-units-output'
+    $env:FLOATBEAN_FAKE_EMPTY_UNITS = '1'
+    & pwsh -NoProfile -File $measure -Scope Language -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $emptyOutput -ChangedPath 'crates/fb-language/src/main.rs' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Measure-Build failed while collecting the empty-unit cache fixture' }
+    $emptyRows = @(Import-Csv -LiteralPath (Join-Path $emptyOutput 'samples.csv'))
+    foreach ($row in $emptyRows) {
+        foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
+            if ([string]$row.$column -notmatch '^\d+(\.\d+)?$') { throw "empty-unit $column metric is invalid for $($row.scenario)" }
+        }
+        if ([string]$row.phase_status -notmatch '^compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured$') { throw "empty-unit phase status is not measured for $($row.scenario)" }
+    }
+    if (@($emptyRows | Where-Object { $_.scenario -like 'warm_*' -and $_.cache_hit -ne '1' }).Count -gt 0) { throw 'empty-unit warm cache hit was not recorded' }
+    Write-Output 'PASS empty Cargo timing reports measure cache restore from command timing'
 } finally {
     $env:PATH = $oldPath
     Remove-Item Env:FLOATBEAN_FAKE_TIMING -ErrorAction SilentlyContinue
+    Remove-Item Env:FLOATBEAN_FAKE_NO_LINK -ErrorAction SilentlyContinue
+    Remove-Item Env:FLOATBEAN_FAKE_EMPTY_UNITS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
 }

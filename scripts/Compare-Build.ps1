@@ -72,7 +72,7 @@ function Read-FloatBeanStamp {
     return $stamp
 }
 function Assert-SameStamp {
-    param([object]$Expected, [object]$Actual, [string]$Label)
+    param([object]$Expected, [object]$Actual, [string]$Label, [switch]$StrictBuildInput)
     $sameStrictFormat2Stamp = $true
     if ($Expected.format -eq 2) {
         $expectedPackages = @($Expected.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
@@ -89,7 +89,7 @@ function Assert-SameStamp {
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
         [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
         ($Expected.format -eq 2 -and -not $sameStrictFormat2Stamp) -or
-        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and
+        ($Expected.format -eq 2 -and ($StrictBuildInput -or -not $AllowBuildInputMismatch) -and
             ([string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256 -or
              [string]$Expected.cache_key -cne [string]$Actual.cache_key))) {
         throw "$Label 的格式、并行度、轮次、范围、特性、清单、锁文件或工具链不一致"
@@ -256,6 +256,10 @@ try {
         $recheckStamp = Read-FloatBeanStamp $recheckPath
         $recheckRows = Read-FloatBeanRows $recheckPath $recheckStamp
         Assert-SameStamp $baseStamp $recheckStamp '复测'
+        # The baseline override is deliberately one-way. A recheck must replay the
+        # exact sample build input so a passing second round cannot come from a
+        # different scope, toolchain, cache or source tree.
+        Assert-SameStamp $sampleStamp $recheckStamp '复测' -StrictBuildInput
         Assert-SameCommands $baseRows $recheckRows '复测'
     }
     $compareScenes = @($timed)

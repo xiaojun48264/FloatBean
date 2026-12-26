@@ -77,7 +77,7 @@ pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 3 -Rounds 5 -DesktopSubset
 | `edit_ui_dev` | 交替替换外壳标题，重建链接样本 | 验证 UI 改动的编译影响 |
 | `tests_after_dev`、`restore_ui`、`restored_tests` | 开发构建后首次全测、还原 UI 后重建、还原规则后全测 | 确认基准源码恢复成功，不进入七组中位数判定 |
 
-`wall_ms` 从启动 Cargo 前计至命令返回，包括编译、必要的链接或测试执行。`units` 统计日志中以 Compiling 或 Checking 开始的记录，`rune_units` 只统计 Rune 包。两者不等于编译器调用次数。分阶段分析用 `--timings` 生成的报告，重叠运行的单元时间不能直接相加。
+`wall_ms` 从启动 Cargo 前计至命令返回，包括编译、必要的链接或测试执行。`units` 统计日志中以 Compiling 或 Checking 开始的记录，`rune_units` 只统计 Rune 包。两者不等于编译器调用次数。分阶段分析用 `--timings` 生成的报告，重叠运行的单元时间不能直接相加。`phase_reason` 记录每个阶段的数据来源。`link_ms=0` 只有在 `phase_reason` 明确写出 `link=no_link_stage` 时才表示该命令没有链接阶段。计时报告或命令计时缺失时，阶段保持 `invalid:*`，生产门会拒绝该样本。
 
 ## 4　判断变慢与排除误判
 
