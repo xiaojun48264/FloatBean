@@ -48,8 +48,8 @@ function Assert-SameStamp {
     if ($Expected.format -ne $Actual.format -or $Expected.preset -cne $Actual.preset -or
         $Expected.jobs -ne $Actual.jobs -or $Expected.rounds -ne $Actual.rounds -or
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
-        $Expected.lock_sha256 -cne $Actual.lock_sha256 -or
-        $Expected.manifest_sha256 -cne $Actual.manifest_sha256) {
+        [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
+        [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256) {
         throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
     }
 }
