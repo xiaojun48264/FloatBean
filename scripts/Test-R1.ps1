@@ -8,6 +8,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $report = [ordered]@{ layer = 'R1'; passed = $false; commands = @() }
+$runRoot = Join-Path ([IO.Path]::GetTempPath()) ('FloatBean-r1-' + [guid]::NewGuid().ToString('N'))
+$productionTarget = Join-Path $runRoot 'production-target'
+$verificationTarget = Join-Path $runRoot 'verification-target'
+$oldTarget = $env:CARGO_TARGET_DIR
+New-Item -ItemType Directory -Force -Path $productionTarget,$verificationTarget | Out-Null
 $oldColor = $env:CARGO_TERM_COLOR
 $env:CARGO_TERM_COLOR = 'never'
 function Invoke-R1Command {
@@ -24,9 +29,12 @@ function Invoke-R1Command {
     } finally { Pop-Location }
 }
 try {
-    Invoke-R1Command 'pwsh' @('-NoProfile','-File',(Join-Path $root 'scripts/Test-Architecture.ps1'),'-Scope','Full', '-Workers', "$Workers")
-    Invoke-R1Command 'cargo' @('test','-p','fb-ui','--lib','--locked','-j',"$Workers")
+    $env:CARGO_TARGET_DIR = $productionTarget
+    $architectureArgs = @('-NoProfile','-File',(Join-Path $root 'scripts/Test-Architecture.ps1'),'-Scope','Full', '-Workers', "$Workers")
+    if ($Offline) { $architectureArgs += '-Offline' }
+    Invoke-R1Command 'pwsh' $architectureArgs
     $verification = Join-Path $root 'docs/architecture/verification'
+    $env:CARGO_TARGET_DIR = $verificationTarget
     Invoke-R1Command 'pwsh' @('-NoProfile','-File',(Join-Path $verification 'Test-Architecture.ps1'),'-Scope','Full','-Workers',"$Workers") $verification
     $report.passed = $true
     Write-Output 'R1 Rune 回归通过'
@@ -35,8 +43,10 @@ try {
     Write-Error $_
     exit 1
 } finally {
+    $env:CARGO_TARGET_DIR = $oldTarget
     $env:CARGO_TERM_COLOR = $oldColor
     $parent = Split-Path -Parent $ReportPath
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
     $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encoding utf8
+    if (Test-Path -LiteralPath $runRoot) { Remove-Item -LiteralPath $runRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }

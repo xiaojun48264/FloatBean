@@ -70,8 +70,9 @@ try {
     foreach ($package in $packages) { $script:byId[[string]$package.id] = $package }
     foreach ($node in @($meta.resolve.nodes)) { $script:nodeById[[string]$node.id] = $node }
     $expected = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire','floatbean','fb-language')
-    $actual = @($packages | Where-Object { $_.name -in $expected } | ForEach-Object name | Sort-Object)
-    Add-ArchitectureCheck 'production-package-set' (($actual -join ',') -eq (($expected | Sort-Object) -join ',')) "生产包清单为 $($actual -join ',')"
+    $workspaceNames = @($meta.workspace_members | ForEach-Object { if ($byId.ContainsKey([string]$_)) { $byId[[string]$_].name } } | Sort-Object)
+    $expectedNames = @($expected | Sort-Object)
+    Add-ArchitectureCheck 'production-package-set' (($workspaceNames -join ',') -eq ($expectedNames -join ',')) "工作区成员为 $($workspaceNames -join ',')，期望 $($expectedNames -join ',')"
     Add-ArchitectureCheck 'edition-2024' (@($packages | Where-Object { $_.name -in $expected -and $_.edition -ne '2024' }).Count -eq 0) '生产包必须使用 Rust 2024'
 
     $nodes = @($meta.resolve.nodes)
@@ -99,9 +100,10 @@ try {
         $want = @($allow[$name] | Sort-Object)
         Add-ArchitectureCheck "direct-dependencies-$name" (($direct[$name] -join ',') -eq ($want -join ',')) "$name 直接依赖 $($direct[$name] -join ',')，期望 $($want -join ',')"
     }
-    $rune = @($packages | Where-Object name -eq 'rune')
+    $runePackages = @($packages | Where-Object { $_.name -eq 'rune' -or $_.name -like 'rune-*' })
+    $rune = @($runePackages | Where-Object name -eq 'rune')
     $expectedRune = 'git+https://github.com/anomalyco/rune?rev=fe9b5cfd5409a32d66958d3ecad4645197ae2c75#fe9b5cfd5409a32d66958d3ecad4645197ae2c75'
-    Add-ArchitectureCheck 'rune-revision' ($rune.Count -eq 1 -and $rune[0].source -ceq $expectedRune) 'Rune 必须固定在评审提交 fe9b5cfd5409a32d66958d3ecad4645197ae2c75'
+    Add-ArchitectureCheck 'rune-revision' ($runePackages.Count -gt 0 -and @($runePackages | Where-Object { $_.source -cne $expectedRune }).Count -eq 0) '所有 Rune 包必须固定在评审提交 fe9b5cfd5409a32d66958d3ecad4645197ae2c75'
 
     $forbiddenPattern = '^(rune|windows|windows-sys|winapi|ort|onnx|candle|tch|tensorflow|inference)'
     foreach ($name in @('fb-core','fb-metrics','fb-image','fb-wire','fb-language')) {
@@ -127,7 +129,11 @@ try {
         if ($Offline) { $languageArgs += '--offline' }
         & cargo @languageArgs
         if ($LASTEXITCODE -ne 0) { throw '语言入口链接失败' }
-        Add-ArchitectureCheck 'full-build' $true '两个生产入口均已链接'
+        $testArgs = @('test','--workspace','--locked','-j',"$Workers")
+        if ($Offline) { $testArgs += '--offline' }
+        & cargo @testArgs
+        if ($LASTEXITCODE -ne 0) { throw '生产工作区 cargo test 失败' }
+        Add-ArchitectureCheck 'full-build' $true '两个生产入口均已链接并完成全工作区测试'
     }
     $report.passed = $true
     Write-Output '生产工作区依赖方向检查通过'
