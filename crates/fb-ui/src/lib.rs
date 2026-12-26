@@ -32,3 +32,6 @@ mod tests {
         );
     }
 }
+
+mod shell;
+pub use shell::*;
