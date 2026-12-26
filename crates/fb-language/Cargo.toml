@@ -1,0 +1,12 @@
+[package]
+name = "fb-language"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fb-wire.workspace = true
+
+[[bin]]
+name = "fb-language"
+path = "src/main.rs"

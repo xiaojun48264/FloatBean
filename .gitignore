@@ -4,3 +4,7 @@ output/
 docs/**/*.html
 docs/**/*.pdf
 docs/**/*.mp4
+/target/
+/artifacts/
+/docs/architecture/verification/target/
+metadata-first.txt

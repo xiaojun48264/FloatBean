@@ -1,0 +1,145 @@
+#Requires -Version 7.2
+[CmdletBinding()]
+param(
+    [ValidateSet('Core','Full')][string]$Scope = 'Core',
+    [ValidateRange(1,64)][int]$Workers = 3,
+    [string]$ManifestPath = (Join-Path $PSScriptRoot '..' 'Cargo.toml'),
+    [string]$ReportPath = (Join-Path $PSScriptRoot '..' 'artifacts' 'architecture-report.json'),
+    [switch]$Offline
+)
+
+$ErrorActionPreference = 'Stop'
+$manifest = [IO.Path]::GetFullPath($ManifestPath)
+$root = Split-Path -Parent $manifest
+$report = [ordered]@{ scope = $Scope; manifest = $manifest; checks = @(); passed = $false }
+$oldColor = $env:CARGO_TERM_COLOR
+$env:CARGO_TERM_COLOR = 'never'
+
+function Add-ArchitectureCheck {
+    param([string]$Name, [bool]$Passed, [string]$Detail)
+    $script:report.checks += [ordered]@{ name = $Name; passed = $Passed; detail = $Detail }
+    if (-not $Passed) { throw $Detail }
+}
+function Invoke-Cargo {
+    param([string[]]$Arguments)
+    $args = @('--manifest-path', $manifest) + $Arguments
+    if ($Offline) { $args += '--offline' }
+    $text = @(& cargo @args 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw (($text -join [Environment]::NewLine) + "`nCargo command failed") }
+    return $text
+}
+function Get-NodeNames {
+    param([object]$Node)
+    @($Node.deps | ForEach-Object {
+        if ($_.pkg) { $byId[[string]$_.pkg].name }
+        elseif ($_.name) { [string]$_.name }
+    } | Where-Object { $_ })
+}
+function Get-ReachableNames {
+    param([string]$Name)
+    $seen = @{}
+    $queue = [Collections.Generic.Queue[string]]::new()
+    foreach ($dep in @($nodeByName[$Name].deps)) {
+        if ($dep.pkg) { $queue.Enqueue([string]$dep.pkg) }
+    }
+    while ($queue.Count -gt 0) {
+        $id = $queue.Dequeue()
+        if ($seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        if (-not $byId.ContainsKey($id)) { continue }
+        $package = $byId[$id]
+        $package.name
+        if ($nodeById.ContainsKey($id)) {
+            foreach ($dep in @($nodeById[$id].deps)) {
+                if ($dep.pkg) { $queue.Enqueue([string]$dep.pkg) }
+            }
+        }
+    }
+}
+
+try {
+    Push-Location $root
+    $metadataArgs = @('metadata','--format-version','1','--locked')
+    if ($Offline) { $metadataArgs += '--offline' }
+    $raw = @(& cargo @metadataArgs 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw (($raw -join [Environment]::NewLine) + "`n无法解析锁定依赖") }
+    $meta = ConvertFrom-Json -InputObject ($raw -join [Environment]::NewLine) -Depth 100
+    $packages = @($meta.packages)
+    $script:byId = @{}
+    $script:nodeById = @{}
+    foreach ($package in $packages) { $script:byId[[string]$package.id] = $package }
+    foreach ($node in @($meta.resolve.nodes)) { $script:nodeById[[string]$node.id] = $node }
+    $expected = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire','floatbean','fb-language')
+    $actual = @($packages | Where-Object { $_.name -in $expected } | ForEach-Object name | Sort-Object)
+    Add-ArchitectureCheck 'production-package-set' (($actual -join ',') -eq (($expected | Sort-Object) -join ',')) "生产包清单为 $($actual -join ',')"
+    Add-ArchitectureCheck 'edition-2024' (@($packages | Where-Object { $_.name -in $expected -and $_.edition -ne '2024' }).Count -eq 0) '生产包必须使用 Rust 2024'
+
+    $nodes = @($meta.resolve.nodes)
+    $nodeByName = @{}
+    foreach ($name in $expected) {
+        $package = @($packages | Where-Object name -eq $name)
+        if ($package.Count -ne 1) { throw "缺少或重复生产包 $name" }
+        $node = @($nodes | Where-Object id -eq $package[0].id)
+        if ($node.Count -ne 1) { throw "缺少依赖节点 $name" }
+        $nodeByName[$name] = $node[0]
+    }
+    $direct = @{}
+    foreach ($name in $expected) { $direct[$name] = @(Get-NodeNames $nodeByName[$name] | Sort-Object -Unique) }
+    $allow = @{
+        'fb-core' = @()
+        'fb-metrics' = @('fb-core')
+        'fb-image' = @('fb-core')
+        'fb-win' = @('fb-core')
+        'fb-ui' = @('fb-core','rune')
+        'fb-wire' = @()
+        'floatbean' = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire')
+        'fb-language' = @('fb-wire')
+    }
+    foreach ($name in $expected) {
+        $want = @($allow[$name] | Sort-Object)
+        Add-ArchitectureCheck "direct-dependencies-$name" (($direct[$name] -join ',') -eq ($want -join ',')) "$name 直接依赖 $($direct[$name] -join ',')，期望 $($want -join ',')"
+    }
+    $rune = @($packages | Where-Object name -eq 'rune')
+    $expectedRune = 'git+https://github.com/anomalyco/rune?rev=fe9b5cfd5409a32d66958d3ecad4645197ae2c75#fe9b5cfd5409a32d66958d3ecad4645197ae2c75'
+    Add-ArchitectureCheck 'rune-revision' ($rune.Count -eq 1 -and $rune[0].source -ceq $expectedRune) 'Rune 必须固定在评审提交 fe9b5cfd5409a32d66958d3ecad4645197ae2c75'
+
+    $forbiddenPattern = '^(rune|windows|windows-sys|winapi|ort|onnx|candle|tch|tensorflow|inference)'
+    foreach ($name in @('fb-core','fb-metrics','fb-image','fb-wire','fb-language')) {
+        Add-ArchitectureCheck "forbidden-dependencies-$name" (@($direct[$name] | Where-Object { $_ -match $forbiddenPattern }).Count -eq 0) "$name 不得依赖 Rune、Windows 绑定或推理库"
+    }
+    foreach ($name in @('fb-core','fb-metrics','fb-image','fb-wire','fb-language')) {
+        $reachable = @(Get-ReachableNames $name)
+        Add-ArchitectureCheck "transitive-forbidden-dependencies-$name" (@($reachable | Where-Object { $_ -match $forbiddenPattern }).Count -eq 0) "$name 的传递依赖不得包含 Rune、Windows 绑定或推理库"
+    }
+    Add-ArchitectureCheck 'language-boundary' (@($direct['fb-language'] | Where-Object { $_ -in @('fb-ui','fb-metrics','fb-image','fb-win') }).Count -eq 0) '语言进程不得依赖 UI、监控或取景'
+    Add-ArchitectureCheck 'wire-boundary' (@($direct['fb-wire'] | Where-Object { $_ -ne $null }).Count -eq 0) 'fb-wire 必须保持独立协议边界'
+
+    if ($Scope -eq 'Full') {
+        $checkArgs = @('check','--workspace','--all-targets','--locked','-j',"$Workers")
+        if ($Offline) { $checkArgs += '--offline' }
+        & cargo @checkArgs
+        if ($LASTEXITCODE -ne 0) { throw '生产工作区 cargo check 失败' }
+        $buildArgs = @('build','-p','floatbean','--bin','floatbean','--locked','-j',"$Workers")
+        if ($Offline) { $buildArgs += '--offline' }
+        & cargo @buildArgs
+        if ($LASTEXITCODE -ne 0) { throw '桌面入口链接失败' }
+        $languageArgs = @('build','-p','fb-language','--bin','fb-language','--locked','-j',"$Workers")
+        if ($Offline) { $languageArgs += '--offline' }
+        & cargo @languageArgs
+        if ($LASTEXITCODE -ne 0) { throw '语言入口链接失败' }
+        Add-ArchitectureCheck 'full-build' $true '两个生产入口均已链接'
+    }
+    $report.passed = $true
+    Write-Output '生产工作区依赖方向检查通过'
+} catch {
+    $report.error = $_.Exception.Message
+    Write-Error $_
+    exit 1
+} finally {
+    Pop-Location -ErrorAction SilentlyContinue
+    $env:CARGO_TERM_COLOR = $oldColor
+    $parent = Split-Path -Parent $ReportPath
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encoding utf8
+}
+if (-not $report.passed) { exit 1 }
