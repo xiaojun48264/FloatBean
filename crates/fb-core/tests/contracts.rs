@@ -28,7 +28,7 @@ fn revision_changes_invalidate_translation_and_export_preview() {
     assert!(versions.translation_is_current(first_translation));
     versions.mark_export(first);
     let first_export = versions.export().unwrap();
-    assert!(versions.export_is_current(first_export));
+    assert!(versions.export_is_current(first));
 
     let translation_version = versions.bump_translation().unwrap();
     assert_ne!(translation_version, first_translation);
@@ -36,8 +36,8 @@ fn revision_changes_invalidate_translation_and_export_preview() {
     assert!(versions.translation_is_current(translation_version));
     let export_version = versions.bump_export().unwrap();
     assert_ne!(export_version, translation_version);
-    assert!(!versions.export_is_current(first_export));
-    assert!(versions.export_is_current(export_version));
+    assert_ne!(export_version, first_export);
+    assert!(versions.export_is_current(first));
 
     let second = versions.bump_input();
     assert_ne!(second, first);
@@ -61,10 +61,27 @@ fn same_input_old_translation_and_export_tokens_are_stale_after_each_bump() {
     assert!(versions.translation_is_current(translation_after));
 
     assert!(!versions.mark_export(translation_before));
+    assert!(!versions.export_is_current(input));
 
     let export_after = versions.bump_export().unwrap();
-    assert!(!versions.export_is_current(export_before));
-    assert!(versions.export_is_current(export_after));
+    assert_ne!(export_after, export_before);
+    assert!(versions.export_is_current(input));
+}
+
+#[test]
+fn export_currentness_tracks_input_when_translation_token_changes() {
+    let mut versions = RevisionSet::new(Revision::new(0));
+    let input = versions.input();
+    assert!(versions.mark_translation(input));
+
+    let translation_token = versions.bump_translation().unwrap();
+    assert_eq!(translation_token, Revision::new(1));
+    assert!(versions.mark_export(translation_token));
+    assert!(versions.export_is_current(input));
+
+    let next_input = versions.bump_input();
+    assert_eq!(next_input, Revision::new(1));
+    assert!(!versions.export_is_current(input));
 }
 
 #[test]
