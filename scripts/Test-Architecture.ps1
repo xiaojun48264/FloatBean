@@ -4,11 +4,20 @@ param(
     [ValidateSet('Core','Full')][string]$Scope = 'Core',
     [ValidateRange(1,64)][int]$Workers = 3,
     [string]$ManifestPath = (Join-Path $PSScriptRoot '..' 'Cargo.toml'),
-    [string]$ReportPath = (Join-Path $PSScriptRoot '..' 'artifacts' 'architecture-report.json'),
+    [string]$ReportPath = '',
     [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
+$reportPathWasExplicit = $PSBoundParameters.ContainsKey('ReportPath')
+if (-not $ReportPath) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
+    $ReportPath = Join-Path $PSScriptRoot '..' 'artifacts' ("architecture-report-$stamp-$([guid]::NewGuid().ToString('N')).json")
+}
+$ReportPath = [IO.Path]::GetFullPath($ReportPath)
+if ($reportPathWasExplicit -and (Test-Path -LiteralPath $ReportPath)) {
+    throw "ReportPath already exists and will not be overwritten: $ReportPath"
+}
 $manifest = [IO.Path]::GetFullPath($ManifestPath)
 $root = Split-Path -Parent $manifest
 $report = [ordered]@{ scope = $Scope; manifest = $manifest; checks = @(); passed = $false }
@@ -149,7 +158,11 @@ try {
     Pop-Location -ErrorAction SilentlyContinue
     $env:CARGO_TERM_COLOR = $oldColor
     $parent = Split-Path -Parent $ReportPath
-    New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encoding utf8
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    if (Test-Path -LiteralPath $ReportPath) {
+        throw "ReportPath already exists and will not be overwritten: $ReportPath"
+    }
+    $json = $report | ConvertTo-Json -Depth 20
+    [IO.File]::WriteAllText($ReportPath, $json, [Text.UTF8Encoding]::new($false))
 }
 if (-not $report.passed) { exit 1 }

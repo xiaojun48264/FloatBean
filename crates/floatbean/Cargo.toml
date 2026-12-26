@@ -12,6 +12,9 @@ fb-win.workspace = true
 fb-ui.workspace = true
 fb-wire.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "floatbean"
 path = "src/main.rs"

@@ -24,6 +24,8 @@
 
 生产 Cargo 工作区位于仓库根目录，包含 `floatbean` 桌面入口、`fb-language` 语言进程和六个边界库。工作区固定 Rust 2024、resolver 3、Rune 提交 `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`，提交 `Cargo.lock` 后使用 `--locked` 检查。
 
+`floatbean` 入口目前提供无标准输出的 `startup` 与 `run` 契约，并验证核心与协议版本。真实 Windows 事件循环和桌面界面属于后续工单范围。
+
 ```powershell
 # 依赖方向与锁文件检查
 pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Core -Offline

@@ -8,6 +8,7 @@ param(
     [string]$ReportPath = ''
 )
 $ErrorActionPreference = 'Stop'
+$reportPathWasExplicit = $PSBoundParameters.ContainsKey('ReportPath')
 $thresholdMs = 100.0
 $thresholdPct = 20.0
 $timed = @('warm_core_test','edit_core_test','warm_check','warm_dev','warm_workspace_test','edit_ui_dev','edit_core_dev')
@@ -27,6 +28,17 @@ $report = [ordered]@{
     passed = $false
 }
 $failed = $false
+function Save-FloatBeanReport {
+    param([string]$Path, [object]$Data)
+    $resolved = [IO.Path]::GetFullPath($Path)
+    $parent = Split-Path -Parent $resolved
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    if (Test-Path -LiteralPath $resolved) {
+        throw "ReportPath already exists and will not be overwritten: $resolved"
+    }
+    $json = $Data | ConvertTo-Json -Depth 20
+    [IO.File]::WriteAllText($resolved, $json, [Text.UTF8Encoding]::new($false))
+}
 function Read-FloatBeanStamp {
     param([string]$Path)
     $metadataPath = [IO.Path]::ChangeExtension($Path, '.json')
@@ -112,6 +124,12 @@ function Get-FloatBeanMedian {
     return ($numbers[$m - 1] + $numbers[$m]) / 2
 }
 try {
+    if ($reportPathWasExplicit) {
+        $explicitReportPath = [IO.Path]::GetFullPath($ReportPath)
+        if (Test-Path -LiteralPath $explicitReportPath) {
+            throw "ReportPath already exists and will not be overwritten: $explicitReportPath"
+        }
+    }
     $basePath = [IO.Path]::GetFullPath($Baseline)
     $samplePath = [IO.Path]::GetFullPath($Sample)
     if (-not (Test-Path -LiteralPath $basePath -PathType Leaf) -or -not (Test-Path -LiteralPath $samplePath -PathType Leaf)) { throw '基线或样本 CSV 不存在' }
@@ -161,10 +179,14 @@ try {
     $report.error = $_.Exception.Message
     Write-Error $_
 } finally {
-    if (-not $ReportPath) { $ReportPath = [IO.Path]::ChangeExtension([IO.Path]::GetFullPath($Sample), '.q6.json') }
-    $reportParent = Split-Path -Parent ([IO.Path]::GetFullPath($ReportPath))
-    if ($reportParent) { New-Item -ItemType Directory -Force -Path $reportParent | Out-Null }
-    $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encoding utf8
-    Write-Output "Q6 report $ReportPath"
+    if (-not $ReportPath) {
+        $samplePathForReport = [IO.Path]::GetFullPath($Sample)
+        $sampleParent = Split-Path -Parent $samplePathForReport
+        $sampleStem = [IO.Path]::GetFileNameWithoutExtension($samplePathForReport)
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmssfff'
+        $ReportPath = Join-Path $sampleParent ("$sampleStem.q6-$stamp-$([guid]::NewGuid().ToString('N')).json")
+    }
+    Save-FloatBeanReport -Path $ReportPath -Data $report
+    Write-Output "Q6 report $([IO.Path]::GetFullPath($ReportPath))"
 }
 if ($failed) { exit 1 }

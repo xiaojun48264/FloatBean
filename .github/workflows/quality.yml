@@ -1,0 +1,59 @@
+name: quality
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-quality:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Verify pinned toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((rustc -V) -notmatch '^rustc 1\.99\.1') { throw 'rustc 1.99.1 is required' }
+          if ((cargo -V) -notmatch '^cargo 1\.99\.1') { throw 'cargo 1.99.1 is required' }
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Workspace check
+        run: cargo check --workspace --all-targets --locked --offline
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked --offline
+
+      - name: Architecture core check
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Core -Offline
+
+      - name: R0 regression
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-R0.ps1 -Offline
+
+      - name: R1 regression
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-R1.ps1 -Offline
+
+      - name: Build gate checks
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1
+
+      - name: Verification build comparison checks
+        shell: pwsh
+        run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1
