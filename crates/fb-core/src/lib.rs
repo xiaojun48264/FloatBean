@@ -33,3 +33,6 @@ mod tests {
         assert_eq!(api_version(), 1);
     }
 }
+
+mod contracts;
+pub use contracts::*;
