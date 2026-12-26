@@ -1,9 +1,10 @@
 use fb_core::{
     AdapterError, CancellationToken, CaptureFrame, CaptureId, CaptureRequest, CaptureSource,
-    ErrorCode, Language, LanguageJob, LanguageJobStage, LanguageProcess, LanguageRequest,
-    LanguageResponse, MonitorSource, MonotonicClock, OutputRequest, OutputSink, RectPx, Revision,
-    RevisionSet, Session, SessionInvalidationReason, Snapshot, TestCaptureSource, TestClock,
-    TestLanguageProcess, TestMonitorSource, TestOutputSink, Ticket, TicketGate,
+    CpuMetricsSource, ErrorCode, Language, LanguageJob, LanguageJobStage, LanguageProcess,
+    LanguageRequest, LanguageResponse, MemoryMetricsSource, MonitorSource, MonotonicClock,
+    OutputRequest, OutputSink, RectPx, Revision, RevisionSet, Session, SessionInvalidationReason,
+    Snapshot, TestCaptureSource, TestClock, TestCpuMetricsSource, TestLanguageProcess,
+    TestMemoryMetricsSource, TestMonitorSource, TestOutputSink, Ticket, TicketGate,
 };
 
 #[test]
@@ -156,6 +157,62 @@ fn test_adapters_share_the_same_cancellation_and_error_contract() {
         )
         .unwrap_err();
     assert_eq!(error.code(), ErrorCode::Cancelled);
+}
+
+#[test]
+fn metric_memory_adapters_are_replaceable_and_cancellable() {
+    let token = CancellationToken::new();
+    let mut cpu = TestCpuMetricsSource::new();
+    cpu.push(Ok(fb_core::CpuCounterSnapshot::from_logical(vec![
+        fb_core::LogicalProcessorCounter::new(10, 4),
+    ])));
+    let counters = cpu
+        .read_cpu(
+            fb_core::MonitorRequest {
+                at: fb_core::MonoTime::from_millis(1),
+            },
+            &token,
+        )
+        .unwrap();
+    assert_eq!(counters.total_ticks, 10);
+    assert_eq!(counters.idle_ticks, 4);
+
+    let mut memory = TestMemoryMetricsSource::new();
+    memory.push(Ok(fb_core::MemoryCounterSnapshot::new(32, 12)));
+    let reading = memory
+        .read_memory(
+            fb_core::MonitorRequest {
+                at: fb_core::MonoTime::from_millis(1),
+            },
+            &token,
+        )
+        .unwrap();
+    assert_eq!(reading, fb_core::MemoryCounterSnapshot::new(32, 12));
+
+    token.cancel();
+    assert_eq!(
+        cpu.read_cpu(
+            fb_core::MonitorRequest {
+                at: fb_core::MonoTime::from_millis(2),
+            },
+            &token,
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Cancelled
+    );
+    assert_eq!(
+        memory
+            .read_memory(
+                fb_core::MonitorRequest {
+                    at: fb_core::MonoTime::from_millis(2),
+                },
+                &token,
+            )
+            .unwrap_err()
+            .code(),
+        ErrorCode::Cancelled
+    );
 }
 
 #[test]
