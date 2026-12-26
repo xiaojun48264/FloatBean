@@ -1,0 +1,155 @@
+{
+  "format": 2,
+  "preset": "default",
+  "scope": "Full",
+  "scope_packages": [
+    "fb-core",
+    "fb-metrics",
+    "fb-image",
+    "fb-win",
+    "fb-ui",
+    "fb-wire",
+    "floatbean",
+    "fb-language"
+  ],
+  "jobs": 1,
+  "rounds": 5,
+  "affected_packages": [
+    "fb-core",
+    "fb-metrics",
+    "fb-image",
+    "fb-win",
+    "fb-ui",
+    "fb-wire",
+    "floatbean",
+    "fb-language"
+  ],
+  "cache_key": "windows-msvc|rustc 1.99.1 (58cf8f9c3 2026-10-13)|default|1|1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c|1daa957f5b3262e68735287bef4bfa85c57712f8db1a85e3b94c16164ca7ae64",
+  "toolchain": [
+    "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "binary: rustc",
+    "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67",
+    "commit-date: 2026-10-13",
+    "host: x86_64-pc-windows-msvc",
+    "release: 1.99.1",
+    "LLVM version: 23.1.1",
+    "cargo 1.99.1 (5f94df478 2026-08-27)"
+  ],
+  "lock_sha256": "1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c",
+  "manifest_sha256": "eaede5bb7abcb5f7085afa54f45c1584dd19c284c4357bde8daf0c9cd2b8401b",
+  "build_input_sha256": "1daa957f5b3262e68735287bef4bfa85c57712f8db1a85e3b94c16164ca7ae64",
+  "input_files": [
+    {
+      "path": "Cargo.lock",
+      "sha256": "1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c"
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "8c912fd9b3965461e7a30f28ffbaf28e28b3a27c37f981110747e147dbb61718"
+    },
+    {
+      "path": "crates/fb-core/Cargo.toml",
+      "sha256": "d392040f3e61337ec075afa8caa906e0bff7ff4f686bf2b3f91a220e78024925"
+    },
+    {
+      "path": "crates/fb-core/src/contracts.rs",
+      "sha256": "9da4fe494d160aa1b8da6b6457ee3db104b040143b0517963e9ef880153c0cc7"
+    },
+    {
+      "path": "crates/fb-core/src/island.rs",
+      "sha256": "007f728409be97e4876f44292ac85a9f7d20fc6ef9d068ca2caff3280e2d72fa"
+    },
+    {
+      "path": "crates/fb-core/src/lib.rs",
+      "sha256": "9a914c90e22dd8afdbac72d87b71af7c0e872def233bbe222602d1aaa924a715"
+    },
+    {
+      "path": "crates/fb-core/tests/contracts.rs",
+      "sha256": "e09af1cdde1158ad849983a58e7a44f5328eccb33fb3221f45d91125572e775f"
+    },
+    {
+      "path": "crates/fb-core/tests/island.rs",
+      "sha256": "26ed02f48c23fa4df901130ce4735e4f6899dc9d59951f0cee96403a920830a1"
+    },
+    {
+      "path": "crates/fb-image/Cargo.toml",
+      "sha256": "6695e9152de361a0f9f0bb410558ef619c47889afac0cb20e019c44c15287974"
+    },
+    {
+      "path": "crates/fb-image/src/lib.rs",
+      "sha256": "4a2e051221563956f905893e13631b906384b0cbb53e679793f20d84300d05fe"
+    },
+    {
+      "path": "crates/fb-language/Cargo.toml",
+      "sha256": "691388248114da45521e8a7a922bd10d743bd3c9cfbbfd6c22cbbed68f2ab20b"
+    },
+    {
+      "path": "crates/fb-language/src/main.rs",
+      "sha256": "ce3297adb2a2f9bafc76195bcd70c223a8df2f225530383bc1075725c145ce69"
+    },
+    {
+      "path": "crates/fb-metrics/Cargo.toml",
+      "sha256": "2de6b82f973b7a3615242b714ecf7d8877891fc390fb91467adbe3b6cca31074"
+    },
+    {
+      "path": "crates/fb-metrics/src/lib.rs",
+      "sha256": "fe3755d976a4df3522af43ee479bd496036b8c4c2ee21d1ba61387cca4ab5ac3"
+    },
+    {
+      "path": "crates/fb-ui/Cargo.toml",
+      "sha256": "11ff3a5e1eb271dce42342fa474e2eb8b5d6fb04159486db4129309d8da60fe9"
+    },
+    {
+      "path": "crates/fb-ui/src/island.rs",
+      "sha256": "51bb103e830b0661998a0ae896338c7ce97eb475462a71cce6e27f585b599e54"
+    },
+    {
+      "path": "crates/fb-ui/src/lib.rs",
+      "sha256": "333d0e6fc1683bfa1132ae3dadfb10c3cf379f08513f5bc3f6ee050635df9123"
+    },
+    {
+      "path": "crates/fb-ui/src/shell.rs",
+      "sha256": "dd3242a09cb19cc9259c204cd13e2182aeca4788a84edc4ea9828184e21bfabe"
+    },
+    {
+      "path": "crates/fb-ui/tests/island.rs",
+      "sha256": "e7ba0f3df931f42de3480486caae0be36a1bbe5e9c572b00ba187347c084ab81"
+    },
+    {
+      "path": "crates/fb-ui/tests/shell.rs",
+      "sha256": "46b9a477513d67645870aed9c5aefbef379a955f8d0e3047bd47876081459721"
+    },
+    {
+      "path": "crates/fb-win/Cargo.toml",
+      "sha256": "f2730e8b96f66fe16bfc7be531753813cf677b1ea770db0a0f90a6c5fed68f85"
+    },
+    {
+      "path": "crates/fb-win/src/lib.rs",
+      "sha256": "7d8bb7276440e62eb7bf517e3c01c0c05abe770d37cecce508e08475ff00ce50"
+    },
+    {
+      "path": "crates/fb-wire/Cargo.toml",
+      "sha256": "4f8557fa47239b21a5394535dffd091abd1fa2f6979153c3601b982e14c4699b"
+    },
+    {
+      "path": "crates/fb-wire/src/lib.rs",
+      "sha256": "f59318457ca669046f25371d756725818ce06c084129f734444b5a3cb7772c39"
+    },
+    {
+      "path": "crates/floatbean/Cargo.toml",
+      "sha256": "efc68b734790ab95b264cc58785bb5202f3e469dab841f82dd07041628f62a75"
+    },
+    {
+      "path": "crates/floatbean/src/lib.rs",
+      "sha256": "f51bca855840af8287b051dd2bb235eb8335e3d9fc274cdc18ec7b8ad7f3b419"
+    },
+    {
+      "path": "crates/floatbean/src/main.rs",
+      "sha256": "26239709d7be88ee1798e3827681449e19887d49fcfe3cd16ff55df348c425dc"
+    },
+    {
+      "path": "rust-toolchain.toml",
+      "sha256": "b7e26d40aa44e08e01a07bdba7345b15f0af5873f7adc8b7c85064be102bab64"
+    }
+  ]
+}

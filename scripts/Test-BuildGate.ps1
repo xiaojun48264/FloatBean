@@ -118,6 +118,31 @@ try {
     $metricReport = Join-Path $case 'metrics-valid-report.json'
     & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
+    $coreAffected = New-MetricCase 'core-affected-without-rune' { param($rows)
+        foreach ($row in $rows) { $row.affected_packages = 'fb-core' }
+        foreach ($row in @($rows | Where-Object scenario -in @('cold_affected','warm_affected'))) { $row.rune_units = '0' }
+    }
+    $coreStampPath = [IO.Path]::ChangeExtension($coreAffected, '.json')
+    $coreStamp = Get-Content -LiteralPath $coreStampPath -Raw | ConvertFrom-Json
+    $coreStamp.scope = 'Core'
+    $coreStamp.scope_packages = @('fb-core')
+    $coreStamp.affected_packages = @('fb-core')
+    $coreStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $coreStampPath -Encoding utf8
+    $coreAffectedReport = Join-Path $persistentReports 'core-affected-without-rune-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $coreAffected -Sample $coreAffected -ReportPath $coreAffectedReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Core 受影响构建允许 Rune=0 时被错误拒绝' }
+    Write-Output 'PASS core affected build without Rune'
+    $uiAffected = New-MetricCase 'ui-affected-without-rune' { param($rows)
+        foreach ($row in $rows) { $row.affected_packages = 'floatbean' }
+        foreach ($row in @($rows | Where-Object scenario -eq 'cold_affected')) { $row.rune_units = '0' }
+    }
+    $uiStampPath = [IO.Path]::ChangeExtension($uiAffected, '.json')
+    $uiStamp = Get-Content -LiteralPath $uiStampPath -Raw | ConvertFrom-Json
+    $uiStamp.scope = 'Full'
+    $uiStamp.scope_packages = @('fb-ui', 'floatbean')
+    $uiStamp.affected_packages = @('floatbean')
+    $uiStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $uiStampPath -Encoding utf8
+    Assert-MetricFailure 'ui-affected-without-rune' $uiAffected 'Rune'
     Assert-MetricFailure 'missing-phase-metric' (New-MetricCase 'missing-phase-metric' { param($rows) $rows[0].compile_ms = '' }) '编译阶段'
     Assert-MetricFailure 'fabricated-zero-phase-metric' (New-MetricCase 'fabricated-zero-phase-metric' { param($rows) ($rows | Where-Object scenario -eq 'cold_check' | Select-Object -First 1).compile_ms = '0' }) '编译阶段'
     Assert-MetricFailure 'cache-pollution' (New-MetricCase 'cache-pollution' { param($rows) $row = $rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 1; $row.cache_hit = '0'; $row.units = '1' }) '缓存污染'
