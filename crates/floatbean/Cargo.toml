@@ -1,0 +1,17 @@
+[package]
+name = "floatbean"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fb-core.workspace = true
+fb-metrics.workspace = true
+fb-image.workspace = true
+fb-win.workspace = true
+fb-ui.workspace = true
+fb-wire.workspace = true
+
+[[bin]]
+name = "floatbean"
+path = "src/main.rs"

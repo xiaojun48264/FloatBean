@@ -19,3 +19,23 @@
 [产品交互版](docs/FloatBean.html)收录原始设计与动效。已有视觉以[定位简报](docs/reference/浮豆FloatBean-产品定位.pdf)、[动效原片](docs/reference/浮豆FloatBean-灵动岛动效.mp4)和独立 [SVG](assets/brand/FloatBean.svg)、[PNG](assets/brand/FloatBean.png)、[ICO](assets/brand/FloatBean.ico) 为准。
 
 架构评审稿 v1.0 采用 Rust 和 [Rune](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)，首轮目标暂定 Windows 11 x64。[实测记录](docs/architecture/verification/results/tests.txt)和[计时汇总](docs/architecture/verification/results/summary.csv)只覆盖独立验证工程。客户端和安装包尚未实现，实机验收待执行。
+
+## 生产工作区与回归入口
+
+生产 Cargo 工作区位于仓库根目录，包含 `floatbean` 桌面入口、`fb-language` 语言进程和六个边界库。工作区固定 Rust 2024、resolver 3、Rune 提交 `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`，提交 `Cargo.lock` 后使用 `--locked` 检查。
+
+```powershell
+# 依赖方向与锁文件检查
+pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Core -Offline
+
+# R0 规则层。包含生产纯逻辑测试和验证工程 17 项规则
+pwsh -NoProfile -File ./Test-R0.ps1 -Offline
+
+# R1 Rune 层。包含生产 UI、两个入口链接和验证工程 Rune 样本
+pwsh -NoProfile -File ./Test-R1.ps1 -Offline
+
+# Q6 构建样本与双阈值自检
+pwsh -NoProfile -File ./Test-BuildGate.ps1
+```
+
+`Measure-Build.ps1` 会把冷构建、热构建、改动重编和工具链元数据写入独立目录。`Compare-Build.ps1` 先在首轮同时超过 20% 和 100 ms 时发出复测警告，只有连续两轮都超过双阈值并使用 `-FailOnSlowdown` 才返回非零状态。失败时仍保留 JSON 报告。

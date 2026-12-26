@@ -1,0 +1,8 @@
+[package]
+name = "fb-win"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fb-core.workspace = true

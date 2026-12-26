@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fb-core",
+    "crates/fb-metrics",
+    "crates/fb-image",
+    "crates/fb-win",
+    "crates/fb-ui",
+    "crates/fb-wire",
+    "crates/floatbean",
+    "crates/fb-language",
+]
+default-members = ["crates/floatbean", "crates/fb-language"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+fb-core = { path = "crates/fb-core" }
+fb-metrics = { path = "crates/fb-metrics" }
+fb-image = { path = "crates/fb-image" }
+fb-win = { path = "crates/fb-win" }
+fb-ui = { path = "crates/fb-ui" }
+fb-wire = { path = "crates/fb-wire" }
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+incremental = true
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[workspace.metadata.floatbean]
+toolchain = "1.99.1"
+target = "x86_64-pc-windows-msvc"
+rune-revision = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
+verification-workspace = "docs/architecture/verification"
