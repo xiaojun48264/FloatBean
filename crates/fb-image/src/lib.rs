@@ -1,4 +1,4 @@
-//! Pixel and crop value objects. Encoding remains an adapter concern.
+//! Pixel, crop, and PNG encoding value objects used by the image adapter.
 
 use fb_core::api_version;
 

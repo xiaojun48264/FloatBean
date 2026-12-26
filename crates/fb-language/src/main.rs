@@ -1,4 +1,4 @@
 fn main() {
-    let header = fb_wire::FrameHeader::new(0);
-    println!("fb-language protocol {}", header.version);
+    // stdout is reserved for binary protocol frames. Diagnostics belong on stderr.
+    let _handshake = fb_wire::FrameHeader::new(0);
 }

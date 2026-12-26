@@ -1,33 +1,97 @@
-//! Small length-delimited protocol used by the desktop and language processes.
+//! Explicit little-endian framing for the desktop and language processes.
 
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const HEADER_LEN: usize = 5;
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const HEADER_LEN: usize = 40;
+pub const MAGIC: [u8; 4] = *b"FBL1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MessageType {
+    Handshake = 1,
+    Ocr = 2,
+    Translate = 3,
+    Cancel = 4,
+    Result = 5,
+    Error = 6,
+    CancelAck = 7,
+}
+
+impl MessageType {
+    const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Handshake),
+            2 => Some(Self::Ocr),
+            3 => Some(Self::Translate),
+            4 => Some(Self::Cancel),
+            5 => Some(Self::Result),
+            6 => Some(Self::Error),
+            7 => Some(Self::CancelAck),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
-    pub version: u8,
+    pub version: u16,
+    pub message_type: MessageType,
+    pub flags: u8,
     pub payload_len: u32,
+    pub epoch: u32,
+    pub session: u64,
+    pub revision: u64,
+    pub job: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
     TooShort,
+    BadMagic,
     WrongVersion,
+    UnknownType,
+    ReservedFlags,
     LengthMismatch,
 }
 
 impl FrameHeader {
+    /// Construct a valid handshake frame with zero routing identifiers.
     pub const fn new(payload_len: u32) -> Self {
+        Self::routed(MessageType::Handshake, 0, payload_len, 0, 0, 0, 0)
+    }
+
+    /// Construct a frame carrying explicit route and correlation fields.
+    pub const fn routed(
+        message_type: MessageType,
+        flags: u8,
+        payload_len: u32,
+        epoch: u32,
+        session: u64,
+        revision: u64,
+        job: u64,
+    ) -> Self {
         Self {
             version: PROTOCOL_VERSION,
+            message_type,
+            flags,
             payload_len,
+            epoch,
+            session,
+            revision,
+            job,
         }
     }
 
     pub fn encode(self) -> [u8; HEADER_LEN] {
         let mut bytes = [0; HEADER_LEN];
-        bytes[0] = self.version;
-        bytes[1..].copy_from_slice(&self.payload_len.to_be_bytes());
+        bytes[0..4].copy_from_slice(&MAGIC);
+        bytes[4..6].copy_from_slice(&self.version.to_le_bytes());
+        bytes[6] = self.message_type as u8;
+        bytes[7] = self.flags;
+        bytes[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.epoch.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.session.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.revision.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.job.to_le_bytes());
         bytes
     }
 
@@ -35,20 +99,31 @@ impl FrameHeader {
         if bytes.len() < HEADER_LEN {
             return Err(FrameError::TooShort);
         }
-        if bytes[0] != PROTOCOL_VERSION {
+        if bytes[0..4] != MAGIC {
+            return Err(FrameError::BadMagic);
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != PROTOCOL_VERSION {
             return Err(FrameError::WrongVersion);
         }
-        let payload_len = u32::from_be_bytes(
-            bytes[1..HEADER_LEN]
-                .try_into()
-                .expect("header length checked"),
-        );
+        let message_type = MessageType::from_u8(bytes[6]).ok_or(FrameError::UnknownType)?;
+        if bytes[7] != 0 {
+            return Err(FrameError::ReservedFlags);
+        }
+        let payload_len =
+            u32::from_le_bytes(bytes[8..12].try_into().expect("header length checked"));
         if payload_len as usize != actual_payload_len {
             return Err(FrameError::LengthMismatch);
         }
         Ok(Self {
-            version: bytes[0],
+            version,
+            message_type,
+            flags: bytes[7],
             payload_len,
+            epoch: u32::from_le_bytes(bytes[12..16].try_into().expect("header length checked")),
+            session: u64::from_le_bytes(bytes[16..24].try_into().expect("header length checked")),
+            revision: u64::from_le_bytes(bytes[24..32].try_into().expect("header length checked")),
+            job: u64::from_le_bytes(bytes[32..40].try_into().expect("header length checked")),
         })
     }
 }
@@ -58,12 +133,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_round_trip_checks_declared_length() {
+    fn handshake_round_trip_checks_declared_length() {
         let header = FrameHeader::new(3);
+        assert_eq!(header.encode().len(), HEADER_LEN);
         assert_eq!(FrameHeader::decode(&header.encode(), 3), Ok(header));
         assert_eq!(
             FrameHeader::decode(&header.encode(), 2),
             Err(FrameError::LengthMismatch)
+        );
+    }
+
+    #[test]
+    fn routed_header_round_trips_every_field() {
+        let header = FrameHeader::routed(MessageType::Translate, 0, 17, 4, 9, 11, 13);
+        assert_eq!(FrameHeader::decode(&header.encode(), 17), Ok(header));
+    }
+
+    #[test]
+    fn malformed_header_is_rejected() {
+        let header = FrameHeader::new(0);
+        let mut encoded = header.encode();
+        assert_eq!(
+            FrameHeader::decode(&encoded[..HEADER_LEN - 1], 0),
+            Err(FrameError::TooShort)
+        );
+        encoded[0] = b'X';
+        assert_eq!(FrameHeader::decode(&encoded, 0), Err(FrameError::BadMagic));
+        encoded = header.encode();
+        encoded[4] = 2;
+        assert_eq!(
+            FrameHeader::decode(&encoded, 0),
+            Err(FrameError::WrongVersion)
+        );
+        encoded = header.encode();
+        encoded[6] = 99;
+        assert_eq!(
+            FrameHeader::decode(&encoded, 0),
+            Err(FrameError::UnknownType)
+        );
+        encoded = header.encode();
+        encoded[7] = 1;
+        assert_eq!(
+            FrameHeader::decode(&encoded, 0),
+            Err(FrameError::ReservedFlags)
         );
     }
 }
