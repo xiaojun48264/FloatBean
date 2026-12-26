@@ -119,6 +119,17 @@ try {
     & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
 
+    Assert-MetricFailure 'all-phase-metrics-invalid' (New-MetricCase 'all-phase-metrics-invalid' { param($rows)
+        foreach ($row in $rows) {
+            $row.compile_ms = 'invalid:timing_unavailable'
+            $row.link_ms = 'invalid:timing_unavailable'
+            $row.queue_ms = 'invalid:timing_unavailable'
+            $row.test_ms = 'invalid:timing_unavailable'
+            $row.cache_restore_ms = 'invalid:timing_unavailable'
+            $row.phase_status = 'compile=invalid:timing_unavailable;link=invalid:timing_unavailable;queue=invalid:timing_unavailable;test=invalid:timing_unavailable;cache_restore=invalid:timing_unavailable'
+        }
+    }) '分阶段'
+
     $inputMismatchBaseline = New-MetricCase 'build-input-mismatch-baseline'
     $inputMismatchSample = New-MetricCase 'build-input-mismatch-sample'
     $inputMismatchStampPath = [IO.Path]::ChangeExtension($inputMismatchSample, '.json')
@@ -133,6 +144,31 @@ try {
     & pwsh -NoProfile -File $judge -Baseline $inputMismatchBaseline -Sample $inputMismatchSample -AllowBuildInputMismatch -ReportPath $mismatchWithFlagReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'AllowBuildInputMismatch did not permit checked-in baseline input mismatch' }
     Write-Output 'PASS explicit build input mismatch override'
+
+    $scopeMismatchBaseline = New-MetricCase 'scope-mismatch-baseline'
+    $scopeMismatchSample = New-MetricCase 'scope-mismatch-sample'
+    $scopeMismatchStampPath = [IO.Path]::ChangeExtension($scopeMismatchSample, '.json')
+    $scopeMismatchStamp = Get-Content -LiteralPath $scopeMismatchStampPath -Raw | ConvertFrom-Json
+    $scopeMismatchStamp.scope = 'Core'
+    $scopeMismatchStamp.scope_packages = @('fb-core')
+    $scopeMismatchStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $scopeMismatchStampPath -Encoding utf8
+    $scopeMismatchReport = Join-Path $persistentReports 'scope-mismatch-with-flag-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $scopeMismatchBaseline -Sample $scopeMismatchSample -AllowBuildInputMismatch -ReportPath $scopeMismatchReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw 'AllowBuildInputMismatch incorrectly permitted scope mismatch' }
+
+    $affectedMismatchBaseline = New-MetricCase 'affected-mismatch-baseline'
+    $affectedMismatchSample = New-MetricCase 'affected-mismatch-sample' { param($rows)
+        foreach ($row in $rows) { $row.affected_packages = 'fb-ui' }
+    }
+    $affectedMismatchStampPath = [IO.Path]::ChangeExtension($affectedMismatchSample, '.json')
+    $affectedMismatchStamp = Get-Content -LiteralPath $affectedMismatchStampPath -Raw | ConvertFrom-Json
+    $affectedMismatchStamp.scope_packages = @('fb-ui')
+    $affectedMismatchStamp.affected_packages = @('fb-ui')
+    $affectedMismatchStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $affectedMismatchStampPath -Encoding utf8
+    $affectedMismatchReport = Join-Path $persistentReports 'affected-mismatch-with-flag-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $affectedMismatchBaseline -Sample $affectedMismatchSample -AllowBuildInputMismatch -ReportPath $affectedMismatchReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw 'AllowBuildInputMismatch incorrectly permitted affected package mismatch' }
+    Write-Output 'PASS build gate override keeps scope and affected packages strict'
 
     $coreAffected = New-MetricCase 'core-affected-without-rune' { param($rows)
         foreach ($row in $rows) { $row.affected_packages = 'fb-core' }
