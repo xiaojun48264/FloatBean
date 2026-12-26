@@ -53,6 +53,7 @@ function New-MetricCase {
         $row | Add-Member -NotePropertyName test_ms -NotePropertyValue '1' -Force
         $row | Add-Member -NotePropertyName cache_restore_ms -NotePropertyValue '0' -Force
         $row | Add-Member -NotePropertyName cache_hit -NotePropertyValue ($(if ($isWarm) { '1' } else { '0' })) -Force
+        $row | Add-Member -NotePropertyName phase_status -NotePropertyValue 'compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured' -Force
         $row | Add-Member -NotePropertyName affected_packages -NotePropertyValue 'fb-core' -Force
     }
     $affectedRows = @($rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 5 | ForEach-Object {
@@ -62,13 +63,24 @@ function New-MetricCase {
         $copy
     })
     $rows = @($rows) + $affectedRows
+    $coldAffected = @($rows | Where-Object scenario -eq 'cold_check' | Select-Object -First 1 | ForEach-Object {
+        $copy = [pscustomobject]@{}
+        foreach ($property in $_.PSObject.Properties) { $copy | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+        $copy.scenario = 'cold_affected'
+        $copy.trial = '1'
+        $copy
+    })
+    $rows = @($rows) + $coldAffected
     if ($Mutate) { & $Mutate $rows }
     $csv = Join-Path $case "$Name.csv"
     $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
     $stamp = Get-Content -LiteralPath $baselineStamp -Raw | ConvertFrom-Json
     $stamp.format = 2
     $stamp | Add-Member -NotePropertyName scope -NotePropertyValue 'Full' -Force
+    $stamp | Add-Member -NotePropertyName scope_packages -NotePropertyValue @('fb-core') -Force
     $stamp | Add-Member -NotePropertyName cache_key -NotePropertyValue 'windows-msvc|1.99.1|debug|default|3|D5191F9875E9A4C39528B8F686EF1979D57F8F7FBA6B69AE6A34066C2086E425' -Force
+    $stamp | Add-Member -NotePropertyName build_input_sha256 -NotePropertyValue ('1' * 64) -Force
+    $stamp | Add-Member -NotePropertyName input_files -NotePropertyValue @([pscustomobject]@{ path = 'Cargo.toml'; sha256 = ('2' * 64) }) -Force
     $stamp | Add-Member -NotePropertyName affected_packages -NotePropertyValue @('fb-core') -Force
     $stamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $case "$Name.json") -Encoding utf8
     return $csv
@@ -107,8 +119,13 @@ try {
     & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
     Assert-MetricFailure 'missing-phase-metric' (New-MetricCase 'missing-phase-metric' { param($rows) $rows[0].compile_ms = '' }) '编译阶段'
+    Assert-MetricFailure 'fabricated-zero-phase-metric' (New-MetricCase 'fabricated-zero-phase-metric' { param($rows) ($rows | Where-Object scenario -eq 'cold_check' | Select-Object -First 1).compile_ms = '0' }) '编译阶段'
     Assert-MetricFailure 'cache-pollution' (New-MetricCase 'cache-pollution' { param($rows) $row = $rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 1; $row.cache_hit = '0'; $row.units = '1' }) '缓存污染'
     Assert-MetricFailure 'affected-package-mismatch' (New-MetricCase 'affected-package-mismatch' { param($rows) $rows[0].affected_packages = 'fb-ui' }) '受影响包'
+    $missingAffected = New-MetricCase 'missing-affected-rows' { param($rows) }
+    $missingRows = @(Import-Csv -LiteralPath $missingAffected | Where-Object { $_.scenario -notin @('cold_affected','warm_affected') })
+    $missingRows | Export-Csv -LiteralPath $missingAffected -NoTypeInformation -Encoding utf8
+    Assert-MetricFailure 'missing-affected-rows' $missingAffected 'cold_affected'
 } finally {
     if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
 }

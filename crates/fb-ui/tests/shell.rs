@@ -1,8 +1,46 @@
 use fb_ui::{
-    EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceStart, MemoryInstanceBroker,
-    MemoryShortcutRegistry, MemoryTray, ShellAction, ShellState, Shortcut, ShortcutAction,
-    ShortcutBindings, TrayAction,
+    CleanupAdapter, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceStart,
+    MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray, RegistrationToken, ShellAction,
+    ShellLifecycle, ShellState, Shortcut, ShortcutAction, ShortcutBindings, ShortcutRegistrar,
+    TrayAction,
 };
+
+#[derive(Debug)]
+struct FailingCleanup {
+    calls: usize,
+}
+
+impl CleanupAdapter for FailingCleanup {
+    fn cleanup(&mut self) -> Result<(), HotkeyError> {
+        self.calls += 1;
+        Err(HotkeyError::CleanupFailed)
+    }
+}
+
+#[derive(Debug, Default)]
+struct FailingUnregisterRegistry {
+    next: u64,
+    active: Vec<RegistrationToken>,
+    unregister_calls: usize,
+}
+
+impl ShortcutRegistrar for FailingUnregisterRegistry {
+    fn register(
+        &mut self,
+        _shortcut: Shortcut,
+        _action: ShortcutAction,
+    ) -> Result<RegistrationToken, HotkeyError> {
+        self.next += 1;
+        let token = RegistrationToken::new(self.next);
+        self.active.push(token);
+        Ok(token)
+    }
+
+    fn unregister(&mut self, _token: RegistrationToken) -> Result<(), HotkeyError> {
+        self.unregister_calls += 1;
+        Err(HotkeyError::CleanupFailed)
+    }
+}
 
 #[test]
 fn defaults_expose_the_four_product_shortcuts() {
@@ -133,6 +171,47 @@ fn shutdown_cleans_all_replaceable_resources_once() {
     assert!(lifecycle.windows.cleaned);
     assert!(lifecycle.background.cleaned);
     lifecycle.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_attempts_every_phase_and_aggregates_failures_idempotently() {
+    let mut lifecycle = ShellLifecycle::new(
+        FailingCleanup { calls: 0 },
+        FailingCleanup { calls: 0 },
+        FailingCleanup { calls: 0 },
+        FailingCleanup { calls: 0 },
+    );
+
+    let error = lifecycle.shutdown().unwrap_err();
+    assert!(matches!(error, HotkeyError::CleanupErrors(ref errors) if errors.len() == 4));
+    assert_eq!(lifecycle.tray.calls, 1);
+    assert_eq!(lifecycle.hotkeys.calls, 1);
+    assert_eq!(lifecycle.windows.calls, 1);
+    assert_eq!(lifecycle.background.calls, 1);
+    assert!(lifecycle.is_stopped());
+    lifecycle.shutdown().unwrap();
+    assert_eq!(lifecycle.tray.calls, 1);
+}
+
+#[test]
+fn hotkey_cleanup_reports_unregister_failures() {
+    let mut manager = HotkeyManager::new(FailingUnregisterRegistry::default());
+    let error = manager.cleanup().unwrap_err();
+    assert!(matches!(error, HotkeyError::CleanupErrors(ref errors) if errors.len() == 4));
+    assert_eq!(manager.registry().unregister_calls, 4);
+}
+
+#[test]
+fn rebind_reports_unregister_failure_and_retains_token_for_cleanup() {
+    let mut manager = HotkeyManager::new(FailingUnregisterRegistry::default());
+    let replacement = Shortcut::parse("Ctrl+Alt+R").unwrap();
+    assert_eq!(
+        manager.rebind(ShortcutAction::ToggleIsland, replacement),
+        Err(HotkeyError::CleanupFailed)
+    );
+    let cleanup = manager.cleanup().unwrap_err();
+    assert!(matches!(cleanup, HotkeyError::CleanupErrors(ref errors) if errors.len() == 5));
+    assert_eq!(manager.registry().unregister_calls, 6);
 }
 
 #[test]

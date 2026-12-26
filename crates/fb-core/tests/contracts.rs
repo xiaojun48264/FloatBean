@@ -24,16 +24,20 @@ fn revision_changes_invalidate_translation_and_export_preview() {
     let mut versions = RevisionSet::default();
     let first = versions.start_input();
     versions.mark_translation(first);
+    let first_translation = versions.translation().unwrap();
+    assert!(versions.translation_is_current(first_translation));
     versions.mark_export(first);
-    assert!(versions.translation_is_current(first));
-    assert!(versions.export_is_current(first));
+    let first_export = versions.export().unwrap();
+    assert!(versions.export_is_current(first_export));
 
     let translation_version = versions.bump_translation().unwrap();
-    assert_ne!(translation_version, first);
-    assert!(versions.translation_is_current(first));
+    assert_ne!(translation_version, first_translation);
+    assert!(!versions.translation_is_current(first_translation));
+    assert!(versions.translation_is_current(translation_version));
     let export_version = versions.bump_export().unwrap();
     assert_ne!(export_version, translation_version);
-    assert!(versions.export_is_current(first));
+    assert!(!versions.export_is_current(first_export));
+    assert!(versions.export_is_current(export_version));
 
     let second = versions.bump_input();
     assert_ne!(second, first);
@@ -41,6 +45,24 @@ fn revision_changes_invalidate_translation_and_export_preview() {
     assert!(!versions.export_is_current(first));
     assert_eq!(versions.translation(), None);
     assert_eq!(versions.export(), None);
+}
+
+#[test]
+fn same_input_old_translation_and_export_tokens_are_stale_after_each_bump() {
+    let mut versions = RevisionSet::default();
+    let input = versions.input();
+    versions.mark_translation(input);
+    let translation_before = versions.translation().unwrap();
+    versions.mark_export(input);
+    let export_before = versions.export().unwrap();
+
+    let translation_after = versions.bump_translation().unwrap();
+    assert!(!versions.translation_is_current(translation_before));
+    assert!(versions.translation_is_current(translation_after));
+
+    let export_after = versions.bump_export().unwrap();
+    assert!(!versions.export_is_current(export_before));
+    assert!(versions.export_is_current(export_after));
 }
 
 #[test]

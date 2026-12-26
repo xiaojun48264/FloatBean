@@ -187,6 +187,7 @@ pub enum HotkeyError {
     Invalid(Shortcut),
     RegistrationFailed(Shortcut),
     CleanupFailed,
+    CleanupErrors(Vec<HotkeyError>),
 }
 impl fmt::Display for HotkeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,12 +197,20 @@ impl fmt::Display for HotkeyError {
             Self::Invalid(s) => write!(f, "shortcut {s} is invalid"),
             Self::RegistrationFailed(s) => write!(f, "shortcut {s} failed to register"),
             Self::CleanupFailed => write!(f, "shell cleanup failed"),
+            Self::CleanupErrors(errors) => {
+                write!(f, "{} shell cleanup errors", errors.len())
+            }
         }
     }
 }
 impl std::error::Error for HotkeyError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegistrationToken(u64);
+impl RegistrationToken {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
 pub trait ShortcutRegistrar {
     fn register(
         &mut self,
@@ -222,6 +231,7 @@ pub struct HotkeyManager<R> {
     registry: R,
     bindings: ShortcutBindings,
     registrations: [Option<RegisteredShortcut>; 4],
+    retired_registrations: Vec<RegisteredShortcut>,
     registration_errors: [Option<HotkeyError>; 4],
 }
 impl<R: ShortcutRegistrar> HotkeyManager<R> {
@@ -230,6 +240,7 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
             registry,
             bindings: ShortcutBindings::empty(),
             registrations: [None, None, None, None],
+            retired_registrations: Vec::new(),
             registration_errors: [None, None, None, None],
         };
         manager.register_defaults();
@@ -240,6 +251,7 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
             registry,
             bindings: ShortcutBindings::empty(),
             registrations: [None, None, None, None],
+            retired_registrations: Vec::new(),
             registration_errors: [None, None, None, None],
         };
         for action in ShortcutAction::ALL {
@@ -301,7 +313,10 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
         });
         self.registration_errors[action as usize] = None;
         if let Some(old) = old {
-            let _ = self.registry.unregister(old.token);
+            if let Err(error) = self.registry.unregister(old.token) {
+                self.retired_registrations.push(old);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -627,12 +642,23 @@ where
         if self.stopped {
             return Ok(());
         }
-        self.tray.cleanup()?;
-        self.hotkeys.cleanup()?;
-        self.windows.cleanup()?;
-        self.background.cleanup()?;
         self.stopped = true;
-        Ok(())
+        let mut errors = Vec::new();
+        for result in [
+            self.tray.cleanup(),
+            self.hotkeys.cleanup(),
+            self.windows.cleanup(),
+            self.background.cleanup(),
+        ] {
+            if let Err(error) = result {
+                append_cleanup_errors(&mut errors, error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(HotkeyError::CleanupErrors(errors))
+        }
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped
@@ -675,12 +701,32 @@ impl CleanupAdapter for MemoryTray {
 }
 impl<R: ShortcutRegistrar> CleanupAdapter for HotkeyManager<R> {
     fn cleanup(&mut self) -> Result<(), HotkeyError> {
+        let mut errors = Vec::new();
         for registration in self.registrations.iter_mut().flatten() {
-            let _ = self.registry.unregister(registration.token);
+            if let Err(error) = self.registry.unregister(registration.token) {
+                append_cleanup_errors(&mut errors, error);
+            }
+        }
+        for registration in &self.retired_registrations {
+            if let Err(error) = self.registry.unregister(registration.token) {
+                append_cleanup_errors(&mut errors, error);
+            }
         }
         self.registrations = [None, None, None, None];
+        self.retired_registrations.clear();
         self.bindings = ShortcutBindings::empty();
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(HotkeyError::CleanupErrors(errors))
+        }
+    }
+}
+
+fn append_cleanup_errors(errors: &mut Vec<HotkeyError>, error: HotkeyError) {
+    match error {
+        HotkeyError::CleanupErrors(nested) => errors.extend(nested),
+        other => errors.push(other),
     }
 }
 
