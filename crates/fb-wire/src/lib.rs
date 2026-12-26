@@ -174,6 +174,28 @@ mod tests {
     }
 
     #[test]
+    fn encoding_is_the_documented_little_endian_layout() {
+        let header = FrameHeader::routed(
+            MessageType::Ocr,
+            0,
+            0x1122_3344,
+            0x5566_7788,
+            0x0102_0304_0506_0708,
+            0x1112_1314_1516_1718,
+            0x2122_2324_2526_2728,
+        );
+        let encoded = header.encode();
+        assert_eq!(&encoded[0..4], b"FBL1");
+        assert_eq!(&encoded[4..6], &1_u16.to_le_bytes());
+        assert_eq!(encoded[6], MessageType::Ocr as u8);
+        assert_eq!(&encoded[8..12], &0x1122_3344_u32.to_le_bytes());
+        assert_eq!(&encoded[12..16], &0x5566_7788_u32.to_le_bytes());
+        assert_eq!(&encoded[16..24], &0x0102_0304_0506_0708_u64.to_le_bytes());
+        assert_eq!(&encoded[24..32], &0x1112_1314_1516_1718_u64.to_le_bytes());
+        assert_eq!(&encoded[32..40], &0x2122_2324_2526_2728_u64.to_le_bytes());
+    }
+
+    #[test]
     fn malformed_header_is_rejected() {
         let header = FrameHeader::new(0);
         let mut encoded = header.encode();
