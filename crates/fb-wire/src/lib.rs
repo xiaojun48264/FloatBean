@@ -3,6 +3,10 @@
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 40;
 pub const MAGIC: [u8; 4] = *b"FBL1";
+pub const MAX_HANDSHAKE_PAYLOAD: usize = 4 * 1024;
+pub const MAX_OCR_DIMENSION: u32 = 8192;
+pub const MAX_OCR_RGBA_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TEXT_PAYLOAD: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -56,10 +60,137 @@ pub enum FrameError {
     LengthMismatch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadError {
+    TooShort,
+    TooLarge,
+    InvalidDimensions,
+    LengthMismatch,
+    InvalidUtf8,
+    InvalidLanguage,
+    Empty,
+}
+
+/// Validate a payload length before allocating its body.
+///
+/// OCR dimensions are validated by [`validate_payload_prefix`] after reading
+/// the fixed eight-byte prefix into a stack buffer.
+pub const fn validate_payload_length(
+    message_type: MessageType,
+    payload_len: usize,
+) -> Result<(), PayloadError> {
+    let max = match message_type {
+        MessageType::Handshake => MAX_HANDSHAKE_PAYLOAD,
+        MessageType::Ocr => 8 + MAX_OCR_RGBA_BYTES,
+        MessageType::Translate | MessageType::Result => MAX_TEXT_PAYLOAD,
+        MessageType::Cancel | MessageType::CancelAck => 0,
+        MessageType::Error => 2,
+    };
+    if payload_len > max {
+        if matches!(
+            message_type,
+            MessageType::Cancel | MessageType::CancelAck | MessageType::Error
+        ) {
+            return Err(PayloadError::LengthMismatch);
+        }
+        return Err(PayloadError::TooLarge);
+    }
+    Ok(())
+}
+
+/// Validate the fixed prefix and total length before allocating an OCR body.
+pub fn validate_payload_prefix(
+    message_type: MessageType,
+    prefix: &[u8],
+    payload_len: usize,
+) -> Result<(), PayloadError> {
+    validate_payload_length(message_type, payload_len)?;
+    if message_type != MessageType::Ocr {
+        return Ok(());
+    }
+    if prefix.len() < 8 {
+        return Err(PayloadError::TooShort);
+    }
+    let width = u32::from_le_bytes(prefix[0..4].try_into().expect("prefix length checked"));
+    let height = u32::from_le_bytes(prefix[4..8].try_into().expect("prefix length checked"));
+    if !(1..=MAX_OCR_DIMENSION).contains(&width) || !(1..=MAX_OCR_DIMENSION).contains(&height) {
+        return Err(PayloadError::InvalidDimensions);
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(PayloadError::InvalidDimensions)?;
+    let rgba_bytes = pixels
+        .checked_mul(4)
+        .ok_or(PayloadError::InvalidDimensions)?;
+    if rgba_bytes > MAX_OCR_RGBA_BYTES {
+        return Err(PayloadError::TooLarge);
+    }
+    let expected = 8usize
+        .checked_add(rgba_bytes)
+        .ok_or(PayloadError::InvalidDimensions)?;
+    if payload_len != expected {
+        return Err(PayloadError::LengthMismatch);
+    }
+    Ok(())
+}
+
+/// Validate a complete message-specific body without allocating any data.
+pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(), PayloadError> {
+    validate_payload_prefix(message_type, payload, payload.len())?;
+    match message_type {
+        MessageType::Handshake => Ok(()),
+        MessageType::Ocr => Ok(()),
+        MessageType::Translate => {
+            if payload.len() < 3 {
+                return Err(PayloadError::TooShort);
+            }
+            if payload[0] > 2 || !(1..=2).contains(&payload[1]) {
+                return Err(PayloadError::InvalidLanguage);
+            }
+            let text = &payload[2..];
+            if text.is_empty() {
+                return Err(PayloadError::Empty);
+            }
+            std::str::from_utf8(text).map_err(|_| PayloadError::InvalidUtf8)?;
+            Ok(())
+        }
+        MessageType::Result => {
+            if payload.is_empty() {
+                return Err(PayloadError::Empty);
+            }
+            std::str::from_utf8(payload).map_err(|_| PayloadError::InvalidUtf8)?;
+            Ok(())
+        }
+        MessageType::Cancel | MessageType::CancelAck => {
+            if payload.is_empty() {
+                Ok(())
+            } else {
+                Err(PayloadError::LengthMismatch)
+            }
+        }
+        MessageType::Error => {
+            if payload.len() == 2 {
+                Ok(())
+            } else {
+                Err(PayloadError::LengthMismatch)
+            }
+        }
+    }
+}
+
 impl FrameHeader {
     /// Construct a valid handshake frame with zero routing identifiers.
     pub const fn new(payload_len: u32) -> Self {
-        Self::routed(MessageType::Handshake, 0, payload_len, 0, 0, 0, 0)
+        Self {
+            version: PROTOCOL_VERSION,
+            message_type: MessageType::Handshake,
+            flags: 0,
+            payload_len,
+            epoch: 0,
+            session: 0,
+            revision: 0,
+            job: 0,
+        }
     }
 
     /// Construct a frame carrying explicit route and correlation fields.
@@ -71,8 +202,11 @@ impl FrameHeader {
         session: u64,
         revision: u64,
         job: u64,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, FrameError> {
+        if flags != 0 {
+            return Err(FrameError::ReservedFlags);
+        }
+        Ok(Self {
             version: PROTOCOL_VERSION,
             message_type,
             flags,
@@ -81,7 +215,7 @@ impl FrameHeader {
             session,
             revision,
             job,
-        }
+        })
     }
 
     /// Compatibility spelling for the routed constructor.
@@ -93,7 +227,7 @@ impl FrameHeader {
         session: u64,
         revision: u64,
         job: u64,
-    ) -> Self {
+    ) -> Result<Self, FrameError> {
         Self::routed(
             message_type,
             flags,
@@ -169,8 +303,90 @@ mod tests {
 
     #[test]
     fn routed_header_round_trips_every_field() {
-        let header = FrameHeader::routed(MessageType::Translate, 0, 17, 4, 9, 11, 13);
+        let header = FrameHeader::routed(MessageType::Translate, 0, 17, 4, 9, 11, 13).unwrap();
         assert_eq!(FrameHeader::decode(&header.encode(), 17), Ok(header));
+    }
+
+    #[test]
+    fn routed_header_rejects_reserved_flags() {
+        assert_eq!(
+            FrameHeader::routed(MessageType::Translate, 1, 0, 0, 0, 0, 0),
+            Err(FrameError::ReservedFlags)
+        );
+        assert_eq!(
+            FrameHeader::new_routed(MessageType::Ocr, u8::MAX, 0, 0, 0, 0, 0),
+            Err(FrameError::ReservedFlags)
+        );
+    }
+
+    #[test]
+    fn payload_limits_and_message_shapes_are_enforced() {
+        assert!(validate_payload(MessageType::Handshake, &[0; 4096]).is_ok());
+        assert_eq!(
+            validate_payload(MessageType::Handshake, &[0; 4097]),
+            Err(PayloadError::TooLarge)
+        );
+        assert_eq!(
+            validate_payload(MessageType::Cancel, &[0]),
+            Err(PayloadError::LengthMismatch)
+        );
+        assert!(validate_payload(MessageType::CancelAck, &[]).is_ok());
+        assert!(validate_payload(MessageType::Error, &[0, 7]).is_ok());
+        assert_eq!(
+            validate_payload(MessageType::Error, &[7]),
+            Err(PayloadError::LengthMismatch)
+        );
+    }
+
+    #[test]
+    fn text_payloads_require_language_and_nonempty_utf8() {
+        assert!(validate_payload(MessageType::Translate, &[0, 2, b'h', b'i']).is_ok());
+        assert_eq!(
+            validate_payload(MessageType::Translate, &[3, 2, b'h']),
+            Err(PayloadError::InvalidLanguage)
+        );
+        assert_eq!(
+            validate_payload(MessageType::Translate, &[0, 2]),
+            Err(PayloadError::TooShort)
+        );
+        assert_eq!(
+            validate_payload(MessageType::Translate, &[0, 2, 0xff]),
+            Err(PayloadError::InvalidUtf8)
+        );
+        assert_eq!(
+            validate_payload(MessageType::Result, &[]),
+            Err(PayloadError::Empty)
+        );
+        assert_eq!(
+            validate_payload(MessageType::Result, &[0xff]),
+            Err(PayloadError::InvalidUtf8)
+        );
+    }
+
+    #[test]
+    fn ocr_payload_checks_dimensions_without_overflow() {
+        let width = 2_u32;
+        let height = 3_u32;
+        let mut payload = Vec::from(width.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&[0; 24]);
+        assert!(validate_payload(MessageType::Ocr, &payload).is_ok());
+        payload.pop();
+        assert_eq!(
+            validate_payload(MessageType::Ocr, &payload),
+            Err(PayloadError::LengthMismatch)
+        );
+
+        let mut huge = Vec::from(MAX_OCR_DIMENSION.to_le_bytes());
+        huge.extend_from_slice(&MAX_OCR_DIMENSION.to_le_bytes());
+        assert_eq!(
+            validate_payload_prefix(MessageType::Ocr, &huge, 8 + MAX_OCR_RGBA_BYTES),
+            Err(PayloadError::TooLarge)
+        );
+        assert_eq!(
+            validate_payload_prefix(MessageType::Ocr, &[1, 2], 8),
+            Err(PayloadError::TooShort)
+        );
     }
 
     #[test]
@@ -183,7 +399,8 @@ mod tests {
             0x0102_0304_0506_0708,
             0x1112_1314_1516_1718,
             0x2122_2324_2526_2728,
-        );
+        )
+        .unwrap();
         let encoded = header.encode();
         assert_eq!(&encoded[0..4], b"FBL1");
         assert_eq!(&encoded[4..6], &1_u16.to_le_bytes());

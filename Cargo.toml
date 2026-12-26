@@ -10,7 +10,6 @@ members = [
     "crates/floatbean",
     "crates/fb-language",
 ]
-default-members = ["crates/floatbean", "crates/fb-language"]
 
 [workspace.package]
 edition = "2024"
