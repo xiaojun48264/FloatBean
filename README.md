@@ -41,3 +41,13 @@ pwsh -NoProfile -File ./Test-BuildGate.ps1
 ```
 
 `Measure-Build.ps1` 会把冷构建、热构建、改动重编和工具链元数据写入独立目录。`Compare-Build.ps1` 先在首轮同时超过 20% 和 100 ms 时发出复测警告，只有连续两轮都超过双阈值并使用 `-FailOnSlowdown` 才返回非零状态。失败时仍保留 JSON 报告。
+
+构建样本使用同一份锁文件和工具链元数据，并记录受影响包、编译、链接、排队、测试和缓存恢复阶段。`Get-AffectedPackages.ps1` 可按变更路径计算反向依赖闭包。`Test-Architecture.ps1` 支持 `Core`、`UI`、`Windows`、`Language` 和 `Full` 范围。未显式传入 `-Workers` 时按构建机处理器数量选择并行度，样本元数据会固定实际值。
+
+```powershell
+# 只测受影响包。冷构建仅用于描述，不参与回退阻断
+pwsh -NoProfile -File ./Measure-Build.ps1 -Scope UI -ChangedPath crates/fb-ui/src/lib.rs -Rounds 5
+
+# CI 中保留双阈值判定和 JSON 报告
+pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./baseline/samples.csv -Sample ./artifacts/samples.csv -Recheck ./artifacts/recheck.csv -FailOnSlowdown -ReportPath ./artifacts/build-gate.json
+```

@@ -1,7 +1,7 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateRange(1,64)][int]$Workers = 3,
+    [ValidateRange(1,64)][int]$Workers = [Math]::Min(64, [Math]::Max(1, [Environment]::ProcessorCount)),
     [switch]$Offline,
     [string]$ReportPath = ''
 )

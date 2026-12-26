@@ -66,7 +66,7 @@ pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 8 -Rounds 5
 pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 3 -Rounds 5 -DesktopSubset
 ```
 
-每条命令会显示工作副本位置。在临时目录中单独保存 `samples.csv`、`samples.json`、`toolchain.txt`、每次命令的日志和 Cargo 计时报告。可用 `-WorkRoot` 指向有足够空间的本地目录。不会清理当前项目缓存或改写原文件。测量结束后自行保留结果与报告，临时工作副本内的目标目录可按需清理。
+每条命令会显示工作副本位置。在临时目录中单独保存 `samples.csv`、`samples.json`、`toolchain.txt`、每次命令的日志和 Cargo 计时报告。每行还记录受影响包以及编译、链接、排队、测试和缓存恢复阶段。可用 `-WorkRoot` 指向有足够空间的本地目录。不会清理当前项目缓存或改写原文件。测量结束后自行保留结果与报告，临时工作副本内的目标目录可按需清理。
 
 | 场景 | 方法 | 比较口径 |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./results/default-j8.csv -Sa
 pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./results/subset-j3.csv -Sample ./results/subset-repeat-j3.csv
 ```
 
-实测时将两个路径替换为**同一机器**的旧版和新版 `samples.csv`。各自保留同名 JSON。脚本校验工作区根清单、锁文件、工具链、任务数、功能集、试次与命令。操作者仍需核对操作系统、硬件、电源策略、构建环境变量、编译缓存和后台负载。换工具链或依赖后单独建基线，跨配置实验只做描述性比较。
+实测时将两个路径替换为**同一机器**的旧版和新版 `samples.csv`。各自保留同名 JSON。脚本校验工作区根清单、锁文件、工具链、任务数、功能集、受影响包、缓存键、试次与命令。操作者仍需核对操作系统、硬件、电源策略、构建环境变量、编译缓存和后台负载。换工具链或依赖后单独建基线，跨配置实验只做描述性比较。缺失阶段数据、工具链不一致或缓存污染会使检查失败。
 
 每个热场景至少 5 次。中位数增加超过 100 ms 且增幅超过 20% 时发出复测警告。独立复测同样越线才加 `-FailOnSlowdown` 阻止合并。冷构建不适用这个统计条件。任一试次失败、数据不全、改源码未触发编译、核心或热场景重编 Rune 会使检查失败。首次记录不能被复测覆盖。
 
