@@ -70,11 +70,15 @@ jobs:
           if (-not (Test-Path -LiteralPath $sample -PathType Leaf)) { throw "Configured Q6 sample does not exist: $sample" }
           $rows = @(Import-Csv -LiteralPath $sample)
           if ($rows.Count -eq 0) { throw 'Q6 Measure-Build produced no rows' }
+          $expectedPhaseStatus = 'compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured'
           foreach ($row in $rows) {
+            $phaseStatus = [string]$row.phase_status
+            if ([string]::IsNullOrWhiteSpace($phaseStatus)) { throw "Q6 phase status is missing for $($row.scenario)" }
+            if ($phaseStatus -cne $expectedPhaseStatus) { throw "Q6 phase status is not fully measured for $($row.scenario): $phaseStatus" }
             foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
-              if ([string]$row.$column -notmatch '^\d+(\.\d+)?$') { throw "Q6 phase data is missing or invalid for $($row.scenario): $column" }
+              $value = [string]$row.$column
+              if ($value -notmatch '^\d+(\.\d+)?$') { throw "Q6 phase data is missing or invalid for $($row.scenario): $column" }
             }
-            if ([string]$row.phase_status -notmatch '^compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured$') { throw "Q6 phase status is incomplete for $($row.scenario)" }
           }
           pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline $baseline -Sample $sample -AllowBuildInputMismatch -FailOnSlowdown -ReportPath ./artifacts/q6-production/q6-report.json
 

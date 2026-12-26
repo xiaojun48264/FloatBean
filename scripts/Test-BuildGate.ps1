@@ -118,6 +118,22 @@ try {
     $metricReport = Join-Path $case 'metrics-valid-report.json'
     & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
+
+    $inputMismatchBaseline = New-MetricCase 'build-input-mismatch-baseline'
+    $inputMismatchSample = New-MetricCase 'build-input-mismatch-sample'
+    $inputMismatchStampPath = [IO.Path]::ChangeExtension($inputMismatchSample, '.json')
+    $inputMismatchStamp = Get-Content -LiteralPath $inputMismatchStampPath -Raw | ConvertFrom-Json
+    $inputMismatchStamp.cache_key = 'windows-msvc|1.99.1|debug|default|3|different-build-input'
+    $inputMismatchStamp.build_input_sha256 = ('3' * 64)
+    $inputMismatchStamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $inputMismatchStampPath -Encoding utf8
+    $mismatchWithoutFlagReport = Join-Path $persistentReports 'build-input-mismatch-without-flag-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $inputMismatchBaseline -Sample $inputMismatchSample -ReportPath $mismatchWithoutFlagReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw 'build_input mismatch without explicit override was accepted' }
+    $mismatchWithFlagReport = Join-Path $persistentReports 'build-input-mismatch-with-flag-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $inputMismatchBaseline -Sample $inputMismatchSample -AllowBuildInputMismatch -ReportPath $mismatchWithFlagReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'AllowBuildInputMismatch did not permit checked-in baseline input mismatch' }
+    Write-Output 'PASS explicit build input mismatch override'
+
     $coreAffected = New-MetricCase 'core-affected-without-rune' { param($rows)
         foreach ($row in $rows) { $row.affected_packages = 'fb-core' }
         foreach ($row in @($rows | Where-Object scenario -in @('cold_affected','warm_affected'))) { $row.rune_units = '0' }

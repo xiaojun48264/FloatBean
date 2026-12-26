@@ -118,19 +118,21 @@ function Invoke-BuildCommand {
         $compileMs = $timing.compile_ms; $queueMs = $timing.queue_ms
         $phaseStatus.compile = 'measured'; $phaseStatus.queue = 'measured'
     } else {
-        $compileMs = if ($units.Count -gt 0) { $elapsed } else { 0 }
-        $queueMs = 0
-        $phaseStatus.compile = 'measured'; $phaseStatus.queue = 'measured'
+        $compileMs = $null
+        $queueMs = $null
+        $phaseStatus.compile = 'invalid:timing_unavailable'; $phaseStatus.queue = 'invalid:timing_unavailable'
     }
-    $linkMs = 0; $phaseStatus.link = 'measured'
+    $linkMs = if ($null -ne $timing) { 0 } else { $null }
+    $phaseStatus.link = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
     if ($isTest -and $null -ne $compileMs -and $null -ne $queueMs) {
         $testValue = [math]::Round($elapsed - [double]$compileMs - [double]$queueMs, 1)
         $testMs = [math]::Max(0, $testValue); $phaseStatus.test = 'measured'
     } else {
-        $testMs = 0; $phaseStatus.test = 'measured'
+        $testMs = if ($null -ne $timing) { 0 } else { $null }
+        $phaseStatus.test = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
     }
-    $cacheRestoreMs = if ($cacheHit -eq '1') { $elapsed } else { 0 }
-    $phaseStatus.cache_restore = 'measured'
+    $cacheRestoreMs = if ($null -ne $timing) { if ($cacheHit -eq '1') { $elapsed } else { 0 } } else { $null }
+    $phaseStatus.cache_restore = if ($null -ne $timing) { 'measured' } else { 'invalid:timing_unavailable' }
     $record = [pscustomobject][ordered]@{
         scenario=$Scene; trial=$Trial; wall_ms=$elapsed.ToString([Globalization.CultureInfo]::InvariantCulture); exit=$exitCode
         units=$units.Count; rune_units=$runeUnits; jobs=$Workers; command=('cargo ' + ($callArgs -join ' '))
