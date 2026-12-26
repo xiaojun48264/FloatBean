@@ -73,14 +73,13 @@ function Read-FloatBeanStamp {
 }
 function Assert-SameStamp {
     param([object]$Expected, [object]$Actual, [string]$Label)
-    $sameExtendedStamp = $true
+    $sameStrictFormat2Stamp = $true
     if ($Expected.format -eq 2) {
         $expectedPackages = @($Expected.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
         $actualPackages = @($Actual.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
         $expectedScopePackages = @($Expected.scope_packages | ForEach-Object { [string]$_ } | Sort-Object)
         $actualScopePackages = @($Actual.scope_packages | ForEach-Object { [string]$_ } | Sort-Object)
-        $sameExtendedStamp = [string]$Expected.scope -ceq [string]$Actual.scope -and
-            [string]$Expected.cache_key -ceq [string]$Actual.cache_key -and
+        $sameStrictFormat2Stamp = [string]$Expected.scope -ceq [string]$Actual.scope -and
             (($expectedPackages -join ',') -ceq ($actualPackages -join ',')) -and
             (($expectedScopePackages -join ',') -ceq ($actualScopePackages -join ','))
     }
@@ -89,9 +88,11 @@ function Assert-SameStamp {
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
         [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
-        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and [string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256) -or
-        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and -not $sameExtendedStamp)) {
-        throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
+        ($Expected.format -eq 2 -and -not $sameStrictFormat2Stamp) -or
+        ($Expected.format -eq 2 -and -not $AllowBuildInputMismatch -and
+            ([string]$Expected.build_input_sha256 -ine [string]$Actual.build_input_sha256 -or
+             [string]$Expected.cache_key -cne [string]$Actual.cache_key))) {
+        throw "$Label 的格式、并行度、轮次、范围、特性、清单、锁文件或工具链不一致"
     }
 }
 function Read-PhaseStatus {
@@ -170,8 +171,7 @@ function Read-FloatBeanRows {
                 $value = [string]$row.$column
                 $name = $phaseNames[$column]
                 if ($value -match '^invalid:.+') {
-                    if ($phaseStatus[$name] -notmatch '^invalid:') { throw "无效分阶段状态 $($row.scenario)" }
-                    continue
+                    throw "无效分阶段计时 $($row.scenario)"
                 }
                 if ($value -notmatch '^\d+(\.\d+)?$' -or [double]$value -lt 0 -or $phaseStatus[$name] -ne 'measured') {
                     $label = switch ($column) { 'compile_ms' { '编译阶段' } 'link_ms' { '链接阶段' } 'queue_ms' { '排队阶段' } 'test_ms' { '测试阶段' } default { '缓存恢复阶段' } }
