@@ -1,0 +1,174 @@
+use fb_core::{
+    AdapterError, CancellationToken, CaptureFrame, CaptureId, CaptureRequest, CaptureSource,
+    ErrorCode, Language, LanguageJob, LanguageJobStage, LanguageProcess, LanguageRequest,
+    LanguageResponse, MonitorSource, MonotonicClock, OutputRequest, OutputSink, RectPx, Revision,
+    RevisionSet, Session, SessionInvalidationReason, Snapshot, TestCaptureSource, TestClock,
+    TestLanguageProcess, TestMonitorSource, TestOutputSink, Ticket, TicketGate,
+};
+
+#[test]
+fn stale_ticket_cannot_clear_new_job() {
+    let mut gate = TicketGate::default();
+    let old = Ticket::new(1, 10, 2, 7);
+    let current = Ticket::new(1, 10, 3, 8);
+    gate.begin(current);
+    assert!(!gate.complete(old));
+    assert_eq!(gate.current(), Some(current));
+    assert!(gate.complete(current));
+    assert_eq!(gate.current(), None);
+}
+
+#[test]
+fn revision_changes_invalidate_translation_and_export_preview() {
+    let mut versions = RevisionSet::default();
+    let first = versions.start_input();
+    versions.mark_translation(first);
+    versions.mark_export(first);
+    assert!(versions.translation_is_current(first));
+    assert!(versions.export_is_current(first));
+
+    let translation_version = versions.bump_translation().unwrap();
+    assert_ne!(translation_version, first);
+    assert!(versions.translation_is_current(first));
+    let export_version = versions.bump_export().unwrap();
+    assert_ne!(export_version, translation_version);
+    assert!(versions.export_is_current(first));
+
+    let second = versions.bump_input();
+    assert_ne!(second, first);
+    assert!(!versions.translation_is_current(first));
+    assert!(!versions.export_is_current(first));
+    assert_eq!(versions.translation(), None);
+    assert_eq!(versions.export(), None);
+}
+
+#[test]
+fn injected_clock_controls_snapshot_time_without_system_time() {
+    let clock = TestClock::new(1234);
+    let snapshot = Snapshot::at(clock.now(), "display".into(), vec![]);
+    assert_eq!(snapshot.end_time().as_millis(), 1234);
+    clock.set(5678);
+    assert_eq!(clock.now().as_millis(), 5678);
+}
+
+#[test]
+fn cancellation_is_explicit_and_adapter_reports_unified_code() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut process = TestLanguageProcess::default();
+    let request = LanguageRequest::new(
+        "hello",
+        Language::English,
+        Language::Chinese,
+        Ticket::new(1, 1, 1, 1),
+    );
+    let result = process.execute(request, &cancel);
+    assert_eq!(result, Err(AdapterError::new(ErrorCode::Cancelled)));
+}
+
+#[test]
+fn language_job_transitions_reject_invalid_results_after_cancel() {
+    let mut job = LanguageJob::new(
+        1,
+        5,
+        RevisionSet::default().input(),
+        Language::English,
+        Language::Chinese,
+    );
+    assert_eq!(job.stage(), LanguageJobStage::Queued);
+    job.cancel().unwrap();
+    assert_eq!(job.stage(), LanguageJobStage::Cancelled);
+    assert!(job.complete(LanguageResponse::new("late".into())).is_err());
+}
+
+#[test]
+fn session_reason_is_preserved_when_invalidated() {
+    let mut session = Session::new(42);
+    session
+        .invalidate(SessionInvalidationReason::SourceChanged)
+        .unwrap();
+    assert_eq!(
+        session.invalidation_reason(),
+        Some(SessionInvalidationReason::SourceChanged)
+    );
+    assert!(
+        session
+            .invalidate(SessionInvalidationReason::Locked)
+            .is_err()
+    );
+}
+
+#[test]
+fn test_adapters_share_the_same_cancellation_and_error_contract() {
+    let token = CancellationToken::new();
+    let mut monitor = TestMonitorSource::new();
+    let monitor_error = monitor
+        .sample(
+            fb_core::MonitorRequest {
+                at: fb_core::MonoTime::from_millis(1),
+            },
+            &token,
+        )
+        .unwrap_err();
+    assert_eq!(monitor_error.code(), ErrorCode::Unavailable);
+
+    let mut capture = TestCaptureSource::new();
+    capture.push(Ok(CaptureFrame {
+        width: 1,
+        height: 1,
+        rgba8: vec![0, 0, 0, 255],
+    }));
+    let frame = capture
+        .capture(
+            CaptureRequest {
+                capture: CaptureId::new(1),
+                rect_px: RectPx::new(0, 0, 1, 1),
+            },
+            &token,
+        )
+        .unwrap();
+    assert_eq!(frame.width, 1);
+
+    let mut sink = TestOutputSink::new();
+    let receipt = sink
+        .write(
+            OutputRequest {
+                capture: CaptureId::new(1),
+                revision: Revision::new(1),
+            },
+            b"png",
+            &token,
+        )
+        .unwrap();
+    assert_eq!(receipt.bytes_written, 3);
+
+    token.cancel();
+    let mut process = TestLanguageProcess::new();
+    let error = process
+        .execute(
+            LanguageRequest::new(
+                "text".to_string(),
+                Language::Auto,
+                Language::English,
+                Ticket::new(1, 1, 1, 1),
+            ),
+            &token,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Cancelled);
+}
+
+#[test]
+fn error_codes_distinguish_failure_modes() {
+    let codes = [
+        ErrorCode::Cancelled,
+        ErrorCode::TimedOut,
+        ErrorCode::Rejected,
+        ErrorCode::Unavailable,
+        ErrorCode::Crashed,
+    ];
+    for (index, code) in codes.iter().enumerate() {
+        assert_eq!(AdapterError::new(*code).code(), *code);
+        assert!(codes[index + 1..].iter().all(|other| other != code));
+    }
+}
