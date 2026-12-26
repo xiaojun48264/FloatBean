@@ -36,3 +36,6 @@ mod tests {
 
 mod contracts;
 pub use contracts::*;
+
+mod island;
+pub use island::*;

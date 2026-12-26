@@ -35,3 +35,6 @@ mod tests {
 
 mod shell;
 pub use shell::*;
+
+mod island;
+pub use island::*;
