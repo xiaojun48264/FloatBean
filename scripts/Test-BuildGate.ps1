@@ -1,4 +1,8 @@
 #Requires -Version 7.2
+[CmdletBinding()]
+param(
+    [string]$ReportDirectory = ''
+)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $results = Join-Path $root 'docs/architecture/verification/results'
@@ -7,6 +11,8 @@ $baselineStamp = Join-Path $results 'default-j3.json'
 $judge = Join-Path $root 'scripts/Compare-Build.ps1'
 $case = Join-Path ([IO.Path]::GetTempPath()) ('FloatBean-q6-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $case | Out-Null
+$persistentReports = if ($ReportDirectory) { [IO.Path]::GetFullPath($ReportDirectory) } else { $case }
+New-Item -ItemType Directory -Force -Path $persistentReports | Out-Null
 function New-Case {
     param([string]$Name, [scriptblock]$Mutate)
     $rows = @(Import-Csv -LiteralPath $baseline)
@@ -18,13 +24,54 @@ function New-Case {
 }
 function Assert-Failure {
     param([string]$Name, [string]$Sample, [string]$Pattern)
-    $report = Join-Path $case "$Name-report.json"
+    $report = Join-Path $persistentReports "$Name-report.json"
     $output = @(& pwsh -NoProfile -File $judge -Baseline $baseline -Sample $Sample -ReportPath $report 2>&1)
     $status = $LASTEXITCODE
     if ($status -eq 0) { throw "$Name 应拒绝错误输入" }
     if (($output -join "`n") -notmatch $Pattern) { throw "$Name 错误不符合预期: $($output -join ' ')" }
     if (-not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "$Name 失败时未保留报告" }
     Write-Output "PASS $Name"
+}
+function Assert-MetricFailure {
+    param([string]$Name, [string]$Sample, [string]$Pattern)
+    $report = Join-Path $persistentReports "$Name-report.json"
+    $output = @(& pwsh -NoProfile -File $judge -Baseline $metricBaseline -Sample $Sample -ReportPath $report 2>&1)
+    $status = $LASTEXITCODE
+    if ($status -eq 0) { throw "$Name 应拒绝错误输入" }
+    if (($output -join "`n") -notmatch $Pattern) { throw "$Name 错误不符合预期: $($output -join ' ')" }
+    if (-not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "$Name 失败时未保留报告" }
+    Write-Output "PASS $Name"
+}
+function New-MetricCase {
+    param([string]$Name, [scriptblock]$Mutate)
+    $rows = @(Import-Csv -LiteralPath $baseline)
+    foreach ($row in $rows) {
+        $isWarm = $row.scenario -like 'warm_*' -and [int]$row.units -eq 0
+        $row | Add-Member -NotePropertyName compile_ms -NotePropertyValue '1' -Force
+        $row | Add-Member -NotePropertyName link_ms -NotePropertyValue '1' -Force
+        $row | Add-Member -NotePropertyName queue_ms -NotePropertyValue '0' -Force
+        $row | Add-Member -NotePropertyName test_ms -NotePropertyValue '1' -Force
+        $row | Add-Member -NotePropertyName cache_restore_ms -NotePropertyValue '0' -Force
+        $row | Add-Member -NotePropertyName cache_hit -NotePropertyValue ($(if ($isWarm) { '1' } else { '0' })) -Force
+        $row | Add-Member -NotePropertyName affected_packages -NotePropertyValue 'fb-core' -Force
+    }
+    $affectedRows = @($rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 5 | ForEach-Object {
+        $copy = [pscustomobject]@{}
+        foreach ($property in $_.PSObject.Properties) { $copy | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+        $copy.scenario = 'warm_affected'
+        $copy
+    })
+    $rows = @($rows) + $affectedRows
+    if ($Mutate) { & $Mutate $rows }
+    $csv = Join-Path $case "$Name.csv"
+    $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
+    $stamp = Get-Content -LiteralPath $baselineStamp -Raw | ConvertFrom-Json
+    $stamp.format = 2
+    $stamp | Add-Member -NotePropertyName scope -NotePropertyValue 'Full' -Force
+    $stamp | Add-Member -NotePropertyName cache_key -NotePropertyValue 'windows-msvc|1.99.1|debug|default|3|D5191F9875E9A4C39528B8F686EF1979D57F8F7FBA6B69AE6A34066C2086E425' -Force
+    $stamp | Add-Member -NotePropertyName affected_packages -NotePropertyValue @('fb-core') -Force
+    $stamp | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $case "$Name.json") -Encoding utf8
+    return $csv
 }
 try {
     Assert-Failure 'rune-hot' (New-Case 'rune-hot' { param($rows) ($rows | Where-Object scenario -eq 'warm_core_test' | Select-Object -First 1).rune_units = 1 }) 'Rune'
@@ -44,15 +91,24 @@ try {
 
     $slow = New-Case 'slow' { param($rows) foreach ($row in $rows) { if ($row.scenario -in @('warm_core_test','edit_core_test','warm_check','warm_dev','warm_workspace_test','edit_ui_dev','edit_core_dev')) { $row.wall_ms = ([double]$row.wall_ms + 500).ToString([Globalization.CultureInfo]::InvariantCulture) } } }
     $normal = New-Case 'normal' { param($rows) }
-    $firstReport = Join-Path $case 'first-report.json'
+    $firstReport = Join-Path $persistentReports 'first-report.json'
     & pwsh -NoProfile -File $judge -Baseline $baseline -Sample $slow -Recheck $normal -FailOnSlowdown -ReportPath $firstReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '首轮超线、复测恢复时错误阻断' }
     if (-not (Test-Path -LiteralPath $firstReport -PathType Leaf)) { throw '首轮 Q6 报告缺失' }
-    $repeatReport = Join-Path $case 'repeat-report.json'
+    $repeatReport = Join-Path $persistentReports 'repeat-report.json'
     & pwsh -NoProfile -File $judge -Baseline $baseline -Sample $slow -Recheck $slow -FailOnSlowdown -ReportPath $repeatReport 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { throw 'Q6 连续两轮超线却未阻断' }
     if (-not (Test-Path -LiteralPath $repeatReport -PathType Leaf)) { throw '阻断时未保留 Q6 报告' }
     Write-Output 'PASS q6 dual threshold and report preservation'
+
+    $metricCase = New-MetricCase 'metrics-valid'
+    $metricBaseline = $metricCase
+    $metricReport = Join-Path $case 'metrics-valid-report.json'
+    & pwsh -NoProfile -File $judge -Baseline $metricCase -Sample $metricCase -ReportPath $metricReport 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '有效分阶段计时记录被错误拒绝' }
+    Assert-MetricFailure 'missing-phase-metric' (New-MetricCase 'missing-phase-metric' { param($rows) $rows[0].compile_ms = '' }) '编译阶段'
+    Assert-MetricFailure 'cache-pollution' (New-MetricCase 'cache-pollution' { param($rows) $row = $rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 1; $row.cache_hit = '0'; $row.units = '1' }) '缓存污染'
+    Assert-MetricFailure 'affected-package-mismatch' (New-MetricCase 'affected-package-mismatch' { param($rows) $rows[0].affected_packages = 'fb-ui' }) '受影响包'
 } finally {
     if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
 }

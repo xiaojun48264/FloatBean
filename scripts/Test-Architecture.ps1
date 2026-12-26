@@ -1,8 +1,8 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [ValidateSet('Core','Full')][string]$Scope = 'Core',
-    [ValidateRange(1,64)][int]$Workers = 3,
+    [ValidateSet('Core','UI','Windows','Language','Full')][string]$Scope = 'Core',
+    [ValidateRange(1,64)][int]$Workers = [Math]::Min(64, [Math]::Max(1, [Environment]::ProcessorCount)),
     [string]$ManifestPath = (Join-Path $PSScriptRoot '..' 'Cargo.toml'),
     [string]$ReportPath = '',
     [switch]$Offline
@@ -20,7 +20,7 @@ if ($reportPathWasExplicit -and (Test-Path -LiteralPath $ReportPath)) {
 }
 $manifest = [IO.Path]::GetFullPath($ManifestPath)
 $root = Split-Path -Parent $manifest
-$report = [ordered]@{ scope = $Scope; manifest = $manifest; checks = @(); passed = $false }
+$report = [ordered]@{ scope = $Scope; manifest = $manifest; checks = @(); passed = $false; scope_packages = @() }
 $oldColor = $env:CARGO_TERM_COLOR
 $env:CARGO_TERM_COLOR = 'never'
 
@@ -129,6 +129,27 @@ try {
     Add-ArchitectureCheck 'language-boundary' (@($direct['fb-language'] | Where-Object { $_ -in @('fb-ui','fb-metrics','fb-image','fb-win') }).Count -eq 0) '语言进程不得依赖 UI、监控或取景'
     Add-ArchitectureCheck 'wire-boundary' (@($direct['fb-wire'] | Where-Object { $_ -ne $null }).Count -eq 0) 'fb-wire 必须保持独立协议边界'
 
+    $scopePackages = switch ($Scope) {
+        'Core' { @('fb-core','fb-metrics','fb-image','fb-win','fb-wire') }
+        'UI' { @('fb-ui','floatbean') }
+        'Windows' { @('fb-win','floatbean') }
+        'Language' { @('fb-wire','fb-language','floatbean') }
+        default { @() }
+    }
+    $report.scope_packages = $scopePackages
+    if ($Scope -ne 'Full') {
+        $scopedCheck = @('check','--all-targets','--locked','-j',"$Workers")
+        foreach ($package in $scopePackages) { $scopedCheck += @('-p',$package) }
+        if ($Offline) { $scopedCheck += '--offline' }
+        & cargo @scopedCheck
+        if ($LASTEXITCODE -ne 0) { throw "$Scope 范围 cargo check 失败" }
+        $scopedTest = @('test','--locked','-j',"$Workers")
+        foreach ($package in $scopePackages) { $scopedTest += @('-p',$package) }
+        if ($Offline) { $scopedTest += '--offline' }
+        & cargo @scopedTest
+        if ($LASTEXITCODE -ne 0) { throw "$Scope 范围 cargo test 失败" }
+        Add-ArchitectureCheck "scoped-build-$Scope" $true "$Scope 范围已检查 $($scopePackages -join ',')"
+    }
     if ($Scope -eq 'Full') {
         $checkArgs = @('check','--workspace','--all-targets','--locked','-j',"$Workers")
         if ($Offline) { $checkArgs += '--offline' }

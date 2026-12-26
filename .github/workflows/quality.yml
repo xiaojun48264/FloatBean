@@ -42,6 +42,10 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Core -Offline
 
+      - name: Affected package detection checks
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-AffectedPackages.ps1
+
       - name: R0 regression
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-R0.ps1 -Offline
@@ -52,8 +56,16 @@ jobs:
 
       - name: Build gate checks
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1
+        run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1 -ReportDirectory ./artifacts/build-gate
 
       - name: Verification build comparison checks
         shell: pwsh
         run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1
+
+      - name: Upload quality reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatbean-quality-reports
+          path: artifacts/**/*.json
+          if-no-files-found: warn

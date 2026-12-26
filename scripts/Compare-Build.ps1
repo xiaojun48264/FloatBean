@@ -13,8 +13,11 @@ $thresholdMs = 100.0
 $thresholdPct = 20.0
 $timed = @('warm_core_test','edit_core_test','warm_check','warm_dev','warm_workspace_test','edit_ui_dev','edit_core_dev')
 $single = @('cold_core_test','cold_check','cold_dev','tests_after_dev','restore_ui','restored_tests')
-$slowdownAllowsRune = @('cold_check','cold_dev','cold_release')
-$known = $timed + $single + @('cold_release')
+$affectedTimed = @('warm_affected')
+$affectedSingle = @('cold_affected')
+$slowdownAllowsRune = @('cold_check','cold_dev','cold_affected','cold_release')
+$known = $timed + $single + $affectedTimed + $affectedSingle + @('cold_release')
+$phaseColumns = @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms','cache_hit','affected_packages')
 $report = [ordered]@{
     format = 1
     threshold_ms = $thresholdMs
@@ -23,6 +26,10 @@ $report = [ordered]@{
     baseline = [IO.Path]::GetFullPath($Baseline)
     sample = [IO.Path]::GetFullPath($Sample)
     recheck = if ($Recheck) { [IO.Path]::GetFullPath($Recheck) } else { $null }
+    phase_columns = $phaseColumns
+    cold_builds_descriptive_only = $true
+    affected_packages = @()
+    cache_key = $null
     scenarios = @()
     blocked = $false
     passed = $false
@@ -44,7 +51,7 @@ function Read-FloatBeanStamp {
     $metadataPath = [IO.Path]::ChangeExtension($Path, '.json')
     if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) { throw "缺少计时记录的同名元数据 $metadataPath" }
     $stamp = Get-Content -LiteralPath $metadataPath -Raw -Encoding utf8 | ConvertFrom-Json
-    if ($stamp.format -ne 1 -or $stamp.preset -notin @('default','desktop-subset') -or
+    if ($stamp.format -notin @(1,2) -or $stamp.preset -notin @('default','desktop-subset') -or
         $stamp.jobs -notin (1..64) -or $stamp.rounds -notin (5..30) -or
         -not $stamp.toolchain -or $stamp.lock_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or
         $stamp.manifest_sha256 -notmatch '^[0-9a-fA-F]{64}$' -or
@@ -53,15 +60,26 @@ function Read-FloatBeanStamp {
         @($stamp.toolchain | Where-Object { $_ -match '^host: x86_64-pc-windows-msvc$' }).Count -eq 0) {
         throw "计时元数据不完整或工具链不符合 Rust 1.99.1 MSVC 基线 $metadataPath"
     }
+    if ($stamp.format -eq 2 -and ([string]$stamp.scope -notin @('Core','UI','Windows','Language','Full') -or
+        [string]::IsNullOrWhiteSpace([string]$stamp.cache_key) -or @($stamp.affected_packages).Count -eq 0)) {
+        throw "分阶段计时元数据缺少范围、缓存键或受影响包 $metadataPath"
+    }
     return $stamp
 }
 function Assert-SameStamp {
     param([object]$Expected, [object]$Actual, [string]$Label)
+    $sameExtendedStamp = $true
+    if ($Expected.format -eq 2) {
+        $expectedPackages = @($Expected.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
+        $actualPackages = @($Actual.affected_packages | ForEach-Object { [string]$_ } | Sort-Object)
+        $sameExtendedStamp = [string]$Expected.cache_key -ceq [string]$Actual.cache_key -and (($expectedPackages -join ',') -ceq ($actualPackages -join ','))
+    }
     if ($Expected.format -ne $Actual.format -or $Expected.preset -cne $Actual.preset -or
         $Expected.jobs -ne $Actual.jobs -or $Expected.rounds -ne $Actual.rounds -or
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
-        [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256) {
+        [string]$Expected.manifest_sha256 -ine [string]$Actual.manifest_sha256 -or
+        ($Expected.format -eq 2 -and -not $sameExtendedStamp)) {
         throw "$Label 的并行度、轮次、特性、清单、锁文件或工具链不一致"
     }
 }
@@ -69,17 +87,29 @@ function Read-FloatBeanRows {
     param([string]$Path, [object]$Stamp)
     $rows = @(Import-Csv -LiteralPath $Path -Encoding utf8)
     if ($rows.Count -eq 0) { throw "空计时集 $Path" }
+    $requiredSingle = @($single)
+    $requiredTimed = @($timed)
+    if ($Stamp.format -eq 2) {
+        switch ([string]$Stamp.scope) {
+            'Core' { $requiredSingle = @('cold_core_test'); $requiredTimed = @('warm_core_test','edit_core_test') }
+            'Language' { $requiredSingle = @(); $requiredTimed = @() }
+            'UI' { $requiredSingle = @('cold_check','cold_dev','tests_after_dev'); $requiredTimed = @('warm_check','warm_dev','warm_workspace_test','edit_ui_dev') }
+            'Windows' { $requiredSingle = @('cold_check','cold_dev','tests_after_dev'); $requiredTimed = @('warm_check','warm_dev','warm_workspace_test') }
+            default { }
+        }
+    }
     if (@($rows | Where-Object scenario -eq 'cold_release').Count -gt 1) { throw "发布构建样本重复 $Path" }
-    foreach ($scene in $single) {
+    foreach ($scene in $requiredSingle) {
         if (@($rows | Where-Object scenario -eq $scene).Count -ne 1) { throw "缺少或重复 $scene" }
     }
-    foreach ($scene in $timed) {
+    foreach ($scene in ($requiredTimed + $affectedTimed)) {
         $trials = @($rows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.trial } | Sort-Object)
+        if ($trials.Count -eq 0) { continue }
         if (($trials -join ',') -ne ((1..$Stamp.rounds) -join ',')) { throw "试次与元数据不一致 $scene" }
     }
     foreach ($row in $rows) {
         if ($row.scenario -cnotin $known -or $row.trial -notmatch '^[1-9][0-9]*$' -or
-            ($row.scenario -notin $timed -and $row.trial -ne '1')) { throw "未知场景或无效序号 $($row.scenario)" }
+            ($row.scenario -notin ($timed + $affectedTimed) -and $row.trial -ne '1')) { throw "未知场景或无效序号 $($row.scenario)" }
         if ($row.command -notmatch '^cargo .+ -j [1-9][0-9]*$' -or [int]$row.jobs -ne $Stamp.jobs -or
             $row.command -notmatch (' -j ' + $row.jobs + '$')) { throw "命令或并行度不一致 $($row.scenario)" }
         if ($row.exit -ne '0' -or $row.units -notmatch '^\d+$' -or $row.rune_units -notmatch '^\d+$' -or
@@ -90,9 +120,29 @@ function Read-FloatBeanRows {
         if ($row.scenario -notin $slowdownAllowsRune -and $runeUnits -gt 0) { throw "出现不应发生的 Rune 重编 $($row.scenario)" }
         if ($row.scenario -in $slowdownAllowsRune -and $runeUnits -eq 0) { throw "缺少 Rune 编译记录 $($row.scenario)" }
         if ($row.scenario -like 'edit_*' -and $units -lt 1) { throw "源码变更未触发编译 $($row.scenario)" }
+        if ($Stamp.format -eq 2) {
+            $names = @($row.PSObject.Properties.Name)
+            foreach ($column in $phaseColumns) {
+                if ($column -notin $names) { throw "缺少分阶段计时列 $column $($row.scenario)" }
+            }
+            foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
+                if ($row.$column -notmatch '^\d+(\.\d+)?$' -or [double]$row.$column -lt 0) {
+                    $label = switch ($column) { 'compile_ms' { '编译阶段' } 'link_ms' { '链接阶段' } 'queue_ms' { '排队阶段' } 'test_ms' { '测试阶段' } default { '缓存恢复阶段' } }
+                    throw "无效${label}计时 $($row.scenario)"
+                }
+            }
+            if ($row.cache_hit -notin @('0','1')) { throw "无效缓存命中标记 $($row.scenario)" }
+            $actualPackages = @(([string]$row.affected_packages) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+            $expectedPackages = @($Stamp.affected_packages | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+            if (($actualPackages -join ',') -cne ($expectedPackages -join ',')) { throw "受影响包与计时元数据不一致 $($row.scenario)" }
+            if ($row.scenario -like 'warm_*' -and ($row.cache_hit -ne '1' -or $units -gt 0)) {
+                throw "缓存污染导致热构建重新编译 $($row.scenario)"
+            }
+        }
     }
-    foreach ($scene in $timed) {
+    foreach ($scene in ($timed + $affectedTimed)) {
         $sceneRows = @($rows | Where-Object scenario -eq $scene)
+        if ($sceneRows.Count -eq 0) { continue }
         $command = [string]$sceneRows[0].command
         if (@($sceneRows | Where-Object { [string]$_.command -cne $command }).Count -gt 0) {
             throw "同一场景的命令身份不一致 $scene"
@@ -137,6 +187,9 @@ try {
     $sampleStamp = Read-FloatBeanStamp $samplePath
     $baseRows = Read-FloatBeanRows $basePath $baseStamp
     $sampleRows = Read-FloatBeanRows $samplePath $sampleStamp
+    $report.format = $baseStamp.format
+    $report.affected_packages = @($baseStamp.affected_packages)
+    $report.cache_key = if ($baseStamp.format -eq 2) { [string]$baseStamp.cache_key } else { $null }
     Assert-SameStamp $baseStamp $sampleStamp '样本'
     Assert-SameCommands $baseRows $sampleRows '样本'
     $recheckRows = $null
@@ -149,12 +202,37 @@ try {
         Assert-SameStamp $baseStamp $recheckStamp '复测'
         Assert-SameCommands $baseRows $recheckRows '复测'
     }
-    foreach ($scene in $timed) {
+    $compareScenes = @($timed)
+    if ($baseStamp.format -eq 2) {
+        switch ([string]$baseStamp.scope) {
+            'Core' { $compareScenes = @('warm_core_test','edit_core_test') }
+            'Language' { $compareScenes = @() }
+            'UI' { $compareScenes = @('warm_check','warm_dev','warm_workspace_test','edit_ui_dev') }
+            'Windows' { $compareScenes = @('warm_check','warm_dev','warm_workspace_test') }
+            default { }
+        }
+    }
+    if ($baseStamp.format -eq 2) {
+        $compareScenes += @($affectedTimed | Where-Object { @($baseRows | Where-Object scenario -eq $_).Count -gt 0 })
+    }
+    foreach ($scene in $compareScenes) {
         $baseMedian = Get-FloatBeanMedian @($baseRows | Where-Object scenario -eq $scene)
         $sampleMedian = Get-FloatBeanMedian @($sampleRows | Where-Object scenario -eq $scene)
         $sampleDelta = $sampleMedian - $baseMedian
         $samplePct = if ($baseMedian -eq 0) { 0 } else { 100.0 * $sampleDelta / $baseMedian }
         $sampleSlow = $sampleDelta -gt $thresholdMs -and $samplePct -gt $thresholdPct
+        $sampleMetricSummary = $null
+        $baseMetricSummary = $null
+        if ($baseStamp.format -eq 2) {
+            $baseMetricSummary = [ordered]@{}
+            $sampleMetricSummary = [ordered]@{}
+            foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
+                $baseMetricSummary[$column] = Get-FloatBeanMedian @($baseRows | Where-Object scenario -eq $scene | ForEach-Object { [pscustomobject]@{ wall_ms = $_.$column } })
+                $sampleMetricSummary[$column] = Get-FloatBeanMedian @($sampleRows | Where-Object scenario -eq $scene | ForEach-Object { [pscustomobject]@{ wall_ms = $_.$column } })
+            }
+            $baseMetricSummary['cache_hit'] = @($baseRows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.cache_hit } | Sort-Object | Select-Object -Last 1)
+            $sampleMetricSummary['cache_hit'] = @($sampleRows | Where-Object scenario -eq $scene | ForEach-Object { [int]$_.cache_hit } | Sort-Object | Select-Object -Last 1)
+        }
         $recheckSlow = $false
         $recheckMedian = $null
         $recheckDelta = $null
@@ -167,8 +245,26 @@ try {
         }
         $blocked = $sampleSlow -and $recheckSlow
         $result = if ($blocked) { 'blocked' } elseif ($sampleSlow) { 'remeasure' } else { 'pass' }
-        $report.scenarios += [ordered]@{ scenario=$scene; baseline_ms=$baseMedian; sample_ms=$sampleMedian; sample_delta_ms=$sampleDelta; sample_change_pct=[math]::Round($samplePct,1); recheck_ms=$recheckMedian; recheck_delta_ms=$recheckDelta; recheck_change_pct=if($null -eq $recheckPct){$null}else{[math]::Round($recheckPct,1)}; result=$result }
+        $report.scenarios += [ordered]@{ scenario=$scene; baseline_ms=$baseMedian; sample_ms=$sampleMedian; sample_delta_ms=$sampleDelta; sample_change_pct=[math]::Round($samplePct,1); baseline_metrics=$baseMetricSummary; sample_metrics=$sampleMetricSummary; recheck_ms=$recheckMedian; recheck_delta_ms=$recheckDelta; recheck_change_pct=if($null -eq $recheckPct){$null}else{[math]::Round($recheckPct,1)}; result=$result }
         if ($blocked) { $report.blocked = $true }
+    }
+    foreach ($scene in ($single + $affectedSingle + @('cold_release'))) {
+        $baseCold = @($baseRows | Where-Object scenario -eq $scene)
+        $sampleCold = @($sampleRows | Where-Object scenario -eq $scene)
+        if ($baseCold.Count -eq 0 -or $sampleCold.Count -eq 0) { continue }
+        $report.scenarios += [ordered]@{
+            scenario=$scene
+            baseline_ms=(Get-FloatBeanMedian $baseCold)
+            sample_ms=(Get-FloatBeanMedian $sampleCold)
+            sample_delta_ms=((Get-FloatBeanMedian $sampleCold) - (Get-FloatBeanMedian $baseCold))
+            sample_change_pct=$null
+            baseline_metrics=$null
+            sample_metrics=$null
+            recheck_ms=$null
+            recheck_delta_ms=$null
+            recheck_change_pct=$null
+            result='descriptive'
+        }
     }
     if ($report.blocked -and $FailOnSlowdown) { throw 'Q6 双阈值在连续两轮中均超线' }
     $report.passed = $true
