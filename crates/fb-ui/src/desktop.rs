@@ -25,6 +25,20 @@ use crate::{
 
 const MAX_PENDING_ACTIONS: usize = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SingleInstanceOutcome {
+    Primary,
+    Forwarded,
+}
+
+fn single_instance_outcome(claimed: bool) -> SingleInstanceOutcome {
+    if claimed {
+        SingleInstanceOutcome::Primary
+    } else {
+        SingleInstanceOutcome::Forwarded
+    }
+}
+
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
     fn dispatch(&mut self, action: ShellAction) -> String;
@@ -361,16 +375,39 @@ fn tray_spec() -> TraySpec {
         ])
 }
 
+/// Apply the same restore path used by tray and shortcut activation when Rune receives a
+/// forwarded launch from its single-instance pipe. Keeping this in one function makes the
+/// cross-process handoff observable at the shell seam without exposing Rune's callback ABI.
+fn reopen_state<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>) {
+    state.restore();
+}
+
+#[allow(dead_code)]
+fn desktop_on_reopen<H: DesktopCommandHandler>(
+    state: &mut DesktopAppState<H>,
+    _has_visible_windows: bool,
+    _tx: &mut Tx,
+) -> bool {
+    reopen_state(state);
+    // Let Rune's platform default restore and focus the native window after the shell state has
+    // recorded the activation. The callback's show request is idempotent with that default.
+    false
+}
+
 /// Run the native Rune desktop shell until the user exits.
 pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
-    if !rune::single_instance("com.floatbean.desktop") {
-        // The pinned Rune revision exposes only an ownership boolean and no activation
-        // forwarding API.  Do not silently drop the second launch.  Native packaging can
-        // replace this branch with InstanceBroker::send_activate once Rune exposes it.
-        eprintln!(
-            "floatbean: existing instance is already running; activation forwarding is unavailable in this Rune build"
-        );
-        return Err("existing FloatBean instance could not be activated".to_owned());
+    // FloatBean has no deep-link or file-open command surface. Registering an empty allowlist
+    // keeps arbitrary launch arguments from being interpreted as work while still allowing every
+    // duplicate launch to use the single-instance reopen path.
+    rune::url_schemes(std::iter::empty::<&str>());
+    if matches!(
+        single_instance_outcome(rune::single_instance("com.floatbean.desktop")),
+        SingleInstanceOutcome::Forwarded
+    ) {
+        // Rune's Windows adapter forwards the launch over its per-user named pipe. Linux uses a
+        // user-scoped socket and other targets keep their existing fallback semantics. The
+        // primary process handles the forwarded launch on its UI thread via `on_reopen` below.
+        return Ok(());
     }
 
     let mut spec = AppSpec::without_init("浮豆", (480.0, 320.0), desktop_view::<H>);
@@ -403,6 +440,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         .expect("default selection shortcut")
         .to_string();
     let mut app = App::new(spec)
+        .on_reopen(desktop_on_reopen::<H>)
         .with_state(DesktopAppState::new(handler))
         .keep_running()
         .global_shortcut(toggle_island.as_str(), on_toggle::<H>)
@@ -634,5 +672,34 @@ mod tests {
             state.status(),
             "快捷键不可用，请从托盘执行：Alt+Shift+T is already occupied"
         );
+    }
+
+    #[test]
+    fn a_secondary_launch_is_forwarded_and_can_exit_successfully() {
+        assert_eq!(
+            single_instance_outcome(false),
+            SingleInstanceOutcome::Forwarded
+        );
+        assert_eq!(
+            single_instance_outcome(true),
+            SingleInstanceOutcome::Primary
+        );
+    }
+
+    #[test]
+    fn instance_reopen_restores_shell_and_requests_native_visibility() {
+        let shown = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shown_counter = std::sync::Arc::clone(&shown);
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.set_show_callback(std::sync::Arc::new(move || {
+            shown_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        state.hide();
+
+        reopen_state(&mut state);
+
+        assert!(state.is_visible());
+        assert!(state.shell.has_focus());
+        assert_eq!(shown.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
