@@ -38,3 +38,6 @@ pub use shell::*;
 
 mod island;
 pub use island::*;
+
+mod accessibility;
+pub use accessibility::*;
