@@ -32,6 +32,12 @@ impl MemorySelectionAutomation {
         Self::default()
     }
 
+    pub fn with_response(response: AutomationSelection) -> Self {
+        let mut automation = Self::new();
+        automation.push_selection(response);
+        automation
+    }
+
     pub fn push(&mut self, response: Result<AutomationSelection, SelectionQueryError>) {
         self.responses.push_back(response);
     }
