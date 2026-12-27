@@ -4,6 +4,49 @@ use fb_image::{
     FrozenMetricsSnapshot, MaskColor, MetricKind, MetricPoint, MetricSeriesSnapshot, MetricUnit,
     PixelExtent, StatusEntry, compose,
 };
+#[test]
+fn plot_connects_samples_but_leaves_missing_intervals_empty() {
+    let render = |middle| {
+        let points = [Some(0.25), middle, Some(0.75)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                MetricPoint::new(
+                    MonoTime::from_millis(i as u64 * 1000),
+                    v,
+                    MetricUnit::Fraction,
+                )
+            })
+            .collect();
+        let series = MetricSeriesSnapshot::new(
+            DeviceIdentity::new(DeviceKind::Cpu, 1, DeviceGeneration::new(1)),
+            MetricKind::CpuTotal,
+            points,
+        );
+        let c = crop();
+        CompositeRequest::new(c.clone(), c.source_revision())
+            .unwrap()
+            .with_performance(FrozenMetricsSnapshot::new(
+                MonoTime::from_millis(2000),
+                vec![series],
+            ))
+            .select_metric(MetricKind::CpuTotal)
+            .unwrap()
+            .render()
+            .unwrap()
+    };
+    let crosses = |c: &fb_image::Composite| {
+        let w = c.extent().width as usize;
+        c.rgba8()
+            .chunks_exact(w * 4)
+            // The bottom 44 px are the plot. Its legend also uses the line color.
+            .rev()
+            .take(44)
+            .any(|row| row[w..w + 4] == [64, 180, 220, 255])
+    };
+    assert!(crosses(&render(Some(0.5))));
+    assert!(!crosses(&render(None)));
+}
 
 fn crop() -> fb_image::MaskedCrop {
     let mut editor = EditorSession::new(
@@ -64,6 +107,33 @@ fn plain_composite_preserves_pixels_and_has_no_panel() {
     assert_eq!(image.extent(), base.extent());
     assert_eq!(image.rgba8(), base.rgba8());
     assert!(image.attached_metrics().is_empty());
+}
+
+#[test]
+fn narrow_image_keeps_opaque_masks_and_wraps_a_long_translation() {
+    let mut editor = fb_image::EditorSession::new(
+        fb_image::PixelExtent::new(3, 2),
+        vec![255; 24],
+        fb_core::RectPx::new(0, 0, 3, 2),
+        Revision::new(1),
+    )
+    .unwrap();
+    editor
+        .add_occlusion(
+            fb_core::RectPx::new(1, 1, 1, 1),
+            fb_image::MaskColor::new(0, 0, 0),
+        )
+        .unwrap();
+    let image = CompositeRequest::new(editor.masked_crop().unwrap(), editor.revision())
+        .unwrap()
+        .with_translation("浮豆测试文字".repeat(50))
+        .unwrap()
+        .render()
+        .unwrap();
+    assert!(image.extent().width >= 320);
+    assert!(image.extent().height > fb_image::COMPOSITE_PANEL_HEIGHT + 2);
+    let p = (image.extent().width as usize + (image.extent().width as usize - 3) / 2 + 1) * 4;
+    assert_eq!(&image.rgba8()[p..p + 4], &[0, 0, 0, 255]);
 }
 
 #[test]

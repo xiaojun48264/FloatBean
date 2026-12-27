@@ -2,7 +2,13 @@ use fb_core::{DeviceGeneration, MonoTime, Revision};
 
 use crate::{Annotation, AnnotationKind, MaskedCrop, PixelExtent};
 
-pub const COMPOSITE_PANEL_HEIGHT: u32 = 64;
+pub const COMPOSITE_PANEL_HEIGHT: u32 = 144;
+pub type GlyphRasterizer = fn(&str, u32) -> Option<(u32, u32, Vec<u8>)>;
+static GLYPHS: std::sync::OnceLock<GlyphRasterizer> = std::sync::OnceLock::new();
+pub fn install_glyph_rasterizer(render: GlyphRasterizer) {
+    let _ = GLYPHS.set(render);
+}
+
 const MAX_TEXT_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,12 +115,24 @@ pub struct SnapshotCoverage {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrozenMetricsSnapshot {
+    local_time: Option<String>,
     end_time: MonoTime,
     series: Vec<MetricSeriesSnapshot>,
 }
 impl FrozenMetricsSnapshot {
     pub fn new(end_time: MonoTime, series: Vec<MetricSeriesSnapshot>) -> Self {
-        Self { end_time, series }
+        Self {
+            end_time,
+            series,
+            local_time: None,
+        }
+    }
+    pub fn with_local_time(mut self, label: String) -> Self {
+        self.local_time = Some(label);
+        self
+    }
+    pub fn local_time(&self) -> Option<&str> {
+        self.local_time.as_deref()
     }
     pub const fn end_time(&self) -> MonoTime {
         self.end_time
@@ -234,7 +252,7 @@ impl CompositeRequest {
     }
     pub fn with_translation(mut self, text: impl Into<String>) -> Result<Self, ComposeError> {
         let text = text.into();
-        if text.len() > MAX_TEXT_BYTES {
+        if text.len() > 16 * 1024 {
             return Err(ComposeError::TextTooLong);
         }
         self.translation = Some(text);
@@ -359,36 +377,73 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         || !request.status.is_empty()
         || request.island_summary.is_some();
     let base_extent = request.base.extent();
+    let output_width = if append {
+        base_extent.width.max(480)
+    } else {
+        base_extent.width
+    };
+    let mut wrapped = Vec::new();
+    if let Some(value) = &request.translation {
+        for row in value.split('\n') {
+            let mut line = String::new();
+            for c in row.chars() {
+                if line.encode_utf16().count() >= ((output_width - 12) / 16) as usize {
+                    wrapped.push(std::mem::take(&mut line));
+                }
+                line.push(c);
+            }
+            wrapped.push(line);
+        }
+    }
     let panel_height = if append {
         let lines = request.status.len()
-            + usize::from(request.translation.is_some())
+            + wrapped.len()
             + usize::from(request.island_summary.is_some())
             + usize::from(!series.is_empty())
             + unique_device_count(&series);
-        u32::try_from((lines.saturating_mul(9) + 5).max(COMPOSITE_PANEL_HEIGHT as usize))
-            .unwrap_or(COMPOSITE_PANEL_HEIGHT)
+        u32::try_from(
+            ((lines + series.len()).saturating_mul(20) + 44).max(COMPOSITE_PANEL_HEIGHT as usize),
+        )
+        .unwrap_or(COMPOSITE_PANEL_HEIGHT)
     } else {
         0
     };
     let out_extent = PixelExtent::new(
-        base_extent.width,
-        base_extent.height.saturating_add(panel_height),
+        output_width,
+        base_extent
+            .height
+            .checked_add(panel_height)
+            .ok_or(ComposeError::InvalidBase)?,
     );
     let area = out_extent.checked_area().ok_or(ComposeError::InvalidBase)?;
-    let mut out = vec![0u8; area.saturating_mul(4)];
+    let bytes = area
+        .checked_mul(4)
+        .filter(|n| *n <= 256 * 1024 * 1024)
+        .ok_or(ComposeError::InvalidBase)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes)
+        .map_err(|_| ComposeError::InvalidBase)?;
+    out.resize(bytes, 0);
     let base_row = usize::try_from(base_extent.width)
         .map_err(|_| ComposeError::InvalidBase)?
         .saturating_mul(4);
     let out_row = usize::try_from(out_extent.width)
         .map_err(|_| ComposeError::InvalidBase)?
         .saturating_mul(4);
-    for y in 0..usize::try_from(base_extent.height).map_err(|_| ComposeError::InvalidBase)? {
-        let src = y.saturating_mul(base_row);
-        let dst = y.saturating_mul(out_row);
-        out[dst..dst + base_row].copy_from_slice(&request.base.rgba8()[src..src + base_row]);
-    }
+    let mut base = request.base.rgba8().to_vec();
     let rendered_annotations =
-        draw_annotations(&mut out, out_row, base_extent, request.base.annotations());
+        draw_annotations(&mut base, base_row, base_extent, request.base.annotations());
+    request.base.seal_masks(&mut base);
+    let inset = (output_width - base_extent.width) as usize / 2 * 4;
+    if output_width != base_extent.width {
+        for pixel in out.as_chunks_mut::<4>().0 {
+            *pixel = [24, 28, 36, 255]
+        }
+    }
+    for (y, line) in base.chunks_exact(base_row).enumerate() {
+        let dst = y * out_row + inset;
+        out[dst..dst + base_row].copy_from_slice(line);
+    }
     if append {
         let panel_start = usize::try_from(base_extent.height)
             .map_err(|_| ComposeError::InvalidBase)?
@@ -410,7 +465,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
             );
             line += 1;
         }
-        if let Some(text) = request.translation.as_deref() {
+        for text in &wrapped {
             draw_text(
                 &mut out,
                 out_row,
@@ -418,7 +473,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
                 0,
                 panel_start,
                 line,
-                &format!("translation: {text}"),
+                text,
                 [130, 220, 160, 255],
             );
             line += 1;
@@ -445,10 +500,16 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
                 panel_start,
                 line,
                 &format!(
-                    "trigger {}ms coverage {}..{}ms",
-                    snapshot.end_time().as_millis(),
-                    coverage.start.map(|value| value.as_millis()).unwrap_or(0),
-                    coverage.end.as_millis()
+                    "{}  ·  覆盖 {:.1} 秒",
+                    snapshot
+                        .local_time()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{}ms", snapshot.end_time().as_millis())),
+                    coverage
+                        .start
+                        .map_or(0, |start| coverage.end.saturating_duration_since(start))
+                        as f64
+                        / 1000.0
                 ),
                 [170, 185, 205, 255],
             );
@@ -467,12 +528,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
                     0,
                     panel_start,
                     line,
-                    &format!(
-                        "device {} {} gen {}",
-                        device_kind_label(device.kind),
-                        device.id,
-                        device.generation.value()
-                    ),
+                    &format!("{} {}", device_kind_label(device.kind), device.id),
                     [170, 185, 205, 255],
                 );
                 line += 1;
@@ -482,7 +538,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
             draw_series(
                 &mut out,
                 out_extent,
-                panel_start,
+                panel_start + line * 20 * out_row,
                 coverage.unwrap(),
                 &series,
             );
@@ -513,7 +569,7 @@ fn draw_series(
     let width = usize::try_from(extent.width).unwrap_or(0);
     let height = usize::try_from(extent.height).unwrap_or(0);
     let panel_h = height.saturating_sub(panel_start / row.max(1));
-    let chart_top = 36usize;
+    let chart_top = series.len() * 20;
     let chart_h = panel_h.saturating_sub(chart_top).max(1);
     let end = coverage.end.as_millis();
     let start = coverage.start.map(|s| s.as_millis()).unwrap_or(end);
@@ -523,7 +579,11 @@ fn draw_series(
             [220, 160, 64, 255],
             [132, 220, 120, 255],
             [208, 110, 180, 255],
-        ][index % 4];
+            [110, 150, 255, 255],
+            [255, 126, 100, 255],
+            [240, 210, 84, 255],
+            [124, 222, 193, 255],
+        ][index % 8];
         let values: Vec<_> = s
             .points()
             .iter()
@@ -546,17 +606,23 @@ fn draw_series(
             out,
             row,
             extent,
-            2 + i32::try_from(index.saturating_mul(72)).unwrap_or(0),
+            2,
             panel_start,
-            0,
+            index,
             &format!(
-                "{} {}",
+                "{}   末次 {}   峰值 {}",
                 metric_label(s.metric()),
+                format_metric_value(values.last().unwrap().1, unit),
                 format_metric_value(max, unit)
             ),
             color,
         );
-        for (point, value) in values {
+        let mut previous = None;
+        for point in s.points().iter().filter(|p| p.at() <= coverage.end) {
+            let Some(value) = point.value() else {
+                previous = None;
+                continue;
+            };
             let x = if end == start {
                 0
             } else {
@@ -566,15 +632,19 @@ fn draw_series(
                     / (end.saturating_sub(start) as u128)) as usize
             };
             let normalized = normalize_metric(value, unit, min, max);
-            let y = chart_top.saturating_add(chart_h.saturating_sub(
+            let y = chart_top.saturating_add(chart_h.saturating_sub(1).saturating_sub(
                 ((normalized * chart_h as f64) as usize).min(chart_h.saturating_sub(1)),
             ));
-            let offset = panel_start
-                + y.saturating_mul(row)
-                + x.min(width.saturating_sub(1)).saturating_mul(4);
-            if offset + 4 <= out.len() {
-                out[offset..offset + 4].copy_from_slice(&color);
+            let x = x.min(width.saturating_sub(1)) as i32;
+            let y = (panel_start / row + y) as i32;
+            if let Some((px, py, time)) = previous
+                && point.at().saturating_duration_since(time) <= 2000
+            {
+                draw_line(out, row, extent, px, py, x, y, color);
+            } else {
+                set_pixel(out, row, extent, x, y, color);
             }
+            previous = Some((x, y, point.at()));
         }
     }
 }
@@ -601,10 +671,11 @@ fn series_has_sample_until(
     metric: MetricKind,
 ) -> bool {
     series.metric() == metric
-        && series
-            .points()
-            .iter()
-            .any(|point| point.at() <= end_time && point.value().is_some())
+        && series.points().iter().any(|point| {
+            point.at() <= end_time
+                && end_time.saturating_duration_since(point.at()) < 60_000
+                && point.value().is_some()
+        })
 }
 
 fn visible_series(
@@ -614,7 +685,9 @@ fn visible_series(
     let points = series
         .points()
         .iter()
-        .filter(|point| point.at() <= end_time)
+        .filter(|point| {
+            point.at() <= end_time && end_time.saturating_duration_since(point.at()) < 60_000
+        })
         .cloned()
         .collect::<Vec<_>>();
     if points.iter().any(|point| point.value().is_some()) {
@@ -651,7 +724,7 @@ fn draw_annotations(
             AnnotationKind::Ellipse => [255, 190, 80, 255],
             AnnotationKind::Arrow => [100, 180, 255, 255],
             AnnotationKind::Brush => [100, 240, 150, 255],
-            AnnotationKind::Text(_) => [245, 245, 255, 255],
+            AnnotationKind::Text(_) => [230, 54, 30, 255],
         };
         let rect = annotation.rect;
         match &annotation.kind {
@@ -806,7 +879,7 @@ fn draw_text(
 ) {
     let y = i32::try_from(panel_start / row.max(1))
         .unwrap_or(0)
-        .saturating_add(i32::try_from(line.saturating_mul(9)).unwrap_or(i32::MAX));
+        .saturating_add(i32::try_from(line.saturating_mul(20)).unwrap_or(i32::MAX));
     draw_text_at(out, row, extent, x, y, text, color);
 }
 
@@ -819,6 +892,28 @@ fn draw_text_at(
     text: &str,
     color: [u8; 4],
 ) {
+    if let Some(renderer) = GLYPHS.get()
+        && let Some((w, h, mask)) = renderer(text, extent.width.saturating_sub(x.max(0) as u32))
+    {
+        for (i, alpha) in mask.into_iter().take(w as usize * h as usize).enumerate() {
+            if alpha == 0 {
+                continue;
+            }
+            let px = x + i as i32 % w as i32;
+            let py = y + i as i32 / w as i32;
+            if px < 0 || py < 0 || px >= extent.width as i32 || py >= extent.height as i32 {
+                continue;
+            }
+            let dst = py as usize * row + px as usize * 4;
+            for ch in 0..3 {
+                out[dst + ch] = ((u32::from(color[ch]) * u32::from(alpha)
+                    + u32::from(out[dst + ch]) * (255 - u32::from(alpha)))
+                    / 255) as u8;
+            }
+            out[dst + 3] = 255;
+        }
+        return;
+    }
     let mut cursor = x;
     for character in text.chars() {
         let seed = character as u32;
@@ -907,13 +1002,13 @@ fn metric_label(metric: MetricKind) -> &'static str {
         MetricKind::MemoryFraction => "MEM%",
         MetricKind::GpuUtilization => "GPU",
         MetricKind::GpuTemperature => "GPU_TEMP",
-        MetricKind::DiskReadBytesPerSecond => "DISK_R",
-        MetricKind::DiskWriteBytesPerSecond => "DISK_W",
+        MetricKind::DiskReadBytesPerSecond => "磁盘读取",
+        MetricKind::DiskWriteBytesPerSecond => "磁盘写入",
         MetricKind::DiskActivityFraction => "DISK%",
         MetricKind::VolumeAvailable => "VOL_AVAIL",
         MetricKind::VolumeTotal => "VOL_TOTAL",
-        MetricKind::NetworkReceiveBytesPerSecond => "NET_R",
-        MetricKind::NetworkTransmitBytesPerSecond => "NET_W",
+        MetricKind::NetworkReceiveBytesPerSecond => "网络下行",
+        MetricKind::NetworkTransmitBytesPerSecond => "网络上行",
         MetricKind::CpuLogical(_) => "CPU_LOGICAL",
         MetricKind::GpuDedicatedUsed => "GPU_DED_USED",
         MetricKind::GpuDedicatedTotal => "GPU_DED_TOTAL",

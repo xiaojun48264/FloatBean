@@ -21,6 +21,43 @@ fn crop() -> fb_image::MaskedCrop {
 }
 
 #[test]
+fn plain_png_flattens_annotations_and_keeps_the_mask_on_top() {
+    let mut editor = EditorSession::new(
+        fb_image::PixelExtent::new(24, 24),
+        vec![255; 24 * 24 * 4],
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    let before = fb_image::encode_png(&editor.masked_crop().unwrap()).unwrap();
+    editor
+        .add_annotation(fb_image::AnnotationKind::Arrow, RectPx::new(2, 2, 16, 16))
+        .unwrap();
+    let annotated = fb_image::encode_png(&editor.masked_crop().unwrap()).unwrap();
+    assert!(before != annotated);
+    editor
+        .add_occlusion(RectPx::new(0, 0, 24, 24), MaskColor::new(0, 0, 0))
+        .unwrap();
+    let masked = editor.masked_crop().unwrap();
+    let preview = fb_image::CompositeRequest::new(masked.clone(), editor.revision())
+        .unwrap()
+        .render()
+        .unwrap();
+    assert!(
+        preview
+            .rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255])
+    );
+    assert!(
+        fb_image::encode_png(&masked).unwrap()
+            == fb_image::encode_png(&preview.as_masked_crop()).unwrap()
+    );
+}
+
+#[test]
 fn png_has_only_image_chunks_and_expected_extent() {
     let protocol = SubmissionProtocol::new(Revision::new(8));
     let bytes = protocol
@@ -46,6 +83,37 @@ fn stale_revision_cancels_before_file_commit() {
         Err(SubmitError::StaleRevision { .. })
     ));
     assert!(!path.exists());
+}
+
+#[test]
+fn collision_never_removes_another_exports_temporary_file() {
+    let dir = tempfile_dir();
+    let temp = dir.join("shot.png.floatbean-tmp");
+    std::fs::write(&temp, b"another owner").unwrap();
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    assert!(protocol.export_file(&crop(), dir.join("shot.png")).is_err());
+    assert_eq!(std::fs::read(&temp).unwrap(), b"another owner");
+    std::fs::remove_file(temp).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn exact_save_does_not_silently_rename_or_overwrite() {
+    let directory = tempfile_dir();
+    let path = directory.join("shot.png");
+    std::fs::write(&path, b"original").unwrap();
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    assert!(protocol.save_exact(&crop(), &path, false).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(protocol.save_exact(&crop(), &path, true).unwrap(), path);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        fb_image::encode_png(&crop()).unwrap()
+    );
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]
@@ -76,6 +144,30 @@ impl ClipboardSink for Clipboard {
             Ok(())
         }
     }
+}
+
+#[test]
+fn revocation_while_clipboard_is_busy_stops_before_retry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Busy(Arc<AtomicBool>, usize);
+    impl ClipboardSink for Busy {
+        fn set_png(&mut self, _: &[u8]) -> Result<(), ClipboardError> {
+            self.1 += 1;
+            self.0.store(false, Ordering::Release);
+            Err(ClipboardError::Busy)
+        }
+    }
+    let mut sink = Busy(Arc::new(AtomicBool::new(true)), 0);
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    protocol.authorize_preview(sink.0.clone());
+    assert_eq!(
+        protocol.copy_to_clipboard(&crop(), &mut sink),
+        Err(SubmitError::Cancelled)
+    );
+    assert_eq!(sink.1, 1);
 }
 
 #[test]

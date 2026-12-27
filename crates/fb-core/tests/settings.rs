@@ -27,6 +27,56 @@ fn defaults_cover_product_settings_and_validate_ranges() {
 }
 
 #[test]
+fn island_settings_and_disabled_hotkeys_survive_a_restart() {
+    let path = temp_path("island");
+    let mut p = Preferences {
+        island: IslandPreferences {
+            primary_metrics: vec![IslandMetric::Disk, IslandMetric::Memory],
+            interaction_mode: fb_core::IslandMode::LongPress,
+            hover_delay_ms: 650,
+            show_activity: false,
+            hide_in_fullscreen: false,
+            reduced_motion: true,
+            placement_mode: IslandPlacementMode::PointerDisplay,
+        },
+        ..Default::default()
+    };
+    p.monitor.disk = false;
+    p.hotkeys.capture_region = Some("Alt+Ctrl+Q".into());
+    p.hotkeys.toggle_island = None;
+    PreferencesStore::at(&path).save(&p).unwrap();
+    let loaded = PreferencesStore::at(&path).load().unwrap();
+    let _ = std::fs::remove_file(path);
+    assert!(loaded.reset_fields.is_empty(), "{:?}", loaded.reset_fields);
+    assert_eq!(loaded.preferences, p);
+}
+
+#[test]
+fn an_imported_hotkey_collision_only_disables_the_conflicting_action() {
+    let path = temp_path("collision");
+    std::fs::write(&path, r#"{"schemaVersion":1,"island":{"reducedMotion":true},"hotkeys":{"captureRegion":"shift+alt+i"}}"#).unwrap();
+    let result = PreferencesStore::at(&path).load().unwrap();
+    let _ = std::fs::remove_file(path);
+    assert!(result.preferences.island.reduced_motion);
+    assert_eq!(
+        result.preferences.hotkeys.toggle_island.as_deref(),
+        Some("Alt+Shift+I")
+    );
+    assert_eq!(result.preferences.hotkeys.capture_region, None);
+    assert_eq!(result.reset_fields, ["hotkeys.capture_region"]);
+}
+
+#[test]
+fn modifier_order_case_and_aliases_cannot_hide_a_duplicate_hotkey() {
+    let mut p = Preferences::default();
+    p.hotkeys.capture_region = Some("ctrl+alt+q".into());
+    p.hotkeys.toggle_island = Some("Alt + Control + Q".into());
+    assert!(p.validate().is_err());
+    p.hotkeys.toggle_island = Some("Meta+Win+F".into());
+    assert!(p.validate().is_err());
+}
+
+#[test]
 fn save_and_load_round_trip_preferences() {
     let path = temp_path("roundtrip");
     let mut p = Preferences::default();

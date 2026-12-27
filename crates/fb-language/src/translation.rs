@@ -11,6 +11,118 @@ pub enum Language {
     English,
 }
 
+// The reviewed predictions are build inputs only to the gate. They are never
+// passed to the standalone model, which takes only the source string.
+pub const MARIAN_VERSION: &str = "opus-mt-int8-beam4-v1";
+const MARIAN_FILES: &str = include_str!("../../../engines/marian/files.sha256");
+#[path = "../../../engines/marian/src/identity.rs"]
+mod identity;
+
+pub fn engine_digest() -> [u8; 32] {
+    sha256(identity::inputs().as_bytes())
+}
+
+pub fn release_report(target: Language) -> Option<QualityReport> {
+    let rows = match target {
+        Language::Chinese => include_str!("../../../docs/reports/opus-mt/en-zh.tsv"),
+        Language::English => include_str!("../../../docs/reports/opus-mt/zh-en.tsv"),
+        Language::Auto => return None,
+    };
+    let reviewed = include_str!("../../../docs/reports/opus-mt/review.sha256");
+    let digest = sha256_hex(
+        [
+            MARIAN_VERSION,
+            &identity::inputs(),
+            include_str!("../evaluation/parallel.tsv"),
+            rows,
+        ]
+        .join("\0")
+        .replace("\r\n", "\n")
+        .as_bytes(),
+    );
+    if !reviewed
+        .lines()
+        .any(|line| line == format!("{} {digest}", target.name()))
+    {
+        return None;
+    }
+    let cases = fixed_quality_cases(target);
+    let mut predictions = Vec::new();
+    let mut correct = 0;
+    let mut key_correct = 0;
+    for (i, row) in rows.lines().skip(1).enumerate() {
+        let fields: Vec<_> = row.split('\t').collect();
+        let c = cases.get(i)?;
+        if fields.len() != 8
+            || fields[0].parse::<usize>().ok()? != i + 1
+            || fields[1] != c.category
+            || fields[2].parse::<bool>().ok()? != c.key
+            || fields[3] != c.source
+            || fields[4] != c.expected
+        {
+            return None;
+        }
+        let hit = fields[5] == c.expected;
+        correct += usize::from(hit);
+        key_correct += usize::from(hit && c.key);
+        predictions.push(Some(fields[5].to_owned()));
+    }
+    if predictions.len() != cases.len() {
+        return None;
+    }
+    Some(QualityReport::verified(
+        target,
+        cases.len(),
+        correct,
+        cases.iter().filter(|c| c.key).count(),
+        key_correct,
+        quality_proof(target, &cases, &predictions),
+    ))
+}
+
+pub fn qualified(target: Language) -> bool {
+    release_report(target).is_some_and(|r| r.passed())
+}
+
+impl<T: Translator> TranslationService<T> {
+    /// Only reviewed directions whose native resources were successfully opened
+    /// can be advertised. Evaluation goes directly to the engine, outside IPC.
+    pub fn marian(translator: T, loaded: [bool; 2]) -> Self {
+        let manifest = |direction, license| {
+            ResourceManifest::from_content(
+                direction,
+                "OPUS-MT Marian INT8",
+                MARIAN_VERSION,
+                "source.spm + vocab.json",
+                license,
+                MARIAN_FILES.as_bytes().to_vec(),
+                fb_wire::PROTOCOL_VERSION,
+            )
+        };
+        let state = |i: usize| {
+            if loaded[i] {
+                ResourceState::Ready
+            } else {
+                ResourceState::Missing
+            }
+        };
+        let mut service = Self::new_with_states(
+            translator,
+            state(0),
+            state(1),
+            manifest(Language::Chinese, "Apache-2.0"),
+            manifest(Language::English, "CC-BY-4.0"),
+        )
+        .expect("static package manifest");
+        for direction in [Language::Chinese, Language::English] {
+            if let Some(report) = release_report(direction).filter(QualityReport::passed) {
+                service.quality.insert(direction, report);
+            }
+        }
+        service
+    }
+}
+
 impl Language {
     pub const fn wire_code(self) -> u8 {
         match self {
@@ -594,7 +706,7 @@ impl<T: Translator> TranslationService<T> {
 }
 
 impl TranslationService<DeterministicTranslator> {
-    /// Build the packaged offline service used by the language process.
+    /// Evaluate the legacy word list against the independent corpus. Unqualified directions stay disabled.
     pub fn offline_default() -> Self {
         let manifest = |direction, bytes: &[u8]| {
             ResourceManifest::from_content(
@@ -708,10 +820,20 @@ fn resource_entries(direction: Language) -> Vec<ResourceEntry> {
 
 /// Return the checked-in, deterministic corpus for one target direction.
 pub fn fixed_quality_cases(direction: Language) -> Vec<QualityCase> {
-    resource_entries(direction)
-        .into_iter()
-        .map(|entry| {
-            QualityCase::with_category(entry.category, entry.source, entry.expected, entry.key)
+    include_str!("../evaluation/parallel.tsv")
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let category = fields.next()?;
+            let en = fields.next()?;
+            let zh = fields.next()?;
+            let key = fields.next()? == "1";
+            let (source, expected) = match direction {
+                Language::Chinese => (en, zh),
+                Language::English => (zh, en),
+                Language::Auto => return None,
+            };
+            Some(QualityCase::with_category(category, source, expected, key))
         })
         .collect()
 }

@@ -1,0 +1,18 @@
+presented reduced=true
+nonactivating=true
+317ms Compact 230.0 x 37.0 alpha=0.71
+334ms Compact 230.0 x 37.0 alpha=0.43
+351ms Compact 230.0 x 37.0 alpha=0.15
+368ms Overview 492.0 x 297.0 alpha=0.14
+398ms Overview 492.0 x 297.0 alpha=0.64
+418ms Overview 492.0 x 297.0 alpha=0.96
+439ms Overview 492.0 x 297.0 alpha=1.00
+906ms Overview 492.0 x 297.0 alpha=0.71
+925ms Overview 492.0 x 297.0 alpha=0.40
+944ms Overview 492.0 x 297.0 alpha=0.09
+963ms Compact 230.0 x 37.0 alpha=0.23
+982ms Compact 230.0 x 37.0 alpha=0.54
+999ms Compact 230.0 x 37.0 alpha=0.84
+1018ms Compact 230.0 x 37.0 alpha=1.00
+converged frames=14 passive=true
+hidden

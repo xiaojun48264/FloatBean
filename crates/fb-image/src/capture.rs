@@ -241,6 +241,11 @@ pub trait OverlayController {
 }
 
 pub trait FrameSource {
+    /// Anchor platform frame timestamps before issuing any hide requests.
+    fn prepare(&mut self, _capture: CaptureId) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
     fn acquire(
         &mut self,
         capture: CaptureId,
@@ -277,6 +282,10 @@ impl SecureCapture {
 
     pub fn frame(&self) -> &DesktopFrame {
         &self.frame
+    }
+
+    pub fn into_frame(self) -> DesktopFrame {
+        self.frame
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -324,34 +333,62 @@ where
                 .ok_or(CaptureError::InvalidTarget)?,
             rotation: output.rotation,
         };
+        self.capture_target(topology.generation, intent.capture, intent.snapshot, target)
+    }
+
+    /// Freeze the chosen monitor without rounding its edges through logical units.
+    pub fn capture_output(
+        &mut self,
+        topology: DisplayTopology,
+        id: CaptureId,
+        output_id: u64,
+        snapshot: Snapshot,
+    ) -> Result<SecureCapture, CaptureError> {
+        let output = topology
+            .output(output_id)
+            .ok_or(CaptureError::DisplayUnavailable)?;
+        let target = PhysicalTarget {
+            output: output_id,
+            rect_px: output.bounds_px,
+            rotation: output.rotation,
+        };
+        self.capture_target(topology.generation, id, snapshot, target)
+    }
+
+    fn capture_target(
+        &mut self,
+        generation: u64,
+        capture: CaptureId,
+        snapshot: Snapshot,
+        target: PhysicalTarget,
+    ) -> Result<SecureCapture, CaptureError> {
         let started_at = self.clock.now();
+        self.frames.prepare(capture)?;
         let mut hidden = Vec::new();
         let mut seen = BTreeSet::new();
         for surface in self.overlays.surfaces() {
             if !seen.insert(surface) {
                 continue;
             }
-            let receipt = match self.overlays.hide(surface, intent.capture) {
+            let receipt = match self.overlays.hide(surface, capture) {
                 Ok(receipt) if receipt.surface == surface && receipt.confirmed => receipt,
                 Ok(_) => {
-                    self.restore_hidden(intent.capture, &hidden)?;
+                    self.restore_hidden(capture, &hidden)?;
                     return Err(CaptureError::HiddenSurface(surface));
                 }
                 Err(error) => {
-                    self.restore_hidden(intent.capture, &hidden)?;
+                    self.restore_hidden(capture, &hidden)?;
                     return Err(error);
                 }
             };
             hidden.push(receipt.surface);
         }
 
-        let result = self
-            .frames
-            .acquire(intent.capture, target, started_at, topology.generation);
+        let result = self.frames.acquire(capture, target, started_at, generation);
         let frame = match result {
             Ok(frame) => frame,
             Err(error) => {
-                self.restore_hidden(intent.capture, &hidden)?;
+                self.restore_hidden(capture, &hidden)?;
                 return Err(error);
             }
         };
@@ -362,7 +399,7 @@ where
                 FrameStatus::AccessLost => FrameRejection::AccessLost,
                 FrameStatus::Ready => unreachable!(),
             }))
-        } else if frame.topology_generation != topology.generation {
+        } else if frame.topology_generation != generation {
             Err(CaptureError::TopologyChanged)
         } else if frame.captured_at <= started_at {
             Err(CaptureError::FrameRejected(FrameRejection::Stale))
@@ -378,15 +415,15 @@ where
         let frame = match validation {
             Ok(frame) => frame,
             Err(error) => {
-                self.restore_hidden(intent.capture, &hidden)?;
+                self.restore_hidden(capture, &hidden)?;
                 return Err(error);
             }
         };
         Ok(SecureCapture {
-            capture: intent.capture,
+            capture,
             target,
             frame,
-            snapshot: intent.snapshot,
+            snapshot,
             hidden,
             restored: false,
         })

@@ -1,0 +1,88 @@
+[
+  {
+    "profile": "debug",
+    "sha256": "1FF7F680A2AB3A4BE188827762ACD87F599E1C1D7EE61EF944BFB03A616A86F7",
+    "subsystem": "WindowsGui",
+    "stack_reserve": 16777216,
+    "icon_sizes": [
+      16,
+      20,
+      24,
+      32,
+      40,
+      48,
+      64,
+      96,
+      128,
+      256
+    ],
+    "all_match": true,
+    "all_loaded": true,
+    "launch": {
+      "exe": "floatbean.exe",
+      "profile": "debug",
+      "creationflags": 0,
+      "tray": true,
+      "dpi": 144,
+      "canvas": [
+        753,
+        459
+      ],
+      "capsule_hit": true,
+      "transparent_margin": true,
+      "transparent_corners": true,
+      "transparent_below": true,
+      "foreground_elsewhere": true,
+      "AttachConsole_errors": [
+        6,
+        6,
+        6,
+        6,
+        6
+      ]
+    }
+  },
+  {
+    "profile": "release",
+    "sha256": "670645BDC11DEE36EFC2A38B7F2BFE6816429F38CBBFD4CDFEEAB63E3D516C22",
+    "subsystem": "WindowsGui",
+    "stack_reserve": 16777216,
+    "icon_sizes": [
+      16,
+      20,
+      24,
+      32,
+      40,
+      48,
+      64,
+      96,
+      128,
+      256
+    ],
+    "all_match": true,
+    "all_loaded": true,
+    "launch": {
+      "exe": "floatbean.exe",
+      "profile": "release",
+      "creationflags": 0,
+      "tray": true,
+      "dpi": 144,
+      "canvas": [
+        753,
+        459
+      ],
+      "capsule_hit": true,
+      "transparent_margin": true,
+      "transparent_corners": true,
+      "transparent_below": true,
+      "foreground_elsewhere": true,
+      "AttachConsole_errors": [
+        6,
+        6,
+        6,
+        6,
+        6
+      ]
+    }
+  }
+]

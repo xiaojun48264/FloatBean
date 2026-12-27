@@ -1,0 +1,623 @@
+use super::*;
+use fb_image::{FrozenMetricsSnapshot as Frozen, MetricKind as ImageMetric, MetricUnit as Unit};
+use fb_metrics::{DeviceIdentity as Device, DeviceKind as Kind, MetricKind as M, MetricsSnapshot};
+use fb_ui::{MonitorAction, MonitorView};
+
+const GROUPS: [Kind; 5] = [
+    Kind::Cpu,
+    Kind::Memory,
+    Kind::Gpu,
+    Kind::Disk,
+    Kind::Network,
+];
+const PRIMARY: [M; 5] = [
+    M::CpuTotal,
+    M::MemoryFraction,
+    M::GpuUtilization,
+    M::DiskActivityFraction,
+    M::NetworkReceiveBytesPerSecond,
+];
+const METRICS: [(usize, M, ImageMetric); 8] = [
+    (0, M::CpuTotal, ImageMetric::CpuTotal),
+    (1, M::MemoryFraction, ImageMetric::MemoryFraction),
+    (2, M::GpuUtilization, ImageMetric::GpuUtilization),
+    (
+        3,
+        M::DiskActivityFraction,
+        ImageMetric::DiskActivityFraction,
+    ),
+    (
+        3,
+        M::DiskReadBytesPerSecond,
+        ImageMetric::DiskReadBytesPerSecond,
+    ),
+    (
+        3,
+        M::DiskWriteBytesPerSecond,
+        ImageMetric::DiskWriteBytesPerSecond,
+    ),
+    (
+        4,
+        M::NetworkReceiveBytesPerSecond,
+        ImageMetric::NetworkReceiveBytesPerSecond,
+    ),
+    (
+        4,
+        M::NetworkTransmitBytesPerSecond,
+        ImageMetric::NetworkTransmitBytesPerSecond,
+    ),
+];
+pub fn group(metric: ImageMetric) -> Option<usize> {
+    METRICS.iter().find(|(_, _, m)| *m == metric).map(|x| x.0)
+}
+type Picks = [Option<Device>; 5];
+struct Data {
+    logical: Vec<((u16, u16), f64)>,
+    free_gib: std::collections::BTreeMap<u64, Vec<(char, f64)>>,
+    snapshot: MetricsSnapshot,
+    devices: Vec<Device>,
+}
+impl Data {
+    fn choices(&self, i: usize) -> Vec<Device> {
+        self.devices
+            .iter()
+            .copied()
+            .filter(|d| d.kind == GROUPS[i])
+            .collect()
+    }
+    fn device(&self, i: usize, picks: &Picks) -> Option<Device> {
+        let choices = self.choices(i);
+        match picks[i] {
+            Some(chosen) => choices.contains(&chosen).then_some(chosen),
+            None => choices.first().copied(),
+        }
+    }
+    fn view(&self, picks: &Picks, page: usize, now: MonoTime) -> MonitorView {
+        let mut view = MonitorView::default();
+        for (i, metric) in PRIMARY.iter().enumerate() {
+            let list = self.choices(i);
+            view.devices[i] = list.iter().map(|d| d.generation.value()).collect();
+            view.values[i] = "不可用".into();
+            let Some(d) = self.device(i, picks) else {
+                continue;
+            };
+            view.selected[i] = list.iter().position(|x| *x == d);
+            let last = |m| {
+                self.snapshot
+                    .points(d, m)
+                    .last()
+                    .filter(|p| now.saturating_duration_since(p.at()) <= 2_000)
+                    .and_then(|p| p.value())
+            };
+            let rate = |m| last(m).map_or("不可用".into(), |v| format!("{:.1} MB/s", v / 1e6));
+            let gb = |m| last(m).map_or("不可用".into(), |v| format!("{:.1} GB", v / 1e9));
+            let history = |kind| {
+                self.snapshot
+                    .points(d, kind)
+                    .iter()
+                    .filter_map(|point| {
+                        let age = now.saturating_duration_since(point.at());
+                        (age < 60_000 && point.at() <= now)
+                            .then(|| (age as u32, point.value().map(|v| v as f32)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if i >= 3 {
+                let [first, second] = if i == 3 {
+                    [M::DiskReadBytesPerSecond, M::DiskWriteBytesPerSecond]
+                } else {
+                    [
+                        M::NetworkReceiveBytesPerSecond,
+                        M::NetworkTransmitBytesPerSecond,
+                    ]
+                };
+                view.trends[i] = history(first);
+                view.secondary[i] = history(second);
+                view.rates[i - 3] = [rate(first), rate(second)];
+            } else {
+                view.trends[i] = history(*metric);
+            }
+            if let Some(value) = last(*metric) {
+                if i == 4 {
+                    view.values[i] = format!("{:.1}M/s", value / 1e6);
+                } else {
+                    view.values[i] = format!("{:.0}%", value * 100.);
+                    view.detail_values[i] = format!("{:.1}%", value * 100.);
+                }
+            }
+            match i {
+                0 if !self.logical.is_empty() => {
+                    let pages = self.logical.len().div_ceil(3);
+                    let position = page % pages;
+                    view.extra[i] = format!("逻辑处理器  {}/{}", position + 1, pages);
+                    view.details[i] = self
+                        .logical
+                        .chunks(3)
+                        .nth(position)
+                        .unwrap()
+                        .iter()
+                        .map(|((g, k), v)| format!("{g}.{k}  {:.0}%", v * 100.))
+                        .collect::<Vec<_>>()
+                        .join("    ");
+                }
+                1 => {
+                    view.memory_fraction = last(*metric).map(|v| v as f32);
+                    view.details[i] = match (last(M::MemoryUsed), last(M::MemoryTotal)) {
+                        (Some(used), Some(total)) => {
+                            format!("{:.1} / {:.1} GB", used / 1e9, total / 1e9)
+                        }
+                        _ => "不可用".into(),
+                    };
+                    view.extra[i] = gb(M::MemoryAvailable);
+                }
+                2 => {
+                    view.details[i] = match (last(M::GpuDedicatedUsed), last(M::GpuDedicatedTotal))
+                    {
+                        (Some(used), Some(total)) => {
+                            format!("{:.1} / {:.1} GB", used / 1e9, total / 1e9)
+                        }
+                        _ => gb(M::GpuDedicatedUsed),
+                    };
+                    view.extra[i] = last(M::GpuTemperature)
+                        .map_or("不可用".into(), |v| format!("{v:.0} °C"));
+                }
+                3 => {
+                    view.details[i] = view.values[i].clone();
+                    if let Some(volumes) = self.free_gib.get(&d.id) {
+                        view.extra[i] = volumes
+                            .iter()
+                            .map(|(letter, size)| {
+                                format!("{letter} 盘可用  {:.1} GB", size * 1_073_741_824. / 1e9)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("    ");
+                    }
+                }
+                4 => {
+                    let peak = |line: &[(u32, Option<f32>)]| {
+                        line.iter()
+                            .filter_map(|(_, v)| *v)
+                            .reduce(f32::max)
+                            .map_or("暂无数据".into(), |v| format!("{:.1} MB/s", v / 1e6))
+                    };
+                    view.details[i] = peak(&view.trends[i]);
+                    view.extra[i] = peak(&view.secondary[i]);
+                }
+                _ => {}
+            }
+        }
+        view
+    }
+    fn freeze(&self, at: MonoTime, picks: &Picks) -> Frozen {
+        let series = METRICS
+            .into_iter()
+            .filter_map(|(i, metric, out)| {
+                let d = self.device(i, picks)?;
+                let ordinal = self.choices(i).iter().position(|x| *x == d)? as u64;
+                let points: Vec<_> = self
+                    .snapshot
+                    .points(d, metric)
+                    .iter()
+                    .filter(|p| p.at() <= at && at.saturating_duration_since(p.at()) < 60_000)
+                    .map(|p| {
+                        fb_image::MetricPoint::new(
+                            p.at(),
+                            p.value(),
+                            match p.unit() {
+                                fb_metrics::MetricUnit::Fraction => Unit::Fraction,
+                                fb_metrics::MetricUnit::BytesPerSecond => Unit::BytesPerSecond,
+                                fb_metrics::MetricUnit::Bytes => Unit::Bytes,
+                                fb_metrics::MetricUnit::Celsius => Unit::Celsius,
+                            },
+                        )
+                    })
+                    .collect();
+                let kind = [
+                    fb_image::DeviceKind::Cpu,
+                    fb_image::DeviceKind::Memory,
+                    fb_image::DeviceKind::Gpu,
+                    fb_image::DeviceKind::Disk,
+                    fb_image::DeviceKind::Network,
+                ][i];
+                points.iter().any(|p| p.value().is_some()).then(|| {
+                    fb_image::MetricSeriesSnapshot::new(
+                        fb_image::DeviceIdentity::new(kind, ordinal, d.generation),
+                        out,
+                        points,
+                    )
+                })
+            })
+            .collect();
+        Frozen::new(at, series)
+    }
+}
+
+pub struct Trigger {
+    at: MonoTime,
+    local: String,
+    data: Option<Arc<Data>>,
+    picks: Picks,
+}
+impl Trigger {
+    pub fn resolve(self) -> Frozen {
+        self.data
+            .map_or_else(
+                || Frozen::new(self.at, Vec::new()),
+                |data| data.freeze(self.at, &self.picks),
+            )
+            .with_local_time(self.local)
+    }
+}
+pub struct Monitor {
+    cpu_page: usize,
+    clock: RuntimeClock,
+    latest: Arc<Mutex<Option<Arc<Data>>>>,
+    dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    picks: Picks,
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release)
+    }
+}
+impl Monitor {
+    pub fn start(
+        clock: RuntimeClock,
+        wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
+        epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let this = Self {
+            cpu_page: 0,
+            clock: clock.clone(),
+            latest: Default::default(),
+            dirty: Default::default(),
+            stop: Default::default(),
+            paused: Default::default(),
+            picks: [None; 5],
+        };
+        #[cfg(windows)]
+        if !cfg!(test) {
+            let (latest, dirty, stop, paused) = (
+                this.latest.clone(),
+                this.dirty.clone(),
+                this.stop.clone(),
+                this.paused.clone(),
+            );
+            let _ = thread::Builder::new()
+                .name("floatbean-metrics".into())
+                .spawn(move || {
+                    let mut sampler: Option<Sampler> = None;
+                    let mut generation = 0;
+                    while !stop.load(Ordering::Acquire) {
+                        let start = std::time::Instant::now();
+                        let current = epoch.load(Ordering::Acquire);
+                        if current != generation {
+                            sampler = None;
+                            generation = current;
+                        }
+                        if !fb_win::interactive_session() {
+                            sampler = None;
+                            *latest.lock().unwrap() = None;
+                        } else if paused.load(Ordering::Acquire) {
+                            if let Some(worker) = sampler.as_mut() {
+                                worker.collector.pause();
+                            }
+                        } else {
+                            let worker = sampler.get_or_insert_with(|| Sampler::new(clock.clone()));
+                            if worker.collector.is_paused() {
+                                worker.collector.resume();
+                            }
+                            let data = worker.read();
+                            let mut slot = latest.lock().unwrap();
+                            if current == epoch.load(Ordering::Acquire)
+                                && !paused.load(Ordering::Acquire)
+                            {
+                                *slot = Some(Arc::new(data));
+                            }
+                        }
+                        if !dirty.swap(true, Ordering::AcqRel) {
+                            wake_runtime(&wake);
+                        }
+                        thread::sleep(Duration::from_secs(1).saturating_sub(start.elapsed()));
+                    }
+                });
+        }
+        this
+    }
+    pub fn clear(&mut self) {
+        *self.latest.lock().unwrap() = None;
+        self.dirty.store(true, Ordering::Release);
+    }
+    pub fn action(&mut self, action: MonitorAction) {
+        match action {
+            MonitorAction::Pause => {
+                self.paused.fetch_xor(true, Ordering::AcqRel);
+            }
+            MonitorAction::Cycle(0) => self.cpu_page = self.cpu_page.wrapping_add(1),
+            MonitorAction::SelectDevice(i, generation) if i < 5 => {
+                if let Some(data) = self.latest.lock().unwrap().as_ref()
+                    && let Some(device) = data
+                        .choices(i)
+                        .into_iter()
+                        .find(|d| d.generation.value() == generation)
+                {
+                    self.picks[i] = Some(device);
+                }
+            }
+            MonitorAction::Cycle(i) if i < 5 => {
+                if let Some(data) = self.latest.lock().unwrap().as_ref() {
+                    let choices = data.choices(i);
+                    if let Some(d) = data.device(i, &self.picks) {
+                        let index = choices.iter().position(|x| *x == d).unwrap_or(0);
+                        self.picks[i] = Some(choices[(index + 1) % choices.len()]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+    pub fn take(&self) -> Option<MonitorView> {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let latest = self.latest.lock().unwrap().clone();
+        let mut view = latest.map_or_else(
+            || MonitorView {
+                paused: self.paused.load(Ordering::Acquire),
+                ..Default::default()
+            },
+            |data| data.view(&self.picks, self.cpu_page, self.clock.now()),
+        );
+        view.paused = self.paused.load(Ordering::Acquire);
+        Some(view)
+    }
+    pub fn freeze(&self) -> Trigger {
+        let (at, data) = {
+            let slot = self.latest.lock().unwrap();
+            (self.clock.now(), slot.clone())
+        };
+        #[cfg(windows)]
+        let local = fb_win::metrics::local_time();
+        #[cfg(not(windows))]
+        let local = format!("{}ms", at.as_millis());
+        Trigger {
+            at,
+            local,
+            data,
+            picks: self.picks,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Sampler {
+    reader: fb_win::metrics::Sources,
+    collector: fb_metrics::MetricsCollector<RuntimeClock>,
+    active: Vec<Device>,
+    next: u64,
+}
+#[cfg(windows)]
+impl Sampler {
+    fn new(clock: RuntimeClock) -> Self {
+        Self {
+            reader: fb_win::metrics::Sources::default(),
+            collector: fb_metrics::MetricsCollector::new(clock),
+            active: Vec::new(),
+            next: 1,
+        }
+    }
+    fn read(&mut self) -> Data {
+        let raw = self.reader.sample();
+        let mut devices = Vec::new();
+        let mut identify = |kind, id| {
+            let d = self
+                .active
+                .iter()
+                .copied()
+                .find(|d| d.kind == kind && d.id == id)
+                .unwrap_or_else(|| {
+                    let d = Device::new(kind, id, fb_core::DeviceGeneration::new(self.next));
+                    self.next += 1;
+                    d
+                });
+            devices.push(d);
+            d
+        };
+        let c = &mut self.collector;
+        if let Some(v) = raw.cpu {
+            c.sample_cpu(identify(Kind::Cpu, 0), v);
+        }
+        if let Some(v) = raw.memory {
+            c.sample_memory(identify(Kind::Memory, 0), v);
+        }
+        let cards: std::collections::BTreeSet<_> = raw
+            .gpu
+            .keys()
+            .chain(raw.dedicated.keys())
+            .chain(raw.shared.keys())
+            .copied()
+            .collect();
+        for id in cards {
+            let d = identify(Kind::Gpu, id);
+            for (metric, values) in [
+                (M::GpuUtilization, &raw.gpu),
+                (M::GpuDedicatedUsed, &raw.dedicated),
+                (M::GpuSharedUsed, &raw.shared),
+            ] {
+                c.sample_formatted(d, metric, values.get(&id).copied());
+            }
+        }
+        for (id, values) in raw.disks {
+            let d = identify(Kind::Disk, id);
+            for (metric, v) in [
+                M::DiskReadBytesPerSecond,
+                M::DiskWriteBytesPerSecond,
+                M::DiskActivityFraction,
+            ]
+            .into_iter()
+            .zip(values)
+            {
+                c.sample_formatted(d, metric, v);
+            }
+        }
+        for (id, v) in raw.network {
+            c.sample_network(identify(Kind::Network, id), v);
+        }
+        for d in &self.active {
+            if !devices.contains(d) {
+                c.remove_device(*d);
+            }
+        }
+        self.active = devices.clone();
+        Data {
+            logical: raw.logical.into_iter().collect(),
+            free_gib: raw.free_gib,
+            snapshot: c.snapshot(),
+            devices,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_plot_keeps_real_time_spacing_both_lanes_and_never_reuses_a_disk_number() {
+        let clock = fb_core::TestClock::new(1_000);
+        let mut c = fb_metrics::MetricsCollector::new(clock.clone());
+        let disk = Device::new(Kind::Disk, 3, fb_core::DeviceGeneration::new(8));
+        let replacement = Device::new(Kind::Disk, 3, fb_core::DeviceGeneration::new(9));
+        c.sample_formatted(disk, M::DiskReadBytesPerSecond, Some(2e6));
+        clock.set(5_100);
+        c.sample_formatted(disk, M::DiskReadBytesPerSecond, Some(12e6));
+        c.sample_formatted(disk, M::DiskWriteBytesPerSecond, Some(3e6));
+        c.sample_formatted(disk, M::DiskActivityFraction, Some(0.75));
+        let mut data = Data {
+            logical: vec![],
+            free_gib: [(3, vec![('C', 1.0), ('D', 3.0)])].into(),
+            snapshot: c.snapshot(),
+            devices: vec![disk],
+        };
+        let mut picks = [None; 5];
+        picks[3] = Some(disk);
+        let view = data.view(&picks, 0, MonoTime::from_millis(5_200));
+        assert_eq!(view.values[3], "75%");
+        assert_eq!(view.rates[0], ["12.0 MB/s", "3.0 MB/s"]);
+        assert_eq!(view.trends[3].first(), Some(&(4200, Some(2e6))));
+        assert_eq!(view.trends[3].last(), Some(&(100, Some(12e6))));
+        assert_eq!(view.secondary[3].last(), Some(&(100, Some(3e6))));
+        assert!(view.extra[3].contains("C 盘可用") && view.extra[3].contains("D 盘可用"));
+        let expired = data.view(&picks, 0, MonoTime::from_millis(65_100));
+        assert!(expired.trends[3].is_empty() && expired.secondary[3].is_empty());
+        assert_eq!(expired.values[3], "不可用");
+        data.devices = vec![replacement];
+        let removed = data.view(&picks, 0, MonoTime::from_millis(5_200));
+        assert_eq!(removed.values[3], "不可用");
+        assert!(removed.trends[3].is_empty());
+        assert_eq!(removed.devices[3], [9]);
+        assert!(removed.selected[3].is_none());
+    }
+
+    #[test]
+    fn only_the_selected_gpu_contributes_samples_and_a_missing_temperature_is_explicit() {
+        let mut c = fb_metrics::MetricsCollector::new(fb_core::TestClock::new(100));
+        let gpu = |n| Device::new(Kind::Gpu, n, fb_core::DeviceGeneration::new(n + 22));
+        for (n, load) in [(0, 0.64), (1, 0.08)] {
+            c.sample_formatted(gpu(n), M::GpuUtilization, Some(load));
+        }
+        c.sample_formatted(gpu(1), M::GpuDedicatedUsed, Some(3.1e9));
+        let data = Data {
+            logical: vec![],
+            free_gib: Default::default(),
+            snapshot: c.snapshot(),
+            devices: vec![gpu(0), gpu(1)],
+        };
+        let mut picks = [None; 5];
+        picks[2] = Some(gpu(1));
+        let view = data.view(&picks, 0, MonoTime::from_millis(100));
+        assert_eq!(view.values[2], "8%");
+        assert_eq!(view.devices[2], [22, 23]);
+        assert_eq!(view.trends[2], vec![(0, Some(0.08))]);
+        assert_eq!(view.details[2], "3.1 GB");
+        assert_eq!(view.extra[2], "不可用");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "real Windows counters"]
+    fn live_counters_reach_the_island_and_the_same_frozen_export() {
+        let clock = RuntimeClock::default();
+        let mut sampler = Sampler::new(clock.clone());
+        sampler.read();
+        std::thread::sleep(Duration::from_secs(1));
+        let data = sampler.read();
+        assert!(!data.logical.is_empty());
+        let view = data.view(&[None; 5], 0, clock.now());
+        let frozen = data.freeze(clock.now(), &[None; 5]);
+        for i in 0..5 {
+            assert!(
+                frozen.series().iter().any(|s| group(s.metric()) == Some(i)),
+                "group {i}"
+            );
+            assert!(!view.trends[i].is_empty());
+        }
+    }
+    #[test]
+    fn chart_roundtrip_has_no_effect_after_deselection() {
+        let mut runtime = startup();
+        let clock = fb_core::TestClock::new(100);
+        let mut collector = fb_metrics::MetricsCollector::new(clock);
+        let device = Device::memory(98765, fb_core::DeviceGeneration::new(8));
+        collector.sample_memory(device, fb_core::MemoryCounterSnapshot::new(100, 60));
+        let data = Data {
+            logical: vec![],
+            free_gib: Default::default(),
+            snapshot: collector.snapshot(),
+            devices: vec![device],
+        };
+        let frozen = data.freeze(MonoTime::from_millis(101), &[None; 5]);
+        assert_ne!(frozen.series()[0].device().id, 98765);
+        runtime.capture.performance = Some(frozen);
+        runtime.capture.capture(Revision::new(5)).unwrap();
+        let plain = runtime.capture.submit_png(Revision::new(5)).unwrap();
+        assert_eq!(
+            build_editor_snapshot(&runtime).chart_available,
+            [false, true, false, false, false]
+        );
+        handle_editor_command(&mut runtime, EditorCommand::TogglePerformance);
+        let preview = runtime.capture.last_composite().unwrap();
+        assert_eq!(preview.attached_metrics(), &[ImageMetric::MemoryFraction]);
+        let version = preview.revision();
+        assert_ne!(runtime.capture.submit_png(version).unwrap(), plain);
+        handle_editor_command(&mut runtime, EditorCommand::ToggleChart(1));
+        let version = runtime.capture.current_revision().unwrap();
+        assert_eq!(runtime.capture.submit_png(version).unwrap(), plain);
+    }
+    #[test]
+    fn frozen_export_uses_only_selected_devices_and_trigger_window() {
+        let clock = fb_core::TestClock::new(100);
+        let mut c = fb_metrics::MetricsCollector::new(clock.clone());
+        let d = fb_metrics::DeviceIdentity::memory(1, fb_core::DeviceGeneration::new(1));
+        c.sample_memory(d, fb_core::MemoryCounterSnapshot::new(100, 60));
+        clock.set(200);
+        c.sample_memory(d, fb_core::MemoryCounterSnapshot::new(100, 1));
+        let data = Data {
+            logical: vec![],
+            free_gib: Default::default(),
+            snapshot: c.snapshot(),
+            devices: vec![d],
+        };
+        let frozen = data.freeze(MonoTime::from_millis(150), &[None; 5]);
+        assert_eq!(frozen.series().len(), 1);
+        assert_eq!(frozen.series()[0].points()[0].value(), Some(0.4));
+        assert_eq!(frozen.series()[0].points().len(), 1);
+        assert!(
+            data.freeze(MonoTime::from_millis(60_200), &[None; 5])
+                .series()
+                .is_empty()
+        );
+    }
+}

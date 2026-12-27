@@ -148,6 +148,9 @@ pub struct MetricPoint {
 }
 
 impl MetricPoint {
+    fn usable(&self) -> bool {
+        self.quality == SampleQuality::Valid && self.value.is_some_and(f64::is_finite)
+    }
     pub fn new(at: MonoTime, value: Option<f64>, quality: SampleQuality, unit: MetricUnit) -> Self {
         Self {
             at,
@@ -364,12 +367,11 @@ impl SnapshotSession {
     {
         let frozen = collector.freeze_snapshot(request.clone());
         let selected_device = request.devices.first().copied();
-        let attached_performance = frozen.performance_enabled() && !request.metrics.is_empty();
         Self {
             frozen,
             selected_device,
             selected_metrics: request.metrics,
-            attached_performance,
+            attached_performance: false,
         }
     }
 
@@ -383,6 +385,7 @@ impl SnapshotSession {
 
     pub fn select_device(&mut self, device: DeviceIdentity) {
         self.selected_device = Some(device);
+        self.attached_performance &= self.performance_enabled();
     }
 
     pub const fn selected_device(&self) -> Option<DeviceIdentity> {
@@ -393,14 +396,21 @@ impl SnapshotSession {
         let before = self.selected_metrics.len();
         self.selected_metrics
             .retain(|candidate| *candidate != metric);
-        if self.selected_metrics.is_empty() {
-            self.attached_performance = false;
-        }
+        self.attached_performance &= self.performance_enabled();
         before != self.selected_metrics.len()
     }
 
-    pub const fn performance_enabled(&self) -> bool {
-        self.attached_performance
+    pub fn performance_enabled(&self) -> bool {
+        self.frozen.series().iter().any(|series| {
+            self.selected_device
+                .is_none_or(|device| device.kind != series.device.kind || device == series.device)
+                && self.selected_metrics.contains(&series.metric)
+                && series.points().iter().any(MetricPoint::usable)
+        })
+    }
+
+    pub fn set_attached_performance(&mut self, enabled: bool) {
+        self.attached_performance = enabled && self.performance_enabled();
     }
 
     pub const fn attached_performance(&self) -> bool {
@@ -688,6 +698,41 @@ impl<C: MonotonicClock> MetricsCollector<C> {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    /// PDH has already normalized these rates over its sample interval.
+    pub fn sample_formatted(
+        &mut self,
+        device: DeviceIdentity,
+        metric: MetricKind,
+        value: Option<f64>,
+    ) {
+        if self.paused {
+            return;
+        }
+        let unit = match (device.kind, metric) {
+            (DeviceKind::Gpu, MetricKind::GpuUtilization)
+            | (DeviceKind::Disk, MetricKind::DiskActivityFraction) => MetricUnit::Fraction,
+            (
+                DeviceKind::Disk,
+                MetricKind::DiskReadBytesPerSecond | MetricKind::DiskWriteBytesPerSecond,
+            ) => MetricUnit::BytesPerSecond,
+            (DeviceKind::Gpu, MetricKind::GpuDedicatedUsed | MetricKind::GpuSharedUsed) => {
+                MetricUnit::Bytes
+            }
+            _ => return,
+        };
+        self.prepare_device(device);
+        let value = value
+            .filter(|v| v.is_finite() && *v >= 0.0 && (unit != MetricUnit::Fraction || *v <= 1.0));
+        self.record_gpu_gauge(
+            self.current_time(),
+            device,
+            metric,
+            value,
+            value.is_some(),
+            unit,
+        );
     }
 
     pub fn sample_cpu(
@@ -1506,14 +1551,20 @@ impl<C: MonotonicClock> MetricsCollector<C> {
         let start = snapshot
             .series()
             .iter()
-            .flat_map(|series| series.points().iter().map(MetricPoint::at))
+            .flat_map(|series| {
+                series
+                    .points()
+                    .iter()
+                    .filter(|p| p.usable())
+                    .map(MetricPoint::at)
+            })
             .min();
         FrozenMetricsSnapshot {
             coverage: SnapshotCoverage {
                 start,
                 end: request.end_time,
             },
-            performance_enabled: !snapshot.series().is_empty(),
+            performance_enabled: start.is_some(),
             snapshot,
         }
     }
@@ -1563,19 +1614,23 @@ impl<C: MonotonicClock> MetricsCollector<C> {
                     && candidate.generation != device.generation
             });
         if let Some(previous) = previous {
-            self.history.clear_device(previous);
-            self.cpu_baselines.remove(&previous);
-            self.cpu_last_at.remove(&previous);
-            self.memory_last_at.remove(&previous);
-            self.cpu_rebaseline.remove(&previous);
-            self.memory_rebaseline.remove(&previous);
-            self.gpu_baselines.remove(&previous);
-            self.disk_baselines.remove(&previous);
-            self.network_baselines.remove(&previous);
-            self.gpu_rebaseline.remove(&previous);
-            self.disk_rebaseline.remove(&previous);
-            self.network_rebaseline.remove(&previous);
+            self.remove_device(previous);
         }
+    }
+
+    pub fn remove_device(&mut self, previous: DeviceIdentity) {
+        self.history.clear_device(previous);
+        self.cpu_baselines.remove(&previous);
+        self.cpu_last_at.remove(&previous);
+        self.memory_last_at.remove(&previous);
+        self.cpu_rebaseline.remove(&previous);
+        self.memory_rebaseline.remove(&previous);
+        self.gpu_baselines.remove(&previous);
+        self.disk_baselines.remove(&previous);
+        self.network_baselines.remove(&previous);
+        self.gpu_rebaseline.remove(&previous);
+        self.disk_rebaseline.remove(&previous);
+        self.network_rebaseline.remove(&previous);
     }
 
     fn mark_rebaseline_devices(&mut self) {

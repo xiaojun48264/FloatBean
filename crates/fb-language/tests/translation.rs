@@ -1,3 +1,17 @@
+mod common;
+#[test]
+fn reviewed_marian_predictions_block_both_directions_even_if_loaded() {
+    use fb_language::translation::{qualified, release_report};
+    let service = TranslationService::marian(common::Stub, [true; 2]);
+    for (target, exact, key) in [(Language::Chinese, 14, 1), (Language::English, 22, 3)] {
+        let report = release_report(target).expect("reviewed engine and predictions");
+        assert_eq!((report.total, report.key_total), (100, 20));
+        assert_eq!((report.correct, report.key_correct), (exact, key));
+        assert!(!qualified(target));
+        assert!(!service.direction_available(target));
+    }
+    assert!(release_report(Language::Auto).is_none());
+}
 use fb_language::{
     DeterministicTranslator, Language, QualityCase, QualityReport, ResourceManifest, ResourceState,
     TranslationFailure, TranslationRequest, TranslationService, detect_language, evaluate_quality,
@@ -34,7 +48,7 @@ fn detects_source_language_without_network() {
 #[test]
 fn translates_both_directions_and_echoes_ticket_fields() {
     let mut service = TranslationService::new(
-        DeterministicTranslator::default(),
+        common::Stub,
         ResourceState::Ready,
         manifest(Language::Chinese),
         manifest(Language::English),
@@ -72,7 +86,7 @@ fn translates_both_directions_and_echoes_ticket_fields() {
 #[test]
 fn stale_input_or_resource_is_rejected_and_screenshot_ocr_remain_available() {
     let mut service = TranslationService::new(
-        DeterministicTranslator::default(),
+        common::Stub,
         ResourceState::Ready,
         manifest(Language::Chinese),
         manifest(Language::English),
@@ -94,7 +108,7 @@ fn stale_input_or_resource_is_rejected_and_screenshot_ocr_remain_available() {
 
 #[test]
 fn auto_source_response_validates_against_resolved_source() {
-    let mut service = TranslationService::offline_default();
+    let mut service = common::service();
     let request =
         TranslationRequest::new(1, 2, 3, 4, Language::Auto, Language::Chinese, 9, "Hello");
     let response = service.translate(request.clone()).unwrap();
@@ -107,7 +121,7 @@ fn bad_resource_disables_only_affected_direction() {
     let mut bad = manifest(Language::Chinese);
     bad.sha256 = "".into();
     let mut service = TranslationService::new(
-        DeterministicTranslator::default(),
+        common::Stub,
         ResourceState::Ready,
         bad,
         manifest(Language::English),
@@ -121,7 +135,7 @@ fn bad_resource_disables_only_affected_direction() {
 #[test]
 fn missing_quality_report_disables_direction() {
     let service = TranslationService::new(
-        DeterministicTranslator::default(),
+        common::Stub,
         ResourceState::Ready,
         manifest(Language::Chinese),
         manifest(Language::English),
@@ -186,10 +200,17 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
         }
         assert_eq!(category_counts.len(), 5);
         assert!(category_counts.values().all(|count| *count == 20));
-        assert!(cases.iter().all(|case| !case.source.contains('-')));
+        assert_eq!(
+            cases
+                .iter()
+                .map(|c| c.source.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            100
+        );
         let expected_phrase = match direction {
-            Language::Chinese => "Good morning",
-            Language::English => "早上好",
+            Language::Chinese => "The request timed out. Please try again later.",
+            Language::English => "请求超时，请稍后重试。",
             Language::Auto => unreachable!(),
         };
         assert!(cases.iter().any(|case| case.source == expected_phrase));
@@ -197,10 +218,13 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
         let report = fb_language::evaluate_translator_quality(direction, &cases, &mut translator);
         assert_eq!(report.direction, direction);
         assert_eq!(report.total, 100);
-        assert_eq!(report.correct, 100);
+        assert_eq!(
+            report.correct, 0,
+            "the fixture table must not contain evaluation answers"
+        );
         assert_eq!(report.key_total, 20);
-        assert_eq!(report.key_correct, 20);
-        assert!(report.passed());
+        assert_eq!(report.key_correct, 0);
+        assert!(!report.passed());
     }
 }
 
@@ -209,7 +233,7 @@ fn offline_manifests_contain_checked_in_resource_bytes() {
     let service = TranslationService::offline_default();
     for direction in [Language::Chinese, Language::English] {
         assert!(service.resource_version(direction).is_some());
-        assert!(service.direction_available(direction));
+        assert!(!service.direction_available(direction));
     }
 }
 
@@ -240,7 +264,7 @@ fn manifest_requires_matching_content_size_and_sha256() {
 #[test]
 fn direction_resource_and_quality_failures_are_independent() {
     let mut service = TranslationService::new_with_states(
-        DeterministicTranslator,
+        common::Stub,
         ResourceState::Missing,
         ResourceState::Ready,
         manifest(Language::Chinese),

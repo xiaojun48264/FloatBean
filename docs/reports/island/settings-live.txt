@@ -1,0 +1,19 @@
+start monitors 1 work 0 0 3840 2088 dpi 144 capsule (1747, 20, 345, 56) passive True
+menu (1920, 1080, 296, 391) items 5
+I03 editor Esc returned to external Edit
+menu (1920, 1080, 296, 391) items 0
+I07 startup conflict, native tray capture, UI rebind
+I03 editor Esc returned to external Edit
+I07 four key-downs, one capture dispatch
+I04 progress gap passes through, timeout_ms 2069
+menu (1920, 1080, 296, 391) items 10
+I04 result window opened by tray
+I04 result window opened by click
+I05 settings {'primaryMetrics': ['disk', 'memory'], 'interactionMode': 'hover-and-long-press', 'hoverDelayMs': 300, 'showActivity': True, 'hideInFullscreen': True, 'reducedMotion': True, 'placementMode': 'primary-display'}
+menu (1920, 1080, 296, 391) items 9
+start monitors 1 work 0 0 3840 2088 dpi 144 capsule (1747, 20, 345, 56) passive True
+I05 restart, reduced sizes [(0, (1747, 20, 345, 56)), (379, (1551, 20, 738, 446))]
+I03 editor Esc returned to external Edit
+I07 saved capture binding registered on relaunch
+I07 secondary launch forwarded to the same host
+menu (1920, 1080, 296, 391) items 9

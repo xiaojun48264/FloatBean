@@ -17,6 +17,69 @@ fn session() -> EditorSession {
 }
 
 #[test]
+fn selecting_inside_an_annotated_crop_preserves_visible_marks_and_masks() {
+    let mut editor = EditorSession::new(
+        PixelExtent::new(24, 24),
+        vec![255; 24 * 24 * 4],
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    editor
+        .add_annotation(AnnotationKind::Arrow, RectPx::new(2, 2, 16, 16))
+        .unwrap();
+    editor
+        .add_occlusion(RectPx::new(16, 16, 4, 4), MaskColor::new(0, 0, 0))
+        .unwrap();
+    editor.select_crop(RectPx::new(1, 1, 20, 20)).unwrap();
+    let crop = editor.masked_crop().unwrap();
+    assert!(
+        crop.rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| *p != [255; 4] && *p != [0, 0, 0, 255])
+    );
+    assert_eq!(
+        crop.rgba8().as_chunks::<4>().0[15 * 20 + 15],
+        [0, 0, 0, 255]
+    );
+    assert!(editor.has_edits());
+}
+
+#[test]
+fn offset_crop_masks_local_pixels_and_rejects_outside_coordinates() {
+    let mut editor = EditorSession::new(
+        PixelExtent::new(24, 24),
+        vec![255; 24 * 24 * 4],
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    editor.select_crop(RectPx::new(12, 12, 6, 6)).unwrap();
+    let black = MaskColor::new(0, 0, 0);
+    editor
+        .add_occlusion(RectPx::new(0, 0, 6, 6), black)
+        .unwrap();
+    assert_eq!(
+        editor.masked_crop().unwrap().rgba8(),
+        [0, 0, 0, 255].repeat(36)
+    );
+    assert_eq!(editor.extent(), PixelExtent::new(6, 6));
+    assert!(matches!(
+        editor.add_occlusion(RectPx::new(6, 0, 1, 1), black),
+        Err(EditError::OutOfBounds)
+    ));
+    editor.undo().unwrap();
+    assert_eq!(editor.masked_crop().unwrap().rgba8(), vec![255; 6 * 6 * 4]);
+    editor.redo().unwrap();
+    assert_eq!(
+        editor.masked_crop().unwrap().rgba8(),
+        [0, 0, 0, 255].repeat(36)
+    );
+}
+
+#[test]
 fn selecting_a_crop_replaces_the_active_pixels_and_bumps_revision() {
     let mut editor = session();
     let before = editor.revision();
@@ -46,6 +109,22 @@ fn occlusion_is_flat_opaque_and_masked_crop_is_compact() {
 }
 
 #[test]
+fn moving_an_annotation_keeps_its_id_and_undo_history() {
+    let mut editor = session();
+    let id = editor
+        .add_annotation(AnnotationKind::Rectangle, RectPx::new(0, 0, 1, 1))
+        .unwrap();
+    assert!(editor.move_annotation(id, 2, 0).is_err());
+    editor.move_annotation(id, 1, 1).unwrap();
+    assert_eq!(editor.annotations()[0].rect, RectPx::new(1, 1, 1, 1));
+    editor.remove_annotation(id).unwrap();
+    editor.undo().unwrap();
+    assert_eq!(editor.annotations()[0].id, id);
+    editor.undo().unwrap();
+    assert_eq!(editor.annotations()[0].rect.x, 0);
+}
+
+#[test]
 fn shapes_text_and_history_are_versioned() {
     let mut editor = session();
     let first = editor.add_annotation(AnnotationKind::Rectangle, RectPx::new(0, 0, 1, 1));
@@ -65,6 +144,34 @@ fn shapes_text_and_history_are_versioned() {
             .is_ok()
     );
     assert!(editor.redo().is_err());
+}
+
+#[test]
+fn annotation_history_keeps_translation_but_mask_history_never_reuses_it() {
+    let mut editor = session();
+    let input = editor.revision();
+    editor.accept_language_result(input, "current").unwrap();
+    editor
+        .add_annotation(AnnotationKind::Arrow, RectPx::new(0, 0, 2, 2))
+        .unwrap();
+    assert_ne!(editor.revision(), input);
+    assert_eq!(editor.language_result().unwrap().text(), "current");
+    editor.undo().unwrap();
+    editor.redo().unwrap();
+    assert_eq!(editor.language_result().unwrap().source_revision(), input);
+    editor
+        .accept_language_result(input, "still current")
+        .unwrap();
+    editor
+        .add_occlusion(RectPx::new(1, 1, 1, 1), MaskColor::new(0, 0, 0))
+        .unwrap();
+    let masked = editor.revision();
+    editor.accept_language_result(masked, "masked").unwrap();
+    editor.undo().unwrap();
+    assert!(editor.language_result().is_none());
+    assert!(editor.accept_language_result(input, "old").is_err());
+    editor.redo().unwrap();
+    assert!(editor.accept_language_result(masked, "late").is_err());
 }
 
 #[test]

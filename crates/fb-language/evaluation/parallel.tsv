@@ -1,0 +1,100 @@
+normal	Drag the handle to resize the selection.	拖动控点调整选区大小。	1
+normal	Open the folder after saving.	保存后打开文件夹。	1
+normal	The meeting starts after lunch.	会议在午饭后开始。	1
+normal	Please review the latest changes.	请检查最新改动。	1
+normal	Keep the original image.	保留原图。	0
+normal	Choose a different drive.	选择其他驱动器。	0
+normal	Restart the app to apply changes.	重启应用以应用更改。	0
+normal	Where is the nearest station?	最近的车站在哪里？	0
+normal	This shortcut opens the editor.	此快捷键打开编辑器。	0
+normal	We received your feedback.	我们收到了你的反馈。	0
+normal	Switch to the previous tab.	切换到上一个标签页。	0
+normal	The train arrives at noon.	列车在中午到站。	0
+normal	Pin the result above the window.	将结果钉在窗口上方。	0
+normal	The backup is ready.	备份已就绪。	0
+normal	Please send the revised draft.	请发送修订稿。	0
+normal	Select the correct network adapter.	选择正确的网络适配器。	0
+normal	The update is ready to install.	更新已准备好安装。	0
+normal	Move the window to the left.	将窗口移到左侧。	0
+normal	Show the most recent sample.	显示最近一次采样。	0
+normal	The report is available offline.	报告可离线查看。	0
+error	The request timed out. Please try again later.	请求超时，请稍后重试。	1
+error	The certificate has expired.	证书已过期。	1
+error	Failed to restore the previous session.	无法恢复上次会话。	1
+error	The output directory is read-only.	输出目录只读。	1
+error	The server rejected the connection.	服务器拒绝了连接。	0
+error	The file is already in use.	文件正在使用中。	0
+error	Unable to load the language pack.	无法加载语言包。	0
+error	The image format is invalid.	图像格式无效。	0
+error	The display was disconnected.	显示器已断开连接。	0
+error	Insufficient space on the target drive.	目标驱动器空间不足。	0
+error	The password is incorrect.	密码错误。	0
+error	The printer is out of paper.	打印机缺纸。	0
+error	Unable to access the clipboard.	无法访问剪贴板。	0
+error	This device is unavailable.	此设备不可用。	0
+error	An error occurred while saving.	保存时出错。	0
+error	The selected area is empty.	选区为空。	0
+error	This version is no longer supported.	此版本已停止支持。	0
+error	The archive is damaged.	压缩包已损坏。	0
+error	The process ended unexpectedly.	进程意外结束。	0
+error	The address is invalid.	地址无效。	0
+negation	Do not share your password.	请勿分享密码。	1
+negation	Do not overwrite the original file.	请勿覆盖原文件。	1
+negation	No data was uploaded.	未上传任何数据。	1
+negation	This action cannot be undone.	此操作无法撤销。	1
+negation	The changes have not been saved.	更改尚未保存。	0
+negation	Do not unplug the device.	请勿拔出设备。	0
+negation	The user did not grant access.	用户未授予访问权限。	0
+negation	Do not close this window yet.	请暂时不要关闭此窗口。	0
+negation	The task has not started.	任务尚未开始。	0
+negation	No text was detected.	未检测到文字。	0
+negation	Do not include hidden files.	请勿包含隐藏文件。	0
+negation	This link is not public.	此链接不公开。	0
+negation	There are no pending updates.	没有待处理的更新。	0
+negation	Do not delete the backup.	请勿删除备份。	0
+negation	The result is not final.	结果尚未确定。	0
+negation	Never store passwords in logs.	切勿在日志中保存密码。	0
+negation	Do not restart during installation.	安装期间请勿重启。	0
+negation	The account is not locked.	账户未锁定。	0
+negation	The service is not running.	服务未运行。	0
+negation	Do not send the screenshot.	请勿发送截图。	0
+number	Retry in 30 seconds.	请在 30 秒后重试。	1
+number	Only 3 of 12 files were copied.	只复制了 12 个文件中的 3 个。	1
+number	The battery is at 15%.	电池电量为 15%。	1
+number	The maximum size is 64 MiB.	大小上限为 64 MiB。	1
+number	Version 2.4.1 is available.	版本 2.4.1 已可用。	0
+number	The meeting starts at 09:45.	会议于 09:45 开始。	0
+number	The response took 250 ms.	响应耗时 250 ms。	0
+number	The price is 19.99 USD.	价格为 19.99 USD。	0
+number	Keep the last 60 samples.	保留最近 60 个样本。	0
+number	The temperature dropped by 4 degrees.	温度下降了 4 度。	0
+number	Page 7 is blank.	第 7 页为空白。	0
+number	The code expires in 5 minutes.	验证码将在 5 分钟后过期。	0
+number	The speed reached 8.5 MB/s.	速度达到 8.5 MB/s。	0
+number	There are 42 unread messages.	有 42 条未读消息。	0
+number	The limit is 500 requests per hour.	每小时最多 500 次请求。	0
+number	The file contains 128 lines.	文件包含 128 行。	0
+number	The screen is scaled to 150%.	屏幕缩放比例为 150%。	0
+number	The package weighs 2.5 kg.	包裹重 2.5 kg。	0
+number	The test failed on line 87.	测试在第 87 行失败。	0
+number	Set the offset to -12 pixels.	将偏移量设为 -12 像素。	0
+identifier	Set retry_count to zero.	将 retry_count 设为零。	1
+identifier	The value of userId is missing.	缺少 userId 的值。	1
+identifier	Call close_session() before exit.	退出前调用 close_session()。	1
+identifier	The API returned HTTP 403.	API 返回了 HTTP 403。	1
+identifier	Check the PATH variable.	检查 PATH 变量。	0
+identifier	The config.json file is empty.	config.json 文件为空。	0
+identifier	Run cargo test again.	再次运行 cargo test。	0
+identifier	The request_id must be unique.	request_id 必须唯一。	0
+identifier	Enable DEBUG_MODE for this session.	为本次会话启用 DEBUG_MODE。	0
+identifier	The build failed in main.rs.	构建在 main.rs 中失败。	0
+identifier	The src directory is missing.	缺少 src 目录。	0
+identifier	Set timeout_ms to 3000.	将 timeout_ms 设为 3000。	0
+identifier	The token is stored in API_KEY.	令牌存储在 API_KEY 中。	0
+identifier	The loadImage function is undefined.	loadImage 函数未定义。	0
+identifier	Read the README.md file first.	请先阅读 README.md 文件。	0
+identifier	The result is null.	结果为 null。	0
+identifier	The server uses UTF-8 by default.	服务器默认使用 UTF-8。	0
+identifier	The log level is WARN.	日志级别为 WARN。	0
+identifier	Pass --offline to disable downloads.	传入 --offline 以禁用下载。	0
+identifier	The primary key is order_id.	主键为 order_id。	0

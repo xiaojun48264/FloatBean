@@ -1,13 +1,17 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use fb_core::Revision;
 
 use crate::{MaskedCrop, PixelExtent};
 
 pub const MAX_STICKERS: usize = 5;
-pub const CLIPBOARD_MAX_RETRIES: u8 = 3;
+pub const CLIPBOARD_MAX_RETRIES: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubmissionToken {
@@ -80,6 +84,7 @@ pub struct SubmissionProtocol {
     sticker_count: usize,
     clipboard_retries: u8,
     cancelled: bool,
+    authorization: Option<Arc<AtomicBool>>,
 }
 
 impl SubmissionProtocol {
@@ -89,6 +94,7 @@ impl SubmissionProtocol {
             sticker_count: 0,
             clipboard_retries: 0,
             cancelled: false,
+            authorization: None,
         }
     }
 
@@ -106,6 +112,16 @@ impl SubmissionProtocol {
 
     pub fn set_current_revision(&mut self, revision: Revision) {
         self.current_revision = revision;
+    }
+
+    /// The UI revokes this preview immediately, even if the encoder is still busy.
+    pub fn authorize_preview(&mut self, valid: Arc<AtomicBool>) {
+        self.authorization = Some(valid);
+    }
+
+    pub fn preview_authorization(&self, crop: &MaskedCrop) -> Result<Arc<AtomicBool>, SubmitError> {
+        self.begin(crop)?;
+        self.authorization.clone().ok_or(SubmitError::Cancelled)
     }
 
     pub fn cancel(&mut self) {
@@ -139,10 +155,39 @@ impl SubmissionProtocol {
         crop: &MaskedCrop,
         requested: impl AsRef<Path>,
     ) -> Result<PathBuf, SubmitError> {
+        self.save_exact(crop, unique_path(requested.as_ref())?, false)
+    }
+
+    /// Save the exact path selected in the dialog. Only an explicit overwrite
+    /// decision for this path may replace an existing file.
+    pub fn save_exact(
+        &mut self,
+        crop: &MaskedCrop,
+        destination: impl AsRef<Path>,
+        replace: bool,
+    ) -> Result<PathBuf, SubmitError> {
+        self.save_with(crop, destination, |temp, destination| {
+            if replace {
+                fs::rename(temp, destination)
+            } else {
+                fs::hard_link(temp, destination)?;
+                let _ = fs::remove_file(temp);
+                Ok(())
+            }
+        })
+    }
+
+    /// The adapter consumes the temporary file on success and leaves it to us on failure.
+    pub fn save_with(
+        &mut self,
+        crop: &MaskedCrop,
+        destination: impl AsRef<Path>,
+        publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<PathBuf, SubmitError> {
+        let destination = destination.as_ref().to_owned();
         let token = self.begin(crop)?;
         let png = self.encode(crop, token)?;
         self.ensure_token(token)?;
-        let destination = unique_path(requested.as_ref())?;
         let temp = destination.with_extension(format!(
             "{}floatbean-tmp",
             destination
@@ -150,15 +195,17 @@ impl SubmissionProtocol {
                 .and_then(|value| value.to_str())
                 .map_or(String::new(), |value| format!("{value}."))
         ));
+        // Only the creator owns cleanup. A collision belongs to another export.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
             file.write_all(&png)?;
             file.sync_all()?;
+            drop(file);
             self.ensure_token(token)?;
-            fs::rename(&temp, &destination)?;
+            publish(&temp, &destination)?;
             Ok(destination)
         })();
         if result.is_err() {
@@ -178,10 +225,7 @@ impl SubmissionProtocol {
         loop {
             self.ensure_token(token)?;
             match clipboard.set_png(&png) {
-                Ok(()) => {
-                    self.ensure_token(token)?;
-                    return Ok(());
-                }
+                Ok(()) => return Ok(()),
                 Err(ClipboardError::Busy) if self.clipboard_retries < CLIPBOARD_MAX_RETRIES => {
                     self.clipboard_retries = self.clipboard_retries.saturating_add(1);
                 }
@@ -221,7 +265,12 @@ impl SubmissionProtocol {
     }
 
     fn ensure_active(&self, expected: Revision) -> Result<(), SubmitError> {
-        if self.cancelled {
+        if self.cancelled
+            || self
+                .authorization
+                .as_ref()
+                .is_some_and(|valid| !valid.load(Ordering::Acquire))
+        {
             return Err(SubmitError::Cancelled);
         }
         if self.current_revision != expected {
@@ -239,6 +288,16 @@ impl SubmissionProtocol {
 }
 
 pub fn encode_png(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
+    if !crop.annotations().is_empty() {
+        let composite = crate::CompositeRequest::new(crop.clone(), crop.source_revision())
+            .and_then(crate::CompositeRequest::render)
+            .map_err(|_| SubmitError::InvalidPixels)?;
+        return encode_pixels(&composite.as_masked_crop());
+    }
+    encode_pixels(crop)
+}
+
+fn encode_pixels(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
     let extent = crop.extent();
     let Some(area) = extent.checked_area() else {
         return Err(SubmitError::TooLarge);

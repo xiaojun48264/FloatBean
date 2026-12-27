@@ -1,0 +1,30 @@
+diff --git a/crates/fb-language/tests/translation.rs b/crates/fb-language/tests/translation.rs
+index bb67aeb..4b64dbd 100644
+--- a/crates/fb-language/tests/translation.rs
++++ b/crates/fb-language/tests/translation.rs
+@@ -178,6 +178,9 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
+         let cases = fixed_quality_cases(direction);
+         assert_eq!(cases.len(), 100);
+         assert_eq!(cases.iter().filter(|case| case.key).count(), 20);
++        assert_eq!(cases.iter().map(|case| case.category.as_str()).collect::<std::collections::BTreeSet<_>>().len(), 5);
++        assert!(cases.iter().all(|case| !case.source.contains('-')));
++        assert!(cases.iter().any(|case| case.source == "Good morning"));
+         let mut translator = DeterministicTranslator;
+         let report = fb_language::evaluate_translator_quality(direction, &cases, &mut translator);
+         assert_eq!(report.direction, direction);
+@@ -189,6 +192,15 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
+     }
+ }
+ 
++#[test]
++fn offline_manifests_contain_checked_in_resource_bytes() {
++    let service = TranslationService::offline_default();
++    for direction in [Language::Chinese, Language::English] {
++        assert!(service.resource_version(direction).is_some());
++        assert!(service.direction_available(direction));
++    }
++}
++
+ #[test]
+ fn manifest_requires_matching_content_size_and_sha256() {
+     let manifest = ResourceManifest::from_content(

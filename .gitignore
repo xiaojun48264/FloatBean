@@ -5,6 +5,7 @@ docs/**/*.html
 docs/**/*.pdf
 docs/**/*.mp4
 /target/
+/engines/marian/target/
 /artifacts/
 /docs/architecture/verification/target/
 metadata-first.txt

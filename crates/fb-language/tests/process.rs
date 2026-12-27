@@ -1,3 +1,4 @@
+mod common;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -41,6 +42,18 @@ fn run(input: Vec<u8>) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn fixture(input: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    fb_language::run_language_process_with_service(
+        input.as_slice(),
+        &mut out,
+        fb_language::DeterministicRecognizer,
+        Some(common::service()),
+    )
+    .unwrap();
+    out
+}
+
 fn read_frames(bytes: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
     let mut result = Vec::new();
     let mut offset = 0;
@@ -57,7 +70,7 @@ fn read_frames(bytes: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
 }
 
 #[test]
-fn process_handshakes_recognizes_and_acknowledges_cancel() {
+fn fixture_handshakes_recognizes_and_acknowledges_cancel() {
     let epoch = 7;
     let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
     let crop = encode_ocr_payload(1, 1, &[1, 2, 3, 255]).unwrap();
@@ -65,9 +78,7 @@ fn process_handshakes_recognizes_and_acknowledges_cancel() {
     input.extend(frame(MessageType::Ocr, epoch, 11, 4, 17, &crop));
     input.extend(frame(MessageType::Cancel, epoch, 11, 4, 18, &[]));
 
-    let output = run(input);
-    assert!(output.status.success(), "stderr: {:?}", output.stderr);
-    let frames = read_frames(&output.stdout);
+    let frames = read_frames(&fixture(input));
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0].0.message_type, MessageType::Handshake);
     assert_eq!(HandshakePayload::decode(&frames[0].1).unwrap().epoch, epoch);
@@ -99,22 +110,20 @@ fn process_exits_on_a_bad_frame_without_writing_diagnostics_to_stdout() {
 }
 
 #[test]
-fn process_returns_an_empty_result_for_a_blank_crop() {
+fn fixture_returns_an_empty_result_for_a_blank_crop() {
     let epoch = 7;
     let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
     let crop = encode_ocr_payload(1, 1, &[0, 0, 0, 0]).unwrap();
     let mut input = frame(MessageType::Handshake, epoch, 0, 0, 0, &handshake);
     input.extend(frame(MessageType::Ocr, epoch, 1, 1, 1, &crop));
-    let output = run(input);
-    assert!(output.status.success(), "stderr: {:?}", output.stderr);
-    let frames = read_frames(&output.stdout);
+    let frames = read_frames(&fixture(input));
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[1].0.message_type, MessageType::Result);
     assert!(frames[1].1.is_empty());
 }
 
 #[test]
-fn process_translates_english_to_chinese_and_returns_route_fields() {
+fn fixture_translates_english_to_chinese_and_returns_route_fields() {
     let epoch = 7;
     let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, true).encode();
     let translate = encode_translate_request_payload(2, 1, 42, Some("1.0.0"), "Hello").unwrap();
@@ -123,9 +132,7 @@ fn process_translates_english_to_chinese_and_returns_route_fields() {
         frame(MessageType::Translate, epoch, 4, 5, 6, &translate),
     ]
     .concat();
-    let output = run(input);
-    assert!(output.status.success(), "stderr: {:?}", output.stderr);
-    let frames = read_frames(&output.stdout);
+    let frames = read_frames(&fixture(input));
     assert_eq!(frames.len(), 2);
     assert_eq!(frames[1].0.message_type, MessageType::Result);
     assert_eq!(frames[1].0.session, 4);
@@ -136,4 +143,43 @@ fn process_translates_english_to_chinese_and_returns_route_fields() {
     assert_eq!(result.input_version, 42);
     assert_eq!(result.resource_version, "1.0.0");
     assert_eq!(result.text, "你好");
+}
+
+#[test]
+fn bad_epoch_is_rejected_before_reading_ocr_prefix() {
+    let mut bytes = frame(
+        MessageType::Handshake,
+        7,
+        0,
+        0,
+        0,
+        &HandshakePayload::new(PROTOCOL_VERSION, 7, true, true).encode(),
+    );
+    bytes.extend(
+        FrameHeader::routed(MessageType::Ocr, 0, 64000008, 8, 1, 2, 3)
+            .unwrap()
+            .encode(),
+    );
+    let result = run(bytes);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("wrong_epoch"));
+}
+#[test]
+fn installed_process_echoes_handshake_and_cancel() {
+    let mut bytes = frame(
+        MessageType::Handshake,
+        7,
+        0,
+        0,
+        0,
+        &HandshakePayload::new(PROTOCOL_VERSION, 7, true, true).encode(),
+    );
+    bytes.extend(frame(MessageType::Cancel, 7, 1, 2, 3, &[]));
+    let result = run(bytes);
+    assert!(result.status.success());
+    let frames = read_frames(&result.stdout);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(HandshakePayload::decode(&frames[0].1).unwrap().epoch, 7);
+    assert_eq!(frames[1].0.message_type, MessageType::CancelAck);
+    assert_eq!(frames[1].0.job, 3);
 }

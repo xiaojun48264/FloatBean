@@ -264,25 +264,24 @@ impl Preferences {
             ));
         }
         let mut seen = Vec::new();
-        for value in [
+        for shortcut in [
             &self.hotkeys.toggle_island,
             &self.hotkeys.capture_region,
             &self.hotkeys.capture_translation,
             &self.hotkeys.translate_selection,
-        ] {
-            if let Some(shortcut) = value {
-                if !valid_shortcut(shortcut) {
-                    return Err(SettingsError::Invalid(
-                        "hotkeys contain an invalid shortcut".into(),
-                    ));
-                }
-                if seen.iter().any(|old: &&str| *old == shortcut) {
-                    return Err(SettingsError::Invalid(
-                        "hotkeys contain duplicate shortcuts".into(),
-                    ));
-                }
-                seen.push(shortcut.as_str());
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let chord = shortcut_identity(shortcut).ok_or_else(|| {
+                SettingsError::Invalid("hotkeys contain an invalid shortcut".into())
+            })?;
+            if seen.contains(&chord) {
+                return Err(SettingsError::Invalid(
+                    "hotkeys contain duplicate shortcuts".into(),
+                ));
             }
+            seen.push(chord);
         }
         if self.general.interface_language.trim().is_empty() {
             return Err(SettingsError::Invalid(
@@ -293,34 +292,26 @@ impl Preferences {
     }
 }
 
-fn valid_shortcut(v: &str) -> bool {
-    let parts: Vec<_> = v.split('+').map(str::trim).collect();
-    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
-        return false;
-    }
-    let mut modifiers = Vec::new();
-    for part in &parts[..parts.len() - 1] {
-        if !matches!(
-            part.to_ascii_lowercase().as_str(),
-            "alt" | "ctrl" | "control" | "shift" | "meta" | "win" | "windows" | "super"
-        ) {
-            return false;
+fn shortcut_identity(v: &str) -> Option<(u8, u8)> {
+    let mut parts = v.split('+').map(str::trim);
+    let [key] = parts.next_back()?.as_bytes() else {
+        return None;
+    };
+    let mut modifiers = 0;
+    for part in parts {
+        let bit = match part.to_ascii_lowercase().as_str() {
+            "alt" => 1,
+            "ctrl" | "control" => 2,
+            "shift" => 4,
+            "meta" | "win" | "windows" | "super" => 8,
+            _ => return None,
+        };
+        if modifiers & bit != 0 {
+            return None;
         }
-        if modifiers
-            .iter()
-            .any(|old| old == &part.to_ascii_lowercase())
-        {
-            return false;
-        }
-        modifiers.push(part.to_ascii_lowercase());
+        modifiers |= bit;
     }
-    parts.last().is_some_and(|key| {
-        key.len() == 1
-            && key
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-    })
+    (modifiers != 0 && key.is_ascii_alphanumeric()).then_some((modifiers, key.to_ascii_uppercase()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,12 +548,21 @@ fn structurally_valid_document(text: &str) -> bool {
     !in_string && stack.is_empty()
 }
 
-fn json_raw(text: &str, key: &str) -> Option<String> {
+// A metric name can also appear as a string element in primaryMetrics.
+// Only the occurrence immediately followed by a colon names a field.
+fn json_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\"");
-    let start = text.find(&needle)?;
-    let rest = &text[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let mut v = rest[colon + 1..].trim_start();
+    text.match_indices(&needle).find_map(|(start, _)| {
+        Some(
+            text[start + needle.len()..]
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start(),
+        )
+    })
+}
+fn json_raw(text: &str, key: &str) -> Option<String> {
+    let mut v = json_value(text, key)?;
     if v.starts_with('"') {
         v = &v[1..];
         let mut out = String::new();
@@ -588,11 +588,7 @@ fn json_raw(text: &str, key: &str) -> Option<String> {
     }
 }
 fn json_array(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)?;
-    let rest = &text[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let value = rest[colon + 1..].trim_start();
+    let value = json_value(text, key)?;
     if !value.starts_with('[') {
         return None;
     }
@@ -693,6 +689,7 @@ fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
             p.language.offline_resource
         });
     }
+    let mut assigned = Vec::new();
     for (key, slot, field) in [
         (
             "toggleIsland",
@@ -715,12 +712,16 @@ fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
             "hotkeys.translate_selection",
         ),
     ] {
-        if let Some(v) = json_raw(text, key) {
-            if valid_shortcut(&v) {
-                *slot = Some(v)
-            } else {
-                *slot = None;
-                reset.push(field.into());
+        if let Some(value) = json_raw(text, key) {
+            *slot = (value != "null").then_some(value);
+        }
+        if let Some(value) = slot.as_deref() {
+            match shortcut_identity(value) {
+                Some(chord) if !assigned.contains(&chord) => assigned.push(chord),
+                _ => {
+                    *slot = None;
+                    reset.push(field.into());
+                }
             }
         }
     }

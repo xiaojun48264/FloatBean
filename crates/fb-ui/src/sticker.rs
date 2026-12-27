@@ -1,0 +1,484 @@
+use super::DesktopSurfaceBridge;
+use rune::{Cx, El, OverlayHandle, Pixels, Tx, el, row, text};
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+pub const STICKER_LIMIT: usize = 5;
+
+/// This boundary exposes only the flattened output, never the editor's unmasked base.
+pub trait StickerSource: Send + Sync {
+    fn extent(&self) -> (u32, u32);
+    fn rgba(&self) -> &[u8];
+    fn export(&self, path: Option<PathBuf>, valid: Arc<AtomicBool>) -> String;
+}
+
+pub struct StickerExport {
+    image: Arc<dyn StickerSource>,
+    path: Option<PathBuf>,
+    valid: Arc<AtomicBool>,
+}
+impl StickerExport {
+    pub fn execute(self) -> String {
+        self.image.export(self.path, self.valid)
+    }
+}
+
+pub(crate) struct Request {
+    pub image: Arc<dyn StickerSource>,
+    pub valid: Arc<AtomicBool>,
+    pub reply: mpsc::SyncSender<u64>,
+}
+pub(crate) enum Event {
+    Open(Request),
+    Presented(u64, bool),
+    Close(u64),
+    Resize(u64, (f32, f32)),
+    Export(u64, Option<PathBuf>),
+}
+
+#[derive(Default)]
+pub(crate) struct View {
+    valid: Arc<AtomicBool>,
+    id: u64,
+    pixels: Option<Pixels>,
+    bridge: Option<DesktopSurfaceBridge>,
+    extent: (u32, u32),
+    scale: f32,
+    menu: bool,
+}
+impl View {
+    fn emit(&self, event: Event) {
+        if let Some(bridge) = &self.bridge {
+            bridge.sticker_event(event)
+        }
+    }
+    fn size(&self) -> (f32, f32) {
+        if self.menu {
+            return (350.0, 40.0);
+        }
+        (
+            (self.extent.0 as f32 * self.scale).max(1.0),
+            (self.extent.1 as f32 * self.scale).max(1.0),
+        )
+    }
+    fn zoom(&mut self, scale: f32) {
+        self.scale = scale.clamp(0.25, 4.0);
+        self.emit(Event::Resize(self.id, self.size()));
+    }
+    fn toggle_menu(&mut self) {
+        self.menu = !self.menu;
+        self.emit(Event::Resize(self.id, self.size()));
+    }
+}
+
+pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
+    let Some(image) = &state.pixels else {
+        return el();
+    };
+    if state.menu {
+        let button = |label: &'static str, action: fn(&mut View, &mut Tx)| {
+            el().w(66.0)
+                .h(36.0)
+                .hit()
+                .child(text(label))
+                .on_press(action)
+        };
+        return row()
+            .padding(2.0)
+            .gap(3.0)
+            .fill(rune::Color {
+                r: 0.08,
+                g: 0.09,
+                b: 0.1,
+                a: 1.0,
+            })
+            .child(text(format!("#{}", state.id)))
+            .child(button("复制", |s, _| {
+                s.toggle_menu();
+                s.emit(Event::Export(s.id, None))
+            }))
+            .child(button("另存为", |s, tx| {
+                let id = s.id;
+                let valid = s.valid.clone();
+                s.toggle_menu();
+                tx.save_file(
+                    rune::FileDialogOptions::new()
+                        .filter("PNG", &["png"])
+                        .add_to_recent(false),
+                    move |s: &mut View, result, _| {
+                        if s.id == id
+                            && valid.load(Ordering::Acquire)
+                            && let Ok(Some(mut path)) = result
+                        {
+                            path.set_extension("png");
+                            s.emit(Event::Export(id, Some(path)));
+                        }
+                    },
+                );
+            }))
+            .child(button("关闭", |s, _| s.emit(Event::Close(s.id))))
+            .child(button("返回", |s, _| s.toggle_menu()));
+    }
+    el().key("sticker-image")
+        .w_full()
+        .h_full()
+        .pixels(image)
+        .hit()
+        .window_drag_thresholded()
+        .on_secondary_press(|s: &mut View, _, _| s.toggle_menu())
+        .on_double_press(|s: &mut View, _: &mut Tx| s.zoom(1.0))
+        .on_wheel(|s: &mut View, wheel: rune::WheelEvent, _: &mut Tx| {
+            if !wheel.cancelled && wheel.dy != 0.0 {
+                s.zoom(s.scale * if wheel.dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
+            }
+            true
+        })
+}
+
+struct CopyState {
+    id: u64,
+    image: Arc<dyn StickerSource>,
+    pending: Option<(Arc<AtomicBool>, mpsc::SyncSender<u64>)>,
+    valid: Arc<AtomicBool>,
+    visible: bool,
+}
+struct Slot {
+    handle: OverlayHandle<View>,
+    copy: Option<CopyState>,
+}
+impl Slot {
+    fn clear(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            copy.valid.store(false, Ordering::Release);
+            self.handle.hide();
+            self.handle.update(|s, _| *s = View::default());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Board {
+    slots: Vec<Slot>,
+    next: u64,
+}
+impl Board {
+    pub fn new(handles: Vec<OverlayHandle<View>>) -> Self {
+        Self {
+            slots: handles
+                .into_iter()
+                .take(STICKER_LIMIT)
+                .map(|handle| Slot { handle, copy: None })
+                .collect(),
+            next: 1,
+        }
+    }
+    pub fn ids(&self) -> Vec<u64> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.copy.as_ref().map(|c| c.id))
+            .collect()
+    }
+    pub fn count(&self) -> usize {
+        self.slots.iter().filter(|s| s.copy.is_some()).count()
+    }
+    fn slot(&mut self, id: u64) -> Option<&mut Slot> {
+        self.slots
+            .iter_mut()
+            .find(|s| s.copy.as_ref().is_some_and(|c| c.id == id))
+    }
+    pub fn open(&mut self, req: Request, bridge: &DesktopSurfaceBridge) {
+        let Some(slot) = self.slots.iter_mut().find(|s| s.copy.is_none()) else {
+            return;
+        };
+        let (w, h) = req.image.extent();
+        if w == 0
+            || h == 0
+            || (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                != Some(req.image.rgba().len())
+            || !req.valid.load(Ordering::Acquire)
+            || slot.handle.failure().is_some()
+        {
+            return;
+        }
+        let id = self.next;
+        self.next += 1;
+        let valid = Arc::new(AtomicBool::new(true));
+        let view = View {
+            valid: valid.clone(),
+            id,
+            extent: (w, h),
+            scale: 1.0,
+            menu: false,
+            bridge: Some(bridge.clone()),
+            pixels: Some(Pixels::from_rgba(w, h, req.image.rgba().to_vec())),
+        };
+        if !req.valid.load(Ordering::Acquire) {
+            return;
+        }
+        slot.copy = Some(CopyState {
+            id,
+            image: req.image,
+            pending: Some((req.valid, req.reply)),
+            valid,
+            visible: true,
+        });
+        slot.handle.resize(view.size());
+        slot.handle
+            .set_placement(Some(rune::OverlayPlacement::AtPointer {
+                offset: (12.0, 12.0),
+            }));
+        slot.handle.update(move |s, _| *s = view);
+        slot.handle.show();
+        let callback = bridge.clone();
+        slot.handle.after_presented(move |s, outcome, _| {
+            callback.sticker_event(Event::Presented(id, s.id == id && outcome.is_presented()));
+        });
+    }
+    pub fn presented(&mut self, id: u64, shown: bool) {
+        let Some(slot) = self.slot(id) else { return };
+        let Some((valid, reply)) = slot.copy.as_mut().and_then(|c| c.pending.take()) else {
+            return;
+        };
+        if !shown || !valid.load(Ordering::Acquire) || reply.send(id).is_err() {
+            slot.clear()
+        }
+    }
+    pub fn discard_revoked(&mut self) {
+        for slot in &mut self.slots {
+            if slot
+                .copy
+                .as_ref()
+                .and_then(|c| c.pending.as_ref())
+                .is_some_and(|(v, _)| !v.load(Ordering::Acquire))
+            {
+                slot.clear()
+            }
+        }
+    }
+    pub fn close(&mut self, id: u64) {
+        if let Some(slot) = self.slot(id) {
+            slot.clear()
+        }
+    }
+    pub fn resize(&mut self, id: u64, size: (f32, f32)) {
+        if let Some(slot) = self.slot(id) {
+            slot.handle.resize(size)
+        }
+    }
+    pub fn export(&mut self, id: u64, path: Option<PathBuf>) -> Option<StickerExport> {
+        let copy = self.slot(id)?.copy.as_ref()?;
+        (copy.visible && copy.pending.is_none()).then(|| StickerExport {
+            image: copy.image.clone(),
+            path,
+            valid: copy.valid.clone(),
+        })
+    }
+    pub fn lock(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(copy) = &mut slot.copy {
+                if copy.pending.is_some() {
+                    slot.clear();
+                    continue;
+                }
+                copy.valid.store(false, Ordering::Release);
+                copy.visible = false;
+                slot.handle.hide();
+            }
+        }
+    }
+    pub fn restore(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(copy) = &mut slot.copy
+                && !copy.visible
+            {
+                copy.valid = Arc::new(AtomicBool::new(true));
+                let valid = copy.valid.clone();
+                slot.handle.update(move |s, _| {
+                    s.valid = valid;
+                    if s.menu {
+                        s.toggle_menu()
+                    }
+                });
+                copy.visible = true;
+                slot.handle.show();
+            }
+        }
+    }
+    pub fn resume_after_capture(&self) {
+        for slot in &self.slots {
+            if slot.copy.as_ref().is_some_and(|c| c.visible) {
+                slot.handle.show()
+            }
+        }
+    }
+    pub fn hide_confirmed(&self, done: impl FnOnce() + Send + 'static) {
+        if self.slots.is_empty() {
+            done();
+            return;
+        }
+        let shared = Arc::new(std::sync::Mutex::new((self.slots.len(), Some(done))));
+        for slot in &self.slots {
+            slot.handle.hide();
+            let shared = shared.clone();
+            slot.handle.after_hidden(move |_, _| {
+                let mut guard = shared.lock().unwrap();
+                guard.0 -= 1;
+                if guard.0 == 0
+                    && let Some(done) = guard.1.take()
+                {
+                    done()
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct TestImage;
+    impl StickerSource for TestImage {
+        fn extent(&self) -> (u32, u32) {
+            (2, 1)
+        }
+        fn rgba(&self) -> &[u8] {
+            &[0, 0, 0, 255, 1, 2, 3, 255]
+        }
+        fn export(&self, _: Option<PathBuf>, _: Arc<AtomicBool>) -> String {
+            unreachable!()
+        }
+    }
+
+    fn board() -> Board {
+        Board::new(
+            (0..STICKER_LIMIT)
+                .map(|_| OverlayHandle::pending().1)
+                .collect(),
+        )
+    }
+
+    fn request() -> (Request, mpsc::Receiver<u64>) {
+        let (reply, rx) = mpsc::sync_channel(1);
+        (
+            Request {
+                image: Arc::new(TestImage),
+                valid: Arc::new(AtomicBool::new(true)),
+                reply,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn a_sticker_is_committed_only_after_its_own_present_receipt() {
+        let mut board = board();
+        let bridge = DesktopSurfaceBridge::new();
+        let (req, rx) = request();
+        board.open(req, &bridge);
+        assert!(rx.try_recv().is_err());
+        board.presented(1, false);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(board.count(), 0);
+        let (req, rx) = request();
+        board.open(req, &bridge);
+        board.presented(1, true);
+        assert!(rx.try_recv().is_err());
+        board.presented(2, true);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert_eq!(board.count(), 1);
+    }
+
+    #[test]
+    fn revoked_and_locked_stickers_cannot_commit_or_export() {
+        let mut board = board();
+        let bridge = DesktopSurfaceBridge::new();
+        let (req, rx) = request();
+        let valid = req.valid.clone();
+        board.open(req, &bridge);
+        valid.store(false, Ordering::Release);
+        board.presented(1, true);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(board.count(), 0);
+        let (req, rx) = request();
+        board.open(req, &bridge);
+        board.presented(2, true);
+        let id = rx.try_recv().unwrap();
+        let export = board.export(id, None).unwrap();
+        board.lock();
+        assert!(!export.valid.load(Ordering::Acquire));
+        assert!(board.export(id, None).is_none());
+        board.restore();
+        assert!(board.export(id, None).is_some());
+        assert!(!export.valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn sixth_sticker_never_evicts_a_copy_and_late_close_does_not_affect_reused_slot() {
+        let mut board = board();
+        let bridge = DesktopSurfaceBridge::new();
+        for i in 1..=5 {
+            let (req, rx) = request();
+            board.open(req, &bridge);
+            board.presented(i, true);
+            assert_eq!(rx.try_recv().unwrap(), i);
+        }
+        let (req, rx) = request();
+        board.open(req, &bridge);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(board.ids(), vec![1, 2, 3, 4, 5]);
+        board.close(3);
+        let (req, rx) = request();
+        board.open(req, &bridge);
+        board.presented(6, true);
+        assert_eq!(rx.try_recv().unwrap(), 6);
+        board.close(3);
+        assert_eq!(board.ids(), vec![1, 2, 6, 4, 5]);
+    }
+
+    #[test]
+    fn rune_sticker_accepts_wheel_double_press_and_secondary_press() {
+        let state = View {
+            id: 1,
+            extent: (200, 100),
+            scale: 1.0,
+            pixels: Some(Pixels::from_rgba(200, 100, vec![255; 200 * 100 * 4])),
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(state, view, (200.0, 100.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("sticker-image").unwrap();
+        rt.wheel_event(rune::WheelEvent::new(0.0, 40.0).at(x, y));
+        rt.frame(0.016);
+        assert!(rt.state.scale > 1.0);
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.scale, 1.0);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.016);
+        assert!(rt.state.menu);
+    }
+
+    #[test]
+    fn zoom_has_limits_and_reset_uses_source_size() {
+        let mut view = View {
+            extent: (200, 100),
+            ..Default::default()
+        };
+        view.zoom(0.1);
+        assert_eq!(view.size(), (50.0, 25.0));
+        view.zoom(10.0);
+        assert_eq!(view.size(), (800.0, 400.0));
+        view.zoom(1.0);
+        assert_eq!(view.size(), (200.0, 100.0));
+    }
+}

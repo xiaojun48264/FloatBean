@@ -34,7 +34,7 @@ pub struct Annotation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Occlusion {
+pub(crate) struct Occlusion {
     rect: RectPx,
     color: MaskColor,
 }
@@ -85,6 +85,7 @@ pub struct MaskedCrop {
     rgba8: Vec<u8>,
     source_revision: Revision,
     annotations: Vec<Annotation>,
+    masks: Vec<Occlusion>,
 }
 
 impl MaskedCrop {
@@ -98,6 +99,7 @@ impl MaskedCrop {
             rgba8,
             source_revision,
             annotations: Vec::new(),
+            masks: Vec::new(),
         }
     }
 
@@ -106,17 +108,22 @@ impl MaskedCrop {
         rgba8: Vec<u8>,
         source_revision: Revision,
         annotations: Vec<Annotation>,
+        masks: Vec<Occlusion>,
     ) -> Self {
         Self {
             extent,
             rgba8,
             source_revision,
             annotations,
+            masks,
         }
     }
 
     pub const fn extent(&self) -> crate::PixelExtent {
         self.extent
+    }
+    pub(crate) fn seal_masks(&self, output: &mut [u8]) {
+        apply_masks(output, self.extent, &self.masks)
     }
     pub fn rgba8(&self) -> &[u8] {
         &self.rgba8
@@ -145,9 +152,11 @@ pub struct EditorSession {
     pixels: Option<Vec<u8>>,
     annotations: Vec<Annotation>,
     occlusions: Vec<Occlusion>,
+    flattened_edits: bool,
     history: Vec<EditState>,
     history_index: usize,
     revision: Revision,
+    language_revision: Revision,
     next_annotation_id: u64,
     language_result: Option<LanguageResult>,
     invalidation: Option<InvalidationReason>,
@@ -198,14 +207,16 @@ impl EditorSession {
             occlusions: Vec::new(),
         };
         Ok(Self {
-            extent,
+            extent: crate::PixelExtent::new(crop.width, crop.height),
             crop,
             pixels: Some(cropped_pixels),
             annotations: Vec::new(),
             occlusions: Vec::new(),
+            flattened_edits: false,
             history: vec![state],
             history_index: 0,
             revision,
+            language_revision: revision,
             next_annotation_id: 1,
             language_result: None,
             invalidation: None,
@@ -225,6 +236,14 @@ impl EditorSession {
     pub fn annotations(&self) -> &[Annotation] {
         &self.annotations
     }
+    /// Ordinary drawing changes the export, but not the masked pixels sent to OCR.
+    pub const fn language_revision(&self) -> Revision {
+        self.language_revision
+    }
+    pub fn has_edits(&self) -> bool {
+        self.flattened_edits || !self.annotations.is_empty() || !self.occlusions.is_empty()
+    }
+
     pub fn invalidation_reason(&self) -> Option<InvalidationReason> {
         self.invalidation
     }
@@ -261,6 +280,24 @@ impl EditorSession {
         Ok(())
     }
 
+    pub fn move_annotation(&mut self, id: u64, x: i32, y: i32) -> Result<(), EditError> {
+        self.ensure_active()?;
+        let mark = self
+            .annotations
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(EditError::OutOfBounds)?;
+        let rect = RectPx::new(x, y, mark.rect.width, mark.rect.height);
+        if !rect_within_extent(rect, self.extent) {
+            return Err(EditError::OutOfBounds);
+        }
+        if mark.rect != rect {
+            mark.rect = rect;
+            self.commit_edit(InvalidationReason::AnnotationChanged);
+        }
+        Ok(())
+    }
+
     pub fn remove_annotation(&mut self, id: u64) -> Result<(), EditError> {
         self.ensure_active()?;
         let Some(index) = self
@@ -282,7 +319,6 @@ impl EditorSession {
         }
         self.history_index -= 1;
         self.restore_state();
-        self.bump_revision(InvalidationReason::SourceChanged);
         Ok(())
     }
 
@@ -293,19 +329,21 @@ impl EditorSession {
         }
         self.history_index += 1;
         self.restore_state();
-        self.bump_revision(InvalidationReason::SourceChanged);
         Ok(())
     }
 
+    pub fn output_options_changed(&mut self) {
+        self.revision = self.revision.next();
+    }
     pub fn accept_language_result(
         &mut self,
         source_revision: Revision,
         text: impl Into<String>,
     ) -> Result<(), EditError> {
         self.ensure_active()?;
-        if source_revision != self.revision {
+        if source_revision != self.language_revision {
             return Err(EditError::StaleRevision {
-                expected: self.revision,
+                expected: self.language_revision,
                 actual: source_revision,
             });
         }
@@ -316,6 +354,9 @@ impl EditorSession {
         Ok(())
     }
 
+    pub fn clear_language_result(&mut self) {
+        self.language_result = None;
+    }
     pub fn language_result(&self) -> Option<&LanguageResult> {
         self.language_result.as_ref()
     }
@@ -326,12 +367,18 @@ impl EditorSession {
     pub fn select_crop(&mut self, selection: RectPx) -> Result<(), EditError> {
         self.ensure_active()?;
         let crop = self.masked_crop()?;
-        let selected = EditorSession::new(
-            crop.extent(),
-            crop.rgba8().to_vec(),
-            selection,
-            self.revision.next(),
-        )?;
+        let pixels = if crop.annotations.is_empty() {
+            crop.rgba8
+        } else {
+            crate::CompositeRequest::new(crop, self.revision)
+                .and_then(crate::CompositeRequest::render)
+                .map_err(|_| EditError::InvalidPixelBuffer)?
+                .rgba8()
+                .to_vec()
+        };
+        let mut selected =
+            EditorSession::new(self.extent, pixels, selection, self.revision.next())?;
+        selected.flattened_edits = self.has_edits();
         *self = selected;
         Ok(())
     }
@@ -341,66 +388,16 @@ impl EditorSession {
     pub fn masked_crop(&self) -> Result<MaskedCrop, EditError> {
         self.ensure_active()?;
         let pixels = self.pixels.as_ref().ok_or(EditError::Cancelled)?;
-        let width = usize::try_from(self.crop.width).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let height =
-            usize::try_from(self.crop.height).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let extent = crate::PixelExtent::new(self.crop.width, self.crop.height);
-        let mut output = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
-        for y in 0..height {
-            for x in 0..width {
-                let source_x = usize::try_from(self.crop.x).unwrap_or(0).saturating_add(x);
-                let source_y = usize::try_from(self.crop.y).unwrap_or(0).saturating_add(y);
-                let source_index = y.saturating_mul(width).saturating_add(x).saturating_mul(4);
-                let output_index = y.saturating_mul(width).saturating_add(x).saturating_mul(4);
-                output[output_index..output_index + 4]
-                    .copy_from_slice(&pixels[source_index..source_index + 4]);
-                for occlusion in &self.occlusions {
-                    if contains(
-                        occlusion.rect,
-                        i32::try_from(source_x).unwrap_or(i32::MAX),
-                        i32::try_from(source_y).unwrap_or(i32::MAX),
-                    ) {
-                        output[output_index..output_index + 4]
-                            .copy_from_slice(&occlusion.color.rgba());
-                        break;
-                    }
-                }
-            }
-        }
-        let crop_x = self.crop.x;
-        let crop_y = self.crop.y;
-        let annotations = self
-            .annotations
-            .iter()
-            .filter_map(|annotation| {
-                let x = annotation.rect.x.saturating_sub(crop_x);
-                let y = annotation.rect.y.saturating_sub(crop_y);
-                let right = i64::from(x).saturating_add(i64::from(annotation.rect.width));
-                let bottom = i64::from(y).saturating_add(i64::from(annotation.rect.height));
-                let left = i64::from(x).max(0);
-                let top = i64::from(y).max(0);
-                let clipped_right = right.min(i64::from(extent.width));
-                let clipped_bottom = bottom.min(i64::from(extent.height));
-                if clipped_right <= left || clipped_bottom <= top {
-                    return None;
-                }
-                Some(Annotation {
-                    id: annotation.id,
-                    kind: annotation.kind.clone(),
-                    rect: RectPx::new(
-                        i32::try_from(left).ok()?,
-                        i32::try_from(top).ok()?,
-                        u32::try_from(clipped_right - left).ok()?,
-                        u32::try_from(clipped_bottom - top).ok()?,
-                    ),
-                })
-            })
-            .collect();
+        // All edits are local to the owned buffer. The source origin was consumed
+        // exactly once when EditorSession::new copied the selected rows.
+        let mut output = pixels.clone();
+        apply_masks(&mut output, self.extent, &self.occlusions);
         Ok(MaskedCrop::from_parts_with_annotations(
-            extent,
+            self.extent,
             output,
             self.revision,
-            annotations,
+            self.annotations.clone(),
+            self.occlusions.clone(),
         ))
     }
 
@@ -434,13 +431,22 @@ impl EditorSession {
 
     fn restore_state(&mut self) {
         let state = &self.history[self.history_index];
+        let reason = if self.occlusions == state.occlusions {
+            InvalidationReason::AnnotationChanged
+        } else {
+            InvalidationReason::OcclusionChanged
+        };
         self.annotations = state.annotations.clone();
         self.occlusions = state.occlusions.clone();
+        self.bump_revision(reason);
     }
 
     fn bump_revision(&mut self, reason: InvalidationReason) {
         self.revision = self.revision.next();
-        self.language_result = None;
+        if reason != InvalidationReason::AnnotationChanged {
+            self.language_revision = self.revision;
+            self.language_result = None;
+        }
         self.invalidation = Some(reason);
     }
 }
@@ -454,9 +460,18 @@ fn rect_within_extent(rect: RectPx, extent: crate::PixelExtent) -> bool {
         && bottom <= i64::from(extent.height)
 }
 
-fn contains(rect: RectPx, x: i32, y: i32) -> bool {
-    x >= rect.x
-        && y >= rect.y
-        && i64::from(x) < i64::from(rect.x).saturating_add(i64::from(rect.width))
-        && i64::from(y) < i64::from(rect.y).saturating_add(i64::from(rect.height))
+fn apply_masks(output: &mut [u8], extent: crate::PixelExtent, masks: &[Occlusion]) {
+    let stride = extent.width as usize;
+    for mask in masks {
+        let rect = mask.rect;
+        for y in rect.y as usize..rect.y as usize + rect.height as usize {
+            let start = (y * stride + rect.x as usize) * 4;
+            for pixel in output[start..start + rect.width as usize * 4]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                pixel.copy_from_slice(&mask.color.rgba());
+            }
+        }
+    }
 }

@@ -38,6 +38,8 @@ pub use shell::*;
 
 mod island;
 pub use island::*;
+mod island_motion;
+mod preferences;
 
 mod accessibility;
 pub use accessibility::*;
@@ -45,8 +47,13 @@ pub use accessibility::*;
 mod selection;
 pub use selection::*;
 
+mod translation;
+pub use translation::{TranslationInput, TranslationReply};
 mod desktop;
 pub use desktop::*;
 
 mod editor;
 pub use editor::*;
+
+mod sticker;
+pub use sticker::{STICKER_LIMIT, StickerExport, StickerSource};

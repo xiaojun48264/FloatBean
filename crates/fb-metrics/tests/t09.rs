@@ -88,6 +88,57 @@ fn session_device_switch_and_retry_keep_original_snapshot_time() {
 }
 
 #[test]
+fn an_expired_reading_followed_only_by_a_gap_cannot_enable_attachment() {
+    let clock = TestClock::new(0);
+    let mut collector = MetricsCollector::new(clock.clone());
+    let device = memory(1);
+    collector.sample_memory(device, MemoryCounterSnapshot::new(100, 90));
+    clock.set(61_000);
+    let session = SnapshotSession::begin(
+        &collector,
+        SnapshotRequest::new(
+            MonoTime::from_millis(61_000),
+            [device],
+            [MetricKind::MemoryUsed],
+        ),
+    );
+    let frozen = session.snapshot();
+    let gap = frozen.points(device, MetricKind::MemoryUsed);
+    assert_eq!(gap.len(), 1);
+    assert_eq!(gap[0].quality(), fb_metrics::SampleQuality::Gap);
+    assert!(!session.performance_enabled());
+    assert!(!frozen.performance_enabled());
+    assert_eq!(frozen.coverage().start, None);
+}
+
+#[test]
+fn switching_device_rechecks_valid_points_without_sampling_again() {
+    let clock = TestClock::new(0);
+    let mut collector = MetricsCollector::new(clock.clone());
+    let first = memory(1);
+    let second = memory(2);
+    collector.sample_memory(first, MemoryCounterSnapshot::new(100, 95));
+    clock.set(61_000);
+    collector.sample_memory(second, MemoryCounterSnapshot::new(100, 75));
+    let mut session = SnapshotSession::begin(
+        &collector,
+        SnapshotRequest::new(
+            MonoTime::from_millis(61_000),
+            [first, second],
+            [MetricKind::MemoryUsed],
+        ),
+    );
+    assert!(!session.performance_enabled());
+    session.select_device(second);
+    assert!(session.performance_enabled());
+    assert!(!session.attached_performance());
+    session.set_attached_performance(true);
+    assert!(session.attached_performance());
+    session.cancel_metric(MetricKind::MemoryUsed);
+    assert!(!session.attached_performance());
+}
+
+#[test]
 fn empty_history_and_cancelled_last_metric_disable_attachment() {
     let clock = TestClock::new(0);
     let collector = MetricsCollector::new(clock);

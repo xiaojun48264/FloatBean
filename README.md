@@ -18,13 +18,26 @@
 
 [产品交互版](docs/FloatBean.html)收录原始设计与动效。已有视觉以[定位简报](docs/reference/浮豆FloatBean-产品定位.pdf)、[动效原片](docs/reference/浮豆FloatBean-灵动岛动效.mp4)和独立 [SVG](assets/brand/FloatBean.svg)、[PNG](assets/brand/FloatBean.png)、[ICO](assets/brand/FloatBean.ico) 为准。
 
-架构评审稿 v1.0 采用 Rust 和 [Rune](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)，首轮目标暂定 Windows 11 x64。[实测记录](docs/architecture/verification/results/tests.txt)和[计时汇总](docs/architecture/verification/results/summary.csv)只覆盖独立验证工程。客户端和安装包尚未实现，实机验收待执行。
+架构评审稿 v1.0 采用 Rust 和 [Rune](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)，首轮目标暂定 Windows 11 x64。[实测记录](docs/architecture/verification/results/tests.txt)和[计时汇总](docs/architecture/verification/results/summary.csv)只覆盖独立验证工程。桌面客户端已接入生产工作区，安装包和完整实机验收仍待完成。
 
 ## 生产工作区与回归入口
 
 生产 Cargo 工作区位于仓库根目录，包含 `floatbean` 桌面入口、`fb-language` 语言进程和六个边界库。工作区固定 Rust 2024、resolver 3、Rune 提交 `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`，提交 `Cargo.lock` 后使用 `--locked` 检查。
 
-`floatbean` 入口目前提供无标准输出的 `startup` 与 `run` 契约，并验证核心与协议版本。真实 Windows 事件循环和桌面界面属于后续工单范围。
+Windows 桌面入口使用 Rune 事件循环。运行前用 `cargo build --workspace --locked` 构建整个工作区，确保 `target/debug/` 中的 `floatbean.exe`、`fb-language.exe` 和 `fb_win.dll` 来自同一次构建。启动 `floatbean.exe` 后，在截图编辑器中选择「提取文字」可按需启动语言进程。OCR 需要 Windows 已安装的简体中文或英文识别能力。缺少识别能力时可手动输入，普通截图仍可使用。
+
+首次启动在主屏顶部显示 CPU、GPU 胶囊。默认悬停 300 毫秒、长按 400 毫秒或按 `Alt+Shift+I` 打开性能总览。点齿轮可预览并调整常驻项、动效、多屏位置与快捷键。设置保存在 `%LOCALAPPDATA%\FloatBean\settings.json`。手动隐藏后从托盘「切换灵动岛」恢复。见[灵动岛 I01–I07 验收记录、界面和原生窗口日志](docs/reports/FloatBean-Island-I01-I07.md)。
+
+独立语言进程已接入中英双向 OPUS-MT INT8。两个方向都未通过固定语料门槛，桌面隐藏翻译入口，仍可离线提取和复制原文。见[离线翻译实测与复测步骤](docs/reports/FloatBean-Offline-Translation.md)和[截图、监控与语言服务修复记录](docs/reports/FloatBean-Editor-Monitor-Language.md)。
+
+在 Windows x64 仓库根目录执行以下命令准备开发验证环境。首次准备会下载锁定版本的资源。缓存就绪后可给准备脚本加 `-Offline`，应用运行及评测均使用本地资源。
+
+```powershell
+pwsh -NoProfile -File scripts/Prepare-Marian.ps1
+$out = "artifacts/opus-$([guid]::NewGuid())"
+& ./target/debug/fb-language.exe --evaluate $out
+pwsh -NoProfile -File scripts/Test-MarianEvaluation.ps1 -Results $out
+```
 
 ```powershell
 # 依赖方向与锁文件检查
@@ -35,6 +48,12 @@ pwsh -NoProfile -File ./Test-R0.ps1 -Offline
 
 # R1 Rune 层。包含生产 UI、两个入口链接和验证工程 Rune 样本
 pwsh -NoProfile -File ./Test-R1.ps1 -Offline
+
+# Windows 主屏短暂显示悬浮岛，检查窗口样式与两种动效
+pwsh -NoProfile -File ./scripts/Test-IslandWindow.ps1 -Offline
+
+# 只构建隔离的 Windows 交互验证宿主。发送输入须显式加 -RunInteractive，见 I01–I07 记录
+pwsh -NoProfile -File ./scripts/Test-IslandLive.ps1 -Offline
 
 # Q6 构建样本与双阈值自检
 pwsh -NoProfile -File ./Test-BuildGate.ps1

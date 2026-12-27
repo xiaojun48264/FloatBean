@@ -96,6 +96,34 @@ fn ready_frame(generation: u64, at: u64) -> DesktopFrame {
 }
 
 #[test]
+fn native_output_capture_keeps_odd_physical_edges_on_a_scaled_left_display() {
+    let bounds = RectPx::new(-13, -2, 13, 9);
+    let screen = DisplayOutput::new(8, bounds, 150);
+    let mut surfaces = FakeOverlay::default();
+    let mut frames = FakeFrames {
+        frame: Some(DesktopFrame::new(
+            13,
+            9,
+            vec![0; 13 * 9 * 4],
+            MonoTime::from_millis(120),
+            3,
+            FrameStatus::Ready,
+        )),
+    };
+    let mut coordinator = CaptureCoordinator::new(TestClock::new(100), &mut surfaces, &mut frames);
+    let capture = coordinator
+        .capture_output(
+            DisplayTopology::new(3, vec![screen]),
+            CaptureId::new(1),
+            8,
+            intent().snapshot,
+        )
+        .unwrap();
+    assert_eq!(capture.target().rect_px, bounds);
+    assert_eq!(capture.frame().rgba8.len(), 13 * 9 * 4);
+}
+
+#[test]
 fn capture_hides_every_surface_and_restores_after_frame() {
     let clock = TestClock::new(1_000);
     let mut overlays = FakeOverlay {

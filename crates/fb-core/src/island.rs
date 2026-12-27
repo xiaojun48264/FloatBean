@@ -217,6 +217,22 @@ impl IslandStateMachine {
     pub fn interaction_generation(&self) -> u64 {
         self.interaction_generation
     }
+    /// A deliberate keyboard or pointer activation bypasses the hover delay.
+    pub fn open(&mut self) {
+        self.clear_interaction_deadlines();
+        self.state = IslandState::Expanded;
+    }
+    pub fn next_deadline(&self) -> Option<MonoTime> {
+        [
+            self.hover_deadline,
+            self.long_press_deadline,
+            self.dismiss_deadline,
+            self.completion_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
 
     pub fn pointer_enter(&mut self) {
         self.handle(IslandEvent::PointerEnter, self.clock.now());
@@ -305,15 +321,14 @@ impl IslandStateMachine {
     }
 
     pub fn tick_at(&mut self, at: MonoTime) {
-        if self.state == IslandState::Compact {
-            if self.hover_deadline.is_some_and(|deadline| at >= deadline)
+        if self.state == IslandState::Compact
+            && (self.hover_deadline.is_some_and(|deadline| at >= deadline)
                 || self
                     .long_press_deadline
-                    .is_some_and(|deadline| at >= deadline)
-            {
-                self.state = IslandState::Expanded;
-                self.clear_interaction_deadlines();
-            }
+                    .is_some_and(|deadline| at >= deadline))
+        {
+            self.state = IslandState::Expanded;
+            self.clear_interaction_deadlines();
         }
         if self.state == IslandState::Expanded
             && self.dismiss_deadline.is_some_and(|deadline| at >= deadline)
@@ -344,18 +359,14 @@ fn after(at: MonoTime, duration_ms: u64) -> MonoTime {
     MonoTime::from_millis(at.as_millis().saturating_add(duration_ms))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum IslandPlacementMode {
+    #[default]
     PrimaryDisplay,
     PointerDisplay,
     EveryDisplay,
 }
 pub type PlacementMode = IslandPlacementMode;
-impl Default for IslandPlacementMode {
-    fn default() -> Self {
-        Self::PrimaryDisplay
-    }
-}
 #[allow(non_upper_case_globals)]
 impl IslandPlacementMode {
     pub const Primary: Self = Self::PrimaryDisplay;

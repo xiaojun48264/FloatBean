@@ -4,6 +4,7 @@
 //! visible status window. Product code supplies a command handler so Rune remains isolated at the
 //! UI boundary.
 
+use crate::sticker::{self, Board, Event, StickerExport, StickerSource};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, OverlaySpec, Tray, TrayEvent, TrayIcon,
     TrayItem, TraySpec, Tx, col, text,
@@ -17,12 +18,15 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use fb_core::{DisplayInfo, IslandPlacement, MemoryPlacementStore, PlacementResolver, RectPx};
+#[cfg(test)]
+use fb_core::RectPx;
+use fb_core::{DisplayInfo, IslandPlacement, PlacementResolver};
+mod islands;
+pub use islands::IslandEnvironment;
 
 use crate::{
     EditorCommand, EditorSnapshot, EscapeOutcome, IslandOverlayState, IslandSurface,
-    RuneEditorSurface, RuneIslandSurface, ShellAction, ShellState, ShortcutAction,
-    editor_overlay_view, island_overlay_view,
+    RuneEditorSurface, RuneIslandSurface, ShellAction, ShellState, editor_overlay_view,
 };
 
 const MAX_PENDING_ACTIONS: usize = 2;
@@ -41,8 +45,76 @@ fn single_instance_outcome(claimed: bool) -> SingleInstanceOutcome {
     }
 }
 
+/// A one-shot focus handoff. Native window handles stay inside the platform adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayFocus {
+    Remember,
+    Return,
+    ReturnMain,
+    Forget,
+}
+
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
+    /// Tray and single-instance identities must agree. A separate host (such
+    /// as the Windows integration fixture) must not reopen a user's session.
+    const APPLICATION_ID: &'static str = "com.floatbean.desktop";
+    fn overlay_focus(&mut self, _: OverlayFocus) {}
+    /// Runs on the tray thread before Windows activates the menu owner.
+    fn before_tray_menu(&self) -> Option<DesktopWake> {
+        None
+    }
+    fn start_preferences(&mut self) -> (fb_core::Preferences, String) {
+        Default::default()
+    }
+    fn save_preferences(&mut self, value: &fb_core::Preferences) -> Result<(), String> {
+        value.validate().map_err(|_| "请检查设置与快捷键".into())
+    }
+    fn poll_shortcut(&mut self) -> Option<ShellAction> {
+        None
+    }
+    fn shortcut_warning(&self) -> String {
+        String::new()
+    }
+    fn island_environment() -> Option<IslandEnvironment> {
+        None
+    }
+    fn island_pointer_hit(_display: u64) -> bool {
+        true
+    }
+    fn island_presented() {}
+    fn selection_running(&self) -> bool {
+        false
+    }
+    fn submit_translation(&mut self, _: Option<crate::TranslationInput>) -> bool {
+        false
+    }
+    fn take_translation(&mut self) -> Option<crate::TranslationReply> {
+        None
+    }
+    fn translation_directions(&self) -> [bool; 2] {
+        [true; 2]
+    }
+    fn translation_available(&self) -> bool {
+        true
+    }
+    fn take_monitor(&mut self) -> Option<crate::MonitorView> {
+        None
+    }
+    fn monitor_action(&mut self, _: crate::MonitorAction) {}
+    fn session_unlocked() -> bool {
+        true
+    }
+    fn session_locked(&mut self) {}
+    fn confirm_sticker_exit(&self, _count: usize) -> bool {
+        true
+    }
+    fn export_sticker(&mut self, _: StickerExport) -> bool {
+        false
+    }
+    fn confirm_discard(&self, _exit: bool, _draft: bool) -> bool {
+        true
+    }
     fn dispatch(&mut self, action: ShellAction) -> String;
     /// Dispatch plus an explicit commit bit.  UI mutations must happen only after the
     /// command was accepted by the runtime.  The default keeps existing handlers source
@@ -56,9 +128,9 @@ pub trait DesktopCommandHandler: 'static {
     fn poll(&mut self) -> Option<String>;
     /// Dispatch a command from the visible screenshot editor. Runtime handlers can translate
     /// these into `EditorSession` operations. The default keeps older handlers source-compatible.
-    fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
+    fn dispatch_editor(&mut self, _command: EditorCommand) -> DesktopDispatch {
         DesktopDispatch {
-            status: format!("编辑器命令未接入：{command:?}"),
+            status: "编辑器命令未接入".into(),
             committed: false,
         }
     }
@@ -82,18 +154,21 @@ pub struct DesktopDispatch {
     pub committed: bool,
 }
 
+type VisibilityProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type DesktopWake = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// The three Rune surfaces participating in secure display capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Rune surfaces participating in secure display capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DesktopSurface {
     MainWindow,
     Island,
     Editor,
+    Stickers,
 }
 
 /// A request sent by the capture worker and completed by the Rune UI thread.
 pub struct DesktopSurfaceRequest {
+    capture: fb_core::CaptureId,
     surface: DesktopSurface,
     visible: bool,
     reply: SyncSender<Result<(), String>>,
@@ -117,8 +192,10 @@ impl DesktopSurfaceRequest {
 /// touched from the worker. Each request waits for an explicit UI-thread acknowledgement.
 #[derive(Clone)]
 pub struct DesktopSurfaceBridge {
+    stickers: Arc<Mutex<std::collections::VecDeque<Event>>>,
     queue: Arc<Mutex<std::collections::VecDeque<DesktopSurfaceRequest>>>,
     wake: Arc<Mutex<Option<DesktopWake>>>,
+    main_visible: Arc<Mutex<Option<VisibilityProbe>>>,
 }
 
 impl std::fmt::Debug for DesktopSurfaceBridge {
@@ -136,8 +213,10 @@ impl std::fmt::Debug for DesktopSurfaceBridge {
 impl DesktopSurfaceBridge {
     pub fn new() -> Self {
         Self {
+            stickers: Default::default(),
             queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             wake: Arc::new(Mutex::new(None)),
+            main_visible: Default::default(),
         }
     }
 
@@ -145,12 +224,54 @@ impl DesktopSurfaceBridge {
         *self.wake.lock().expect("surface bridge wake lock poisoned") = Some(waker);
     }
 
+    pub(crate) fn sticker_event(&self, event: Event) {
+        self.stickers.lock().unwrap().push_back(event);
+        if let Some(wake) = self.wake.lock().unwrap().clone() {
+            wake()
+        }
+    }
+
+    pub fn present_sticker(
+        &self,
+        image: Arc<dyn StickerSource>,
+        valid: Arc<AtomicBool>,
+    ) -> Option<u64> {
+        if !valid.load(Ordering::Acquire) || self.wake.lock().unwrap().is_none() {
+            return None;
+        }
+        // A rendezvous prevents a late presentation from outliving an abandoned submission.
+        let (reply, rx) = mpsc::sync_channel(0);
+        self.sticker_event(Event::Open(sticker::Request {
+            image,
+            valid: valid.clone(),
+            reply,
+        }));
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                valid.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+
     pub fn request(&self, surface: DesktopSurface, visible: bool) -> Result<(), String> {
-        let (reply, response) = mpsc::sync_channel(0);
+        self.request_for(fb_core::CaptureId::default(), surface, visible)
+    }
+
+    pub fn request_for(
+        &self,
+        capture: fb_core::CaptureId,
+        surface: DesktopSurface,
+        visible: bool,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let (reply, response) = mpsc::sync_channel(1);
         self.queue
             .lock()
             .expect("surface bridge queue lock poisoned")
             .push_back(DesktopSurfaceRequest {
+                capture,
                 surface,
                 visible,
                 reply,
@@ -164,8 +285,17 @@ impl DesktopSurfaceBridge {
             waker();
         }
         response
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "Rune surface request timed out".to_owned())?
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .map_err(|_| "Rune surface request timed out".to_owned())??;
+        if !visible && let Some(is_visible) = self.main_visible.lock().unwrap().clone() {
+            while is_visible() {
+                if started.elapsed() >= Duration::from_secs(1) {
+                    return Err("主窗口尚未隐藏".into());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
     }
 
     pub fn take_requests(&self) -> Vec<DesktopSurfaceRequest> {
@@ -186,47 +316,66 @@ impl Default for DesktopSurfaceBridge {
 /// Mutable Rune state. The product handler is deliberately kept behind this UI-owned state so
 /// tray and shortcut callbacks always enqueue work on the Rune thread.
 pub struct DesktopAppState<H: DesktopCommandHandler> {
+    islands: islands::Islands,
+    island_host: Option<AppHandle<Self>>,
+    pub(crate) preferences: crate::preferences::PreferencesUi,
+    panel: crate::translation::Panel,
+    selection_pending: bool,
+    stickers: Board,
     handler: H,
+    hidden: std::collections::BTreeMap<DesktopSurface, (fb_core::CaptureId, bool)>,
+    locked: bool,
     pending: std::collections::VecDeque<ShellAction>,
     status: String,
     ticks: u64,
     shell: ShellState,
-    island: Option<RuneIslandSurface>,
     editor: Option<RuneEditorSurface>,
-    pending_editor_submission: Option<EditorCommand>,
     visible: bool,
+    command_wake: Option<DesktopWake>,
     show_callback: Option<DesktopWake>,
     hide_callback: Option<DesktopWake>,
     surface_bridge: Option<DesktopSurfaceBridge>,
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
-    pub fn new(handler: H) -> Self {
+    pub fn new(mut handler: H) -> Self {
+        let (prefs, notice) = handler.start_preferences();
+        let mut preferences = crate::preferences::PreferencesUi::new(prefs);
+        preferences.translation_enabled = handler.translation_available();
+        preferences.notice = notice;
         Self {
+            preferences,
             handler,
+            panel: Default::default(),
+            selection_pending: false,
+            stickers: Board::default(),
+            islands: Default::default(),
+            island_host: None,
+            hidden: Default::default(),
+            locked: false,
             pending: std::collections::VecDeque::new(),
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
-            island: None,
             editor: None,
-            pending_editor_submission: None,
             visible: true,
+            command_wake: None,
             show_callback: None,
             hide_callback: None,
             surface_bridge: None,
         }
     }
 
-    /// Attach the single Rune island surface created by the desktop host.
+    /// Attach one already-created display surface.
     pub fn attach_island(&mut self, surface: RuneIslandSurface) {
-        self.island = Some(surface);
+        self.islands.windows.push(surface);
     }
 
     pub fn island_visible(&self) -> bool {
-        self.island
-            .as_ref()
-            .is_some_and(RuneIslandSurface::is_visible)
+        self.islands
+            .windows
+            .iter()
+            .any(RuneIslandSurface::is_visible)
     }
 
     /// Attach the single Rune editor overlay created by the desktop host.
@@ -245,6 +394,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     pub fn enqueue(&mut self, action: ShellAction) -> bool {
+        if self.locked {
+            return false;
+        }
         if self.pending.len() >= MAX_PENDING_ACTIONS {
             self.status = "操作繁忙，请稍后再试".to_owned();
             return false;
@@ -262,6 +414,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     pub fn set_waker(&mut self, waker: DesktopWake) {
+        self.command_wake = Some(waker.clone());
         self.handler.set_waker(waker);
     }
 
@@ -302,6 +455,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     /// Restore the app from a tray or shortcut command and request native visibility.
     pub fn restore(&mut self) {
+        if self.locked || !self.hidden.is_empty() {
+            return;
+        }
         self.visible = true;
         self.shell.open_editor();
         if let Some(callback) = self.show_callback.as_ref() {
@@ -324,37 +480,145 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     fn apply_surface_request(&mut self, request: DesktopSurfaceRequest) {
-        let result = match request.surface() {
-            DesktopSurface::MainWindow => {
-                self.set_native_visibility(request.visible());
-                Ok(())
-            }
-            DesktopSurface::Island => {
-                if let Some(island) = self.island.as_mut() {
-                    if request.visible() {
-                        island.show();
-                    } else {
-                        island.hide();
+        let surface = request.surface();
+        if request.visible() {
+            // Restore only what this capture actually hid. Never resurrect an editor.
+            if let Some(&(owner, was_visible)) = self.hidden.get(&surface)
+                && owner == request.capture
+            {
+                self.hidden.remove(&surface);
+                if was_visible && !self.locked {
+                    match surface {
+                        DesktopSurface::MainWindow => self.set_native_visibility(true),
+                        DesktopSurface::Island => {}
+                        DesktopSurface::Editor => {}
+                        DesktopSurface::Stickers => {
+                            self.stickers.resume_after_capture();
+                            if self.panel.pinned
+                                && let Some(h) = &self.panel.pin
+                            {
+                                h.show();
+                            }
+                        }
                     }
-                    Ok(())
-                } else {
-                    Err("Rune island surface is not attached".to_owned())
                 }
             }
-            DesktopSurface::Editor => {
-                if let Some(editor) = self.editor.as_mut() {
-                    if request.visible() {
-                        editor.show();
-                    } else {
-                        editor.hide();
-                    }
-                    Ok(())
-                } else {
-                    Err("Rune editor surface is not attached".to_owned())
-                }
+            if self.hidden.is_empty() && !self.locked {
+                self.reconcile_islands();
             }
+            request.respond(Ok(()));
+            return;
+        }
+        if self.locked {
+            request.respond(Err("会话已锁定".into()));
+            return;
+        }
+        let visible = match surface {
+            DesktopSurface::MainWindow => self.visible,
+            DesktopSurface::Island => self.island_visible(),
+            DesktopSurface::Editor => false,
+            DesktopSurface::Stickers => self.stickers.count() > 0 || self.panel.pinned,
         };
-        request.respond(result);
+        self.hidden.insert(surface, (request.capture, visible));
+        match surface {
+            DesktopSurface::MainWindow => {
+                self.set_native_visibility(false);
+                request.respond(Ok(()));
+            }
+            DesktopSurface::Island => self.islands.hide_confirmed(request),
+            DesktopSurface::Editor => match self.editor.as_mut() {
+                Some(editor) => editor.hide_confirmed(move || request.respond(Ok(()))),
+                None => request.respond(Err("缺少编辑器窗口".into())),
+            },
+            DesktopSurface::Stickers => {
+                if let Some(h) = &self.panel.pin
+                    && self.panel.pinned
+                {
+                    let remaining = Arc::new(Mutex::new((2, Some(request))));
+                    let done = move || {
+                        let mut guard = remaining.lock().unwrap();
+                        guard.0 -= 1;
+                        if guard.0 == 0
+                            && let Some(req) = guard.1.take()
+                        {
+                            req.respond(Ok(()));
+                        }
+                    };
+                    h.hide();
+                    let pin_done = done.clone();
+                    h.after_hidden(move |_, _| pin_done());
+                    self.stickers.hide_confirmed(done);
+                } else {
+                    self.stickers
+                        .hide_confirmed(move || request.respond(Ok(())));
+                }
+            }
+        }
+    }
+
+    fn session_changed(&mut self, unlocked: bool) {
+        if self.locked != unlocked {
+            return;
+        }
+        self.locked = !unlocked;
+        if self.locked {
+            self.handler.overlay_focus(OverlayFocus::Forget);
+            self.pending.clear();
+            // A pending capture no longer owns the right to restore any window.
+            self.hidden.clear();
+            self.set_native_visibility(false);
+            self.islands.suspend();
+            self.preferences.open = false;
+            if let Some(editor) = self.editor.as_mut() {
+                editor.clear();
+            }
+            self.status.clear();
+            self.selection_pending = false;
+            self.panel.clear();
+            self.panel.unpin();
+            self.preferences.monitor = Default::default();
+            for island in &self.islands.windows {
+                island.update_monitor(Default::default());
+            }
+            self.stickers.lock();
+            if let Some(bridge) = &self.surface_bridge {
+                bridge.stickers.lock().unwrap().clear();
+            }
+            self.handler.session_locked();
+        } else {
+            self.reconcile_islands();
+        }
+    }
+
+    fn drain_sticker_events(&mut self) -> bool {
+        let Some(bridge) = self.surface_bridge.clone() else {
+            return false;
+        };
+        self.stickers.discard_revoked();
+        let events = std::mem::take(&mut *bridge.stickers.lock().unwrap());
+        let changed = !events.is_empty();
+        for event in events {
+            if self.locked || !self.hidden.is_empty() {
+                continue;
+            }
+            match event {
+                Event::Open(req) if H::session_unlocked() => self.stickers.open(req, &bridge),
+                Event::Open(_) => {}
+                Event::Presented(id, shown) => {
+                    self.stickers.presented(id, shown && H::session_unlocked())
+                }
+                Event::Close(id) => self.stickers.close(id),
+                Event::Resize(id, size) => self.stickers.resize(id, size),
+                Event::Export(id, path) => {
+                    if let Some(export) = self.stickers.export(id, path)
+                        && !self.handler.export_sticker(export)
+                    {
+                        self.apply_status("贴图输出繁忙，请重试".into());
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn drain_surface_requests(&mut self) -> bool {
@@ -373,21 +637,32 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     /// Close only the editor surface. The desktop shell remains available, and Esc is never
     /// forwarded to hide the whole application from this path.
     pub fn close_editor(&mut self) {
-        if let Some(editor) = self.editor.as_mut() {
-            editor.hide();
+        if !self.handler.confirm_discard(
+            false,
+            self.editor_snapshot()
+                .is_some_and(EditorSnapshot::has_draft),
+        ) {
+            return;
         }
         let dispatch = self.handler.dispatch_editor(EditorCommand::Cancel);
+        if dispatch.committed {
+            self.handler.overlay_focus(OverlayFocus::Return);
+            if let Some(editor) = self.editor.as_mut() {
+                editor.clear();
+            }
+            self.shell.blur();
+        }
         self.status = dispatch.status;
     }
 
     pub fn show_editor(&mut self) {
-        self.visible = true;
+        if self.locked {
+            return;
+        }
+        self.handler.overlay_focus(OverlayFocus::Remember);
         self.shell.open_editor();
         if let Some(editor) = self.editor.as_mut() {
             editor.show();
-        }
-        if let Some(callback) = self.show_callback.as_ref() {
-            callback();
         }
     }
 
@@ -397,32 +672,48 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     fn apply_status(&mut self, status: String) {
         self.status = status;
-        if let Some(island) = self.island.as_mut() {
-            if self.status.contains("正在") {
-                island.set_activity(&self.status, None);
-            } else {
-                island.complete_activity(&self.status);
-            }
-        }
-        if self.status.contains("截图已捕获") {
-            if let Some(editor) = self.editor.as_mut() {
-                editor.show();
-            }
-        }
-        let submission_succeeded = self.status == "PNG 已保存"
-            || self.status.starts_with("已复制 PNG")
-            || self.status.starts_with("贴图已创建");
-        if submission_succeeded && self.pending_editor_submission.is_some() {
-            if let Some(editor) = self.editor.as_mut() {
-                editor.hide();
-            }
-            self.shell.blur();
-            self.pending_editor_submission = None;
-        } else if self.status.contains("失败") {
-            self.pending_editor_submission = None;
+        if let Some(editor) = self.editor.as_mut().filter(|editor| editor.is_visible()) {
+            editor.set_status(self.status.clone());
         }
     }
 
+    fn close_translation(&mut self) {
+        self.selection_pending = false;
+        self.islands.clear_activity();
+        self.panel.clear();
+        self.handler.submit_translation(None);
+    }
+    fn dismiss_result(&mut self) {
+        self.close_translation();
+        self.handler.overlay_focus(OverlayFocus::ReturnMain);
+        self.hide();
+    }
+    fn update_editor_result(&mut self) {
+        if let Some((capture, revision)) = self.panel.from_editor
+            && self
+                .editor_snapshot()
+                .is_some_and(|s| s.capture_id == capture && s.original_revision() == Some(revision))
+        {
+            let dispatch = self.handler.dispatch_editor(EditorCommand::UpdateResult {
+                revision,
+                source: self.panel.edit.text.clone(),
+                target: self.panel.target(),
+                translation: self.panel.output().map(str::to_owned),
+            });
+            if !dispatch.committed {
+                self.panel.message = "编辑器忙，请核对截图附文";
+            }
+        }
+    }
+    fn invalidate_translation_edit(&mut self) -> bool {
+        if !self.panel.invalidate_edit() {
+            return false;
+        }
+        self.islands.clear_panel_activity();
+        self.handler.submit_translation(None);
+        self.update_editor_result();
+        true
+    }
     fn drain_editor_commands(&mut self) -> bool {
         let commands = self
             .editor
@@ -431,37 +722,135 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             .unwrap_or_default();
         let mut changed = false;
         for command in commands {
-            let pending_command = command.clone();
-            let should_hide = matches!(
+            if let EditorCommand::CloseSticker(id) = command {
+                if self
+                    .editor_snapshot()
+                    .is_some_and(|s| s.sticker_choices.contains(&id))
+                {
+                    self.stickers.close(id);
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.choose_sticker_to_close(Vec::new());
+                    }
+                    self.apply_status("可继续创建新贴图".into());
+                }
+                return true;
+            }
+            if command == EditorCommand::CreateSticker
+                && self.stickers.count() >= sticker::STICKER_LIMIT
+            {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.choose_sticker_to_close(self.stickers.ids());
+                }
+                return true;
+            }
+            if command == EditorCommand::PinTranslation {
+                if let Some(s) = self.editor_snapshot()
+                    && let (Some(value), Some(revision)) = (s.translation(), s.original_revision())
+                {
+                    self.panel
+                        .pin_text(value.to_owned(), Some((s.capture_id, revision)));
+                }
+                continue;
+            }
+            if let EditorCommand::OpenResult(source) = command {
+                if let Some(snap) = self.editor_snapshot()
+                    && let Some(revision) = snap.original_revision()
+                {
+                    let owner = (snap.capture_id, revision);
+                    let output = snap.translation().map(str::to_owned);
+                    let target = snap.target;
+                    self.close_translation();
+                    self.panel.receive(crate::TranslationReply {
+                        input: crate::TranslationInput {
+                            id: 0,
+                            text: source,
+                            target,
+                        },
+                        output,
+                    });
+                    self.panel.from_editor = Some(owner);
+                    self.panel.open = true;
+                    self.restore();
+                }
+                return true;
+            }
+            if matches!(
                 command,
                 EditorCommand::Cancel
-                    | EditorCommand::SubmitPng
-                    | EditorCommand::CopyPng
-                    | EditorCommand::CreateSticker
-            );
+                    | EditorCommand::CloseLanguage
+                    | EditorCommand::Select(_)
+                    | EditorCommand::ExtractText
+                    | EditorCommand::Undo
+                    | EditorCommand::Redo
+                    | EditorCommand::MoveAnnotation(..)
+                    | EditorCommand::DeleteAnnotation(_)
+                    | EditorCommand::ApplyAnnotation {
+                        tool: crate::EditorTool::Occlusion,
+                        ..
+                    }
+            ) {
+                if self.panel.from_editor.is_some() {
+                    self.close_translation();
+                }
+                if self.panel.pinned_from.is_some()
+                    && !matches!(
+                        command,
+                        EditorCommand::Cancel
+                            | EditorCommand::CloseLanguage
+                            | EditorCommand::ExtractText
+                    )
+                {
+                    self.panel.unpin();
+                }
+            }
+            if command == EditorCommand::Cancel {
+                self.close_editor();
+                return true;
+            }
             let dispatch = self.handler.dispatch_editor(command);
             self.apply_status(dispatch.status);
-            if dispatch.committed && should_hide {
-                if let Some(editor) = self.editor.as_mut() {
-                    editor.hide();
-                }
-                self.shell.blur();
-            } else if should_hide && self.status.starts_with("正在更新") {
-                // The worker has accepted the operation but has not committed the external
-                // side effect. Keep the editor visible until a success status arrives.
-                self.pending_editor_submission = Some(pending_command);
-            }
             changed = true;
         }
         changed
     }
 
     fn sync_editor_snapshot(&mut self) -> bool {
-        let Some(snapshot) = self.handler.editor_snapshot() else {
+        let Some(mut snapshot) = self.handler.editor_snapshot() else {
             return false;
         };
+        if self.panel.from_editor.is_some_and(|(id, v)| {
+            id != snapshot.capture_id || Some(v) != snapshot.original_revision()
+        }) {
+            self.close_translation();
+        }
+        if self.panel.pinned_from.is_some_and(|(id, v)| {
+            id == snapshot.capture_id
+                && snapshot
+                    .original_revision()
+                    .is_some_and(|current| current != v)
+        }) {
+            self.panel.unpin();
+        }
+        snapshot.can_translate = self.handler.translation_available();
+        self.islands.editor_changed(
+            &snapshot,
+            self.editor.as_ref().map(|e| e.snapshot()),
+            std::time::Instant::now(),
+        );
         if let Some(editor) = self.editor.as_mut() {
-            editor.update_snapshot(snapshot);
+            if snapshot.screenshot_available() {
+                snapshot.set_wake(self.command_wake.clone());
+                snapshot.set_status(self.status.clone());
+                editor.update_snapshot(snapshot);
+                if !editor.is_visible() {
+                    self.handler.overlay_focus(OverlayFocus::Remember);
+                    self.shell.open_editor();
+                    editor.show();
+                }
+            } else {
+                editor.clear();
+                self.shell.blur();
+            }
             return true;
         }
         false
@@ -469,14 +858,25 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     fn drain_commands(&mut self) -> bool {
         let mut changed = self.drain_surface_requests();
+        if self.locked {
+            self.drain_sticker_events();
+            self.pending.clear();
+            while self.handler.poll().is_some() {}
+            return changed;
+        }
+        changed |= self.invalidate_translation_edit();
         changed |= self.drain_editor_commands();
+        changed |= self.drain_sticker_events();
         while let Some(action) = self.pending.pop_front() {
             let dispatch = self.handler.dispatch_with_effect(action);
             self.apply_status(dispatch.status);
-            if dispatch.committed && action == ShellAction::ToggleIsland {
-                if let Some(island) = self.island.as_mut() {
-                    island.toggle();
-                }
+            if dispatch.committed && action == ShellAction::TranslateSelection {
+                self.panel.clear();
+                self.islands.clear_activity();
+                self.selection_pending = true;
+            }
+            if dispatch.committed && action == ShellAction::ToggleIsland && self.hidden.is_empty() {
+                self.toggle_islands();
             }
             changed = true;
         }
@@ -484,15 +884,157 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.apply_status(status);
             changed = true;
         }
+        if let Some(view) = self.handler.take_monitor() {
+            for island in &self.islands.windows {
+                island.update_monitor(view.clone());
+            }
+            self.preferences.monitor = view;
+            changed = true;
+        }
+        if let Some(reply) = self.handler.take_translation()
+            && (reply.input.id != 0 || self.selection_pending)
+        {
+            self.selection_pending = false;
+            if self.panel.receive(reply) {
+                if self.panel.output().is_some() {
+                    self.islands.panel_completed(std::time::Instant::now());
+                }
+                self.update_editor_result();
+                changed = true;
+            }
+        }
         changed |= self.sync_editor_snapshot();
         changed
     }
 }
 
-fn desktop_view<H: DesktopCommandHandler>(
+fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
+    use rune::{Color, el, row};
+    let panel = &state.panel;
+    let enabled = state.handler.translation_directions()[usize::from(panel.english)];
+    let button =
+        |key: &'static str, label: &'static str, action: fn(&mut DesktopAppState<H>, &mut Tx)| {
+            el().key(key)
+                .w(96.)
+                .h(32.)
+                .radius(8.)
+                .hit()
+                .fill(Color {
+                    r: 0.45,
+                    g: 0.65,
+                    b: 0.54,
+                    a: 0.17,
+                })
+                .padding(6.)
+                .center_y()
+                .child(text(label))
+                .on_press(action)
+        };
+    let mut footer = row().gap(10.);
+    if enabled {
+        footer = footer.child(button(
+            "card-submit",
+            if panel.pending.is_some() {
+                "取消"
+            } else if panel.reply.is_some() {
+                "重新翻译"
+            } else {
+                "翻译"
+            },
+            |s, tx| {
+                if s.panel.pending.take().is_some() {
+                    s.handler.submit_translation(None);
+                    s.panel.message = "已取消，原文已保留";
+                } else if s.panel.edit.text.trim().is_empty() {
+                    s.panel.message = "请先输入原文";
+                } else if s.panel.edit.text.len() > 8192 {
+                    s.panel.message = "文字过长，请分段翻译";
+                } else {
+                    s.selection_pending = false;
+                    s.invalidate_translation_edit();
+                    let request = s.panel.begin();
+                    if !s.handler.submit_translation(Some(request)) {
+                        s.panel.pending = None;
+                        s.panel.message = "服务繁忙，请重试";
+                    }
+                }
+                tx.request_poll();
+            },
+        ));
+    }
+    if panel.output().is_some() {
+        footer = footer
+            .child(button("card-copy", "复制译文", |s, tx| {
+                if let Some(text) = s.panel.output() {
+                    tx.copy(text.to_owned());
+                }
+            }))
+            .child(button("card-pin", "钉住译文", |s, _| {
+                s.panel.pin_result()
+            }));
+    }
+    col()
+        .key("translation-panel")
+        .w_full()
+        .h_full()
+        .padding(16.)
+        .gap(8.)
+        .child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(text("浮豆 · 离线翻译").w(210.))
+                .child(button(
+                    "card-direction",
+                    if panel.english {
+                        "中文 → 英文"
+                    } else {
+                        "英文 → 中文"
+                    },
+                    |s, _| {
+                        s.panel.english = !s.panel.english;
+                        s.invalidate_translation_edit();
+                    },
+                ))
+                .child(button("card-close", "关闭", |s, _| s.dismiss_result())),
+        )
+        .child(text("原文 · 可编辑或粘贴"))
+        .child(
+            rune::text_input(&panel.edit, rune::TextStyle::new(15., 400.))
+                .key("card-input")
+                .w_full()
+                .h(56.)
+                .on_edit(|s: &mut DesktopAppState<H>| &mut s.panel.edit),
+        )
+        .child(
+            text(if enabled {
+                panel.message
+            } else {
+                "该方向未通过质量评测"
+            })
+            .key("card-status"),
+        )
+        .child(
+            col()
+                .key("card-output")
+                .w_full()
+                .h(76.)
+                .scroll(rune::ScrollSpec::default())
+                .child(text(panel.output().unwrap_or("")).wrap().w_full()),
+        )
+        .child(footer)
+}
+
+pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
     _: &mut Cx<DesktopAppState<H>>,
 ) -> El {
+    if state.preferences.open && !state.locked {
+        return crate::preferences::view(state);
+    }
+    if state.panel.open && !state.locked {
+        return translation_view(state);
+    }
     let action_button = |key: &'static str, label: &'static str, action: ShellAction| {
         rune::el()
             .key(key)
@@ -500,7 +1042,9 @@ fn desktop_view<H: DesktopCommandHandler>(
             .h(34.0)
             .hit()
             .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                s.restore();
+                if action != ShellAction::TranslateSelection {
+                    s.restore();
+                }
                 s.enqueue(action);
                 tx.request_poll();
             })
@@ -512,8 +1056,24 @@ fn desktop_view<H: DesktopCommandHandler>(
         .h_full()
         .padding(18.0)
         .gap(10.0)
-        .child(text("浮豆").key("title"))
+        .child(
+            rune::row().gap(28.).child(text("浮豆").key("title")).child(
+                rune::el()
+                    .key("open-preferences")
+                    .w(156.)
+                    .h(28.)
+                    .hit()
+                    .child(text("灵动岛设置"))
+                    .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| s.open_preferences()),
+            ),
+        )
         .child(text(state.status()).key("status"))
+        .child(
+            text(&state.preferences.notice)
+                .key("shortcut-notice")
+                .wrap()
+                .w_full(),
+        )
         .child(action_button(
             "island",
             "切换灵动岛",
@@ -526,81 +1086,90 @@ fn desktop_view<H: DesktopCommandHandler>(
         ))
         .child(action_button(
             "capture-translation",
-            "截图并翻译",
+            if state.handler.translation_available() {
+                "截图并翻译"
+            } else {
+                "截图提取文字"
+            },
             ShellAction::CaptureTranslation,
         ))
-        .child(action_button(
-            "translate-selection",
-            "翻译当前选区",
-            ShellAction::TranslateSelection,
-        ))
+        .child(if state.handler.translation_available() {
+            action_button(
+                "translate-selection",
+                "翻译当前选区",
+                ShellAction::TranslateSelection,
+            )
+        } else {
+            text("离线翻译未达标，可提取和复制原文")
+        })
         .child(
             rune::el()
                 .key("open-editor")
                 .w_full()
                 .h(34.0)
                 .hit()
-                .on_press(|s: &mut DesktopAppState<H>, _tx: &mut Tx| s.show_editor())
-                .child(text("打开截图编辑器")),
+                .on_press(|s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                    s.enqueue(ShellAction::CaptureRegion);
+                    tx.request_poll();
+                })
+                .child(text("取景或返回当前编辑")),
         )
-        .child(text(format!("事件循环已运行 {} 次", state.tick_count())).key("ticks"))
-}
-
-fn on_action<H: DesktopCommandHandler>(
-    state: &mut DesktopAppState<H>,
-    tx: &mut Tx,
-    action: ShellAction,
-) {
-    state.restore();
-    state.enqueue(action);
-    tx.request_poll();
-}
-
-fn on_capture_action<H: DesktopCommandHandler>(
-    state: &mut DesktopAppState<H>,
-    tx: &mut Tx,
-    action: ShellAction,
-) {
-    // A capture trigger hides surfaces in the capture coordinator.  It must not reveal or
-    // focus the shell before the frame has been accepted.
-    state.enqueue(action);
-    tx.request_poll();
-}
-
-fn on_toggle<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    // Toggling the passive island must not steal focus from the foreground app.
-    state.enqueue(ShellAction::ToggleIsland);
-    tx.request_poll();
-}
-
-fn on_capture<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_capture_action(state, tx, ShellAction::CaptureRegion);
-}
-
-fn on_capture_translation<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_capture_action(state, tx, ShellAction::CaptureTranslation);
-}
-
-fn on_translate_selection<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_action(state, tx, ShellAction::TranslateSelection);
+        .child(if state.handler.translation_available() {
+            rune::el()
+                .key("open-translation")
+                .h(30.)
+                .hit()
+                .child(text(if state.panel.reply.is_some() {
+                    "查看译文"
+                } else {
+                    "手动输入或粘贴"
+                }))
+                .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| {
+                    if s.selection_pending {
+                        s.close_translation();
+                    }
+                    s.panel.open = true;
+                })
+        } else {
+            text(format!("事件循环已运行 {} 次", state.tick_count())).key("ticks")
+        })
 }
 
 fn desktop_poll<H: DesktopCommandHandler>(
     state: &mut DesktopAppState<H>,
     _: f64,
-    _: &mut Tx,
+    tx: &mut Tx,
 ) -> bool {
     state.ticks = state.ticks.saturating_add(1);
-    state.drain_commands()
+    while let Some(action) = state.handler.poll_shortcut() {
+        if action == ShellAction::ToggleIsland {
+            state.activate_island();
+        } else {
+            state.enqueue(action);
+        }
+    }
+    let changed = state.drain_commands();
+    state.tick_islands(std::time::Instant::now(), tx);
+    changed
 }
 
-fn desktop_on_key<H: DesktopCommandHandler>(
+pub(crate) fn desktop_on_key<H: DesktopCommandHandler>(
     state: &mut DesktopAppState<H>,
     event: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
     if event.key != Key::Escape {
         return false;
+    }
+    if state.preferences.open {
+        if !state.preferences.back() {
+            state.close_preferences();
+        }
+        return true;
+    }
+    if state.panel.open {
+        state.dismiss_result();
+        return true;
     }
     match state.shell.on_escape() {
         EscapeOutcome::Handled(crate::FocusLayer::Editor) => {
@@ -617,67 +1186,125 @@ fn enqueue_tray_action<H: DesktopCommandHandler>(
     handle: &AppHandle<DesktopAppState<H>>,
     action: ShellAction,
 ) {
-    let capture_trigger = matches!(
-        action,
-        ShellAction::CaptureRegion | ShellAction::CaptureTranslation
-    );
-    if !capture_trigger {
-        handle.show();
-    }
     handle.update(move |state, tx| {
-        if !capture_trigger {
-            state.mark_visible();
-            state.shell.open_editor();
-        }
         state.enqueue(action);
         tx.request_poll();
     });
 }
 
-fn tray_spec() -> TraySpec {
-    let icon =
-        TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean.png"), 16)
-            .unwrap_or_else(|_| {
-                let pixels = (0..16 * 16)
-                    .flat_map(|_| [152_u8, 246_u8, 161_u8, 255_u8])
-                    .collect();
-                TrayIcon::rgba(16, 16, pixels)
-            })
-            .template(true);
-    TraySpec::new("com.floatbean.desktop", "浮豆", icon)
-        .tooltip("浮豆桌面助手")
-        .menu(vec![
-            TrayItem::Action {
-                id: "toggle-island".to_owned(),
-                label: "切换灵动岛".to_owned(),
-                enabled: true,
-            },
+fn brand_tray_icon() -> TrayIcon {
+    // The supplied ICO contains PNG frames. Give Rune the original sizes so
+    // Windows can select the closest match for its small-icon DPI.
+    let ico = include_bytes!("../../../assets/brand/FloatBean.ico");
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    ico[6..]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(count)
+        .filter_map(|entry| {
+            let len = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+            let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+            TrayIcon::from_png(ico.get(offset..offset.checked_add(len)?)?).ok()
+        })
+        .reduce(TrayIcon::with_representation)
+        .unwrap_or_else(|| {
+            TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean.png"), 32)
+                .expect("invalid bundled FloatBean icon")
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn tray_uses_every_original_icon_size_without_template_tinting() {
+    let icon = brand_tray_icon();
+    assert!(!icon.template);
+    let sizes = std::iter::once(icon.width)
+        .chain(icon.variants.iter().map(|v| v.width))
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]);
+    assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
+    assert!(
+        icon.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] == 255 && px[1] > px[0])
+    );
+}
+
+fn tray_spec(id: &'static str, translation: bool) -> TraySpec {
+    let icon = brand_tray_icon();
+    let mut items = vec![
+        TrayItem::Action {
+            id: "settings".into(),
+            label: "灵动岛设置与快捷键".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "overview".into(),
+            label: "性能总览".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "pause".into(),
+            label: "暂停或恢复采样".into(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "toggle-island".to_owned(),
+            label: "切换灵动岛".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "capture-region".to_owned(),
+            label: "取景截图".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "capture-translation".to_owned(),
+            label: if translation {
+                "截图并翻译"
+            } else {
+                "截图提取文字"
+            }
+            .to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "show".to_owned(),
+            label: "打开浮豆窗口".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "restore-stickers".to_owned(),
+            label: "恢复贴图".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
+            id: "exit".to_owned(),
+            label: "退出".to_owned(),
+            enabled: true,
+        },
+    ];
+    if translation {
+        items.push(TrayItem::Action {
+            id: "translation-result".into(),
+            label: "翻译任务".into(),
+            enabled: true,
+        });
+        items.insert(
+            1,
             TrayItem::Action {
                 id: "translate-selection".to_owned(),
                 label: "翻译当前选区".to_owned(),
                 enabled: true,
             },
-            TrayItem::Action {
-                id: "capture-region".to_owned(),
-                label: "取景截图".to_owned(),
-                enabled: true,
-            },
-            TrayItem::Action {
-                id: "capture-translation".to_owned(),
-                label: "截图并翻译".to_owned(),
-                enabled: true,
-            },
-            TrayItem::Action {
-                id: "show".to_owned(),
-                label: "打开浮豆窗口".to_owned(),
-                enabled: true,
-            },
-            TrayItem::Action {
-                id: "exit".to_owned(),
-                label: "退出".to_owned(),
-                enabled: true,
-            },
-        ])
+        );
+    }
+    TraySpec::new(id, "浮豆", icon)
+        .tooltip("浮豆桌面助手")
+        .menu(items)
 }
 
 /// Apply the same restore path used by tray and shortcut activation when Rune receives a
@@ -693,6 +1320,9 @@ fn desktop_on_reopen<H: DesktopCommandHandler>(
     _has_visible_windows: bool,
     _tx: &mut Tx,
 ) -> bool {
+    if state.locked || !state.hidden.is_empty() {
+        return true;
+    }
     reopen_state(state);
     // Let Rune's platform default restore and focus the native window after the shell state has
     // recorded the activation. The callback's show request is idempotent with that default.
@@ -706,7 +1336,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     // duplicate launch to use the single-instance reopen path.
     rune::url_schemes(std::iter::empty::<&str>());
     if matches!(
-        single_instance_outcome(rune::single_instance("com.floatbean.desktop")),
+        single_instance_outcome(rune::single_instance(H::APPLICATION_ID)),
         SingleInstanceOutcome::Forwarded
     ) {
         // Rune's Windows adapter forwards the launch over its per-user named pipe. Linux uses a
@@ -715,72 +1345,64 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         return Ok(());
     }
 
+    let translation = handler.translation_available();
     let capture_surface_bridge = handler.capture_surface_bridge();
-    let mut spec = AppSpec::without_init("浮豆", (480.0, 320.0), desktop_view::<H>);
+    #[cfg(all(windows, target_env = "msvc"))]
+    rune::set_app_icon_resource(1);
+    let mut spec = AppSpec::without_init("浮豆", (480.0, 640.0), desktop_view::<H>);
     spec.poll = Some(desktop_poll::<H>);
     spec.on_key = Some(desktop_on_key::<H>);
-    // Keep Rune registrations in lockstep with the policy manager.  The native registrar is
-    // supplied by the host build, while this fallback manager still records conflicts and the
-    // persisted binding set used to construct Rune callbacks.
-    let policy_manager = crate::HotkeyManager::new(crate::MemoryShortcutRegistry::new());
-    for action in ShortcutAction::ALL {
-        if let Some(error) = policy_manager.registration_error(action) {
-            eprintln!("floatbean: shortcut policy rejected {action:?}: {error}");
-        }
-    }
-    let bindings = policy_manager.bindings();
-    let toggle_island = bindings
-        .get(ShortcutAction::ToggleIsland)
-        .expect("default island shortcut")
-        .to_string();
-    let capture_region = bindings
-        .get(ShortcutAction::CaptureRegion)
-        .expect("default capture shortcut")
-        .to_string();
-    let capture_translation = bindings
-        .get(ShortcutAction::CaptureTranslation)
-        .expect("default translation capture shortcut")
-        .to_string();
-    let translate_selection = bindings
-        .get(ShortcutAction::TranslateSelection)
-        .expect("default selection shortcut")
-        .to_string();
+    let mut initial = DesktopAppState::new(handler);
+    let before_menu = initial.handler.before_tray_menu();
+    initial.visible = false;
     let mut app = App::new(spec)
         .on_reopen(desktop_on_reopen::<H>)
-        .with_state(DesktopAppState::new(handler))
-        .keep_running()
-        .global_shortcut(toggle_island.as_str(), on_toggle::<H>)
-        .global_shortcut(capture_region.as_str(), on_capture::<H>)
-        .global_shortcut(capture_translation.as_str(), on_capture_translation::<H>)
-        .global_shortcut(translate_selection.as_str(), on_translate_selection::<H>);
-    let island_handle = app.overlay(
-        OverlaySpec::new("floatbean-island", (460.0, 92.0), island_overlay_view).interactive(true),
-        IslandOverlayState::default(),
-    );
+        .with_state(initial)
+        .windowless();
     let editor_handle = app.overlay(
-        OverlaySpec::new("floatbean-editor", (900.0, 680.0), editor_overlay_view).interactive(true),
+        OverlaySpec::new("floatbean-editor", (900.0, 680.0), editor_overlay_view)
+            .options(rune::OverlayOptions {
+                keys: rune::KeyPolicy::OnDemand,
+                ..Default::default()
+            })
+            .on_key(crate::editor::editor_key)
+            .interactive(true),
         EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
     );
+    let pin = app.overlay(
+        OverlaySpec::new(
+            "floatbean-translation-pin",
+            (400., 240.),
+            crate::translation::pin_view,
+        )
+        .interactive(true),
+        crate::translation::Pin::default(),
+    );
     let handle = app.handle();
+    let close = handle.clone();
+    let monitor_handle = handle.clone();
+    let sticker_handles = [
+        "floatbean-sticker-1",
+        "floatbean-sticker-2",
+        "floatbean-sticker-3",
+        "floatbean-sticker-4",
+        "floatbean-sticker-5",
+    ]
+    .into_iter()
+    .map(|name| {
+        app.overlay(
+            OverlaySpec::new(name, (100.0, 100.0), sticker::view).interactive(true),
+            sticker::View::default(),
+        )
+    })
+    .collect::<Vec<_>>();
     handle.update(move |state, _| {
-        let placement_store = MemoryPlacementStore::default();
-        let mode = placement_store.load();
-        let mut resolver = PlacementResolver::new(mode);
-        resolver.update_topology(
-            vec![DisplayInfo::new(
-                1,
-                RectPx::new(0, 0, 1920, 1080),
-                100,
-                true,
-            )],
-            Some(1),
-        );
-        let placement = resolver
-            .placements()
-            .first()
-            .copied()
-            .unwrap_or_else(|| IslandPlacement::new(1, RectPx::new(730, 0, 460, 92)));
-        state.attach_island(RuneIslandSurface::new(island_handle, placement));
+        state.panel.pin = Some(pin);
+        state.panel.close_pin = Some(Arc::new(move || close.update(|s, _| s.panel.unpin())));
+        state.stickers = Board::new(sticker_handles);
+        state.island_host = Some(monitor_handle);
+        state.session_changed(H::session_unlocked());
+        state.environment_changed(H::island_environment());
         state.attach_editor(RuneEditorSurface::new(
             editor_handle,
             EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
@@ -788,8 +1410,13 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     });
     if let Some(bridge) = capture_surface_bridge {
         let bridge_wake_handle = handle.clone();
+        let visibility_handle = handle.clone();
+        *bridge.main_visible.lock().unwrap() =
+            Some(Arc::new(move || visibility_handle.is_visible()));
         handle.update(move |state, _| {
-            bridge.set_waker(Arc::new(move || bridge_wake_handle.wake()));
+            bridge.set_waker(Arc::new(move || {
+                bridge_wake_handle.update(|_, tx| tx.request_poll())
+            }));
             state.attach_surface_bridge(bridge);
         });
     }
@@ -797,8 +1424,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     let show_handle = handle.clone();
     let hide_handle = handle.clone();
     handle.update(move |state, _| {
-        state.set_waker(Arc::new(move || wake_handle.wake()));
-        state.set_show_callback(Arc::new(move || show_handle.show()));
+        state.set_waker(Arc::new(move || {
+            wake_handle.update(|_, tx| tx.request_poll())
+        }));
+        state.set_show_callback(Arc::new(move || show_handle.open()));
         state.set_hide_callback(Arc::new(move || hide_handle.hide()));
     });
     let shortcut_monitor_stop = Arc::new(AtomicBool::new(false));
@@ -808,10 +1437,26 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         thread::Builder::new()
             .name("floatbean-shortcut-monitor".to_owned())
             .spawn(move || {
+                let mut previous = None;
                 while !stop.load(Ordering::Relaxed) {
-                    for error in monitor_handle.take_shortcut_errors() {
+                    let unlocked = H::session_unlocked();
+                    let env = if unlocked {
+                        H::island_environment()
+                    } else {
+                        None
+                    };
+                    let observation = (unlocked, env);
+                    if previous.as_ref() != Some(&observation) {
+                        previous = Some(observation.clone());
+                        let (_, env) = observation;
                         monitor_handle.update(move |state, tx| {
-                            state.report_shortcut_error(error);
+                            if !unlocked {
+                                state.session_changed(false);
+                            }
+                            state.environment_changed(env);
+                            if unlocked {
+                                state.session_changed(true);
+                            }
                             tx.request_poll();
                         });
                     }
@@ -820,17 +1465,39 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
             })
             .ok()
     };
-    let tray = match Tray::new(tray_spec(), {
+    let tray = match Tray::new(tray_spec(H::APPLICATION_ID, translation), {
         let handle = handle.clone();
         move |event| match event {
-            TrayEvent::Activate { token } => {
-                if let Some(token) = token {
-                    handle.activate(token);
-                } else {
-                    handle.show();
+            TrayEvent::MenuOpened => {
+                if let Some(remember) = &before_menu {
+                    remember();
                 }
             }
+            TrayEvent::Activate { token } => {
+                let activate = handle.clone();
+                handle.update(move |state, _| {
+                    if state.locked || !state.hidden.is_empty() {
+                        return;
+                    }
+                    if let Some(token) = token {
+                        activate.activate(token);
+                        state.mark_visible();
+                    } else {
+                        state.restore();
+                    }
+                });
+            }
             TrayEvent::Menu(id) => match id.as_str() {
+                "settings" => handle.update(|state, _| state.open_preferences()),
+                "overview" => handle.update(|state, tx| {
+                    state.activate_island();
+                    tx.request_poll();
+                }),
+                "pause" => handle
+                    .update(|state, _| state.handler.monitor_action(crate::MonitorAction::Pause)),
+                "translation-result" if translation => {
+                    handle.update(|state, _| state.view_result())
+                }
                 "toggle-island" => enqueue_tray_action(&handle, ShellAction::ToggleIsland),
                 "translate-selection" => {
                     enqueue_tray_action(&handle, ShellAction::TranslateSelection)
@@ -839,11 +1506,25 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 "capture-translation" => {
                     enqueue_tray_action(&handle, ShellAction::CaptureTranslation)
                 }
-                "show" => {
-                    handle.show();
-                    handle.update(|state, _| state.mark_visible());
-                }
-                "exit" => handle.update(|_, tx| tx.quit()),
+                "show" => handle.update(|state, _| state.restore()),
+                "restore-stickers" => handle.update(|state, _| {
+                    if !state.locked && state.hidden.is_empty() {
+                        state.stickers.restore()
+                    }
+                }),
+                "exit" => handle.update(|state, tx| {
+                    if state.handler.confirm_discard(
+                        true,
+                        state
+                            .editor_snapshot()
+                            .is_some_and(EditorSnapshot::has_draft),
+                    ) && state.handler.confirm_sticker_exit(state.stickers.count())
+                    {
+                        state.stickers.lock();
+                        state.handler.session_locked();
+                        tx.quit();
+                    }
+                }),
                 _ => {}
             },
             _ => {}
@@ -852,6 +1533,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         Ok(tray) => Some(tray),
         Err(error) => {
             eprintln!("floatbean: tray unavailable: {error}");
+            handle.update(|state, _| {
+                state.status = "托盘不可用，已保留主窗口和快捷键".into();
+                state.restore();
+            });
             None
         }
     };
@@ -860,9 +1545,6 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     shortcut_monitor_stop.store(true, Ordering::Relaxed);
     if let Some(monitor) = shortcut_monitor {
         let _ = monitor.join();
-    }
-    for error in handle.take_shortcut_errors() {
-        eprintln!("floatbean: global shortcut unavailable: {error}");
     }
     drop(tray);
     result
@@ -874,12 +1556,16 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHandler {
+        return_to_editing: bool,
         actions: Vec<ShellAction>,
         editor_commands: Vec<EditorCommand>,
         polls: u32,
     }
 
     impl DesktopCommandHandler for FakeHandler {
+        fn confirm_discard(&self, _: bool, _: bool) -> bool {
+            !self.return_to_editing
+        }
         fn dispatch(&mut self, action: ShellAction) -> String {
             self.actions.push(action);
             format!("handled:{action:?}")
@@ -899,6 +1585,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn monitor_hover_obeys_both_deadlines_and_reentry_cancels_dismissal() {
+        use crate::MonitorAction::Hover;
+        let mut s = DesktopAppState::new(FakeHandler::default());
+        let mut tx = Tx::default();
+        let (_, handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+        let mut surface =
+            RuneIslandSurface::new(handle, IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)));
+        surface.show();
+        s.attach_island(surface);
+        let t = std::time::Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        s.monitor_event(1, Hover(true), t, &mut tx);
+        for (ms, expanded) in [(299, false), (300, true)] {
+            s.tick_islands(at(ms), &mut tx);
+            assert_eq!(s.islands.windows[0].motion.expanded(), expanded);
+        }
+        s.monitor_event(1, Hover(false), at(320), &mut tx);
+        s.monitor_event(1, Hover(true), at(769), &mut tx);
+        s.tick_islands(at(770), &mut tx);
+        assert!(s.islands.windows[0].motion.expanded());
+        s.monitor_event(1, Hover(false), at(800), &mut tx);
+        for (ms, expanded) in [(1249, true), (1250, false)] {
+            s.tick_islands(at(ms), &mut tx);
+            assert_eq!(s.islands.windows[0].motion.expanded(), expanded);
+        }
+    }
+
+    #[test]
+    fn translation_card_can_switch_retry_pin_and_close_without_leaking_to_status() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.panel.receive(crate::TranslationReply {
+            input: crate::TranslationInput {
+                id: 0,
+                text: "Hello".into(),
+                target: fb_core::SelectionLanguage::Chinese,
+            },
+            output: Some("秘密译文".into()),
+        });
+        assert!(!state.panel.open);
+        assert!(!state.status().contains("秘密译文"));
+        state.panel.open = true;
+        let mut rt = rune::Runtime::new(
+            state,
+            desktop_view::<FakeHandler>,
+            (480., 320.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        for key in [
+            "card-copy",
+            "card-pin",
+            "card-close",
+            "card-input",
+            "card-output",
+            "card-submit",
+        ] {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(x < 480. && y < 320., "clipped {key}");
+        }
+        for key in ["card-direction", "card-close"] {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            assert!(rt.state.panel.output().is_none());
+        }
+        assert!(rt.state.panel.edit.text.is_empty());
+        assert!(!rt.state.panel.open);
+    }
     #[test]
     fn shell_reduces_queued_actions_through_the_handler() {
         let mut state = DesktopAppState::new(FakeHandler::default());
@@ -954,6 +1710,138 @@ mod tests {
     }
 
     #[test]
+    fn desktop_bridge_waits_for_presentation_and_keeps_a_committed_copy_across_capture() {
+        struct Image;
+        impl StickerSource for Image {
+            fn extent(&self) -> (u32, u32) {
+                (1, 1)
+            }
+            fn rgba(&self) -> &[u8] {
+                &[1, 2, 3, 255]
+            }
+            fn export(&self, _: Option<std::path::PathBuf>, _: Arc<AtomicBool>) -> String {
+                unreachable!()
+            }
+        }
+        let bridge = DesktopSurfaceBridge::new();
+        let (signal, wake) = mpsc::channel();
+        bridge.set_waker(Arc::new(move || {
+            let _ = signal.send(());
+        }));
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.stickers = Board::new(vec![rune::OverlayHandle::pending().1]);
+        state.attach_surface_bridge(bridge.clone());
+        let worker = bridge.clone();
+        let join = thread::spawn(move || {
+            worker.present_sticker(Arc::new(Image), Arc::new(AtomicBool::new(true)))
+        });
+        wake.recv_timeout(Duration::from_secs(2)).unwrap();
+        state.drain_commands();
+        assert!(!join.is_finished());
+        assert!(state.stickers.export(1, None).is_none());
+        bridge.sticker_event(Event::Presented(1, true));
+        state.drain_commands();
+        assert_eq!(join.join().unwrap(), Some(1));
+        assert!(state.stickers.export(1, None).is_some());
+        state.session_changed(false);
+        state.session_changed(true);
+        state.stickers.resume_after_capture();
+        assert!(state.stickers.export(1, None).is_none());
+        state.stickers.restore();
+        assert!(state.stickers.export(1, None).is_some());
+        bridge.sticker_event(Event::Close(1));
+        state.drain_commands();
+        assert_eq!(state.stickers.count(), 0);
+    }
+
+    #[test]
+    fn lock_drops_private_ui_and_unlock_requires_explicit_restore() {
+        let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        let mut snapshot = EditorSnapshot::new(1, 1, fb_core::Revision::new(2));
+        snapshot.set_screenshot_available(true);
+        snapshot.set_preview_pixels(vec![10, 20, 30, 255]);
+        snapshot.set_translation("private");
+        state.attach_editor(RuneEditorSurface::new(handle, snapshot));
+        state.show_editor();
+        state.session_changed(false);
+        assert!(!state.editor_visible());
+        assert!(state.editor_snapshot().unwrap().preview_pixels().is_empty());
+        state.session_changed(true);
+        assert!(!state.editor_visible());
+        assert!(state.editor_snapshot().unwrap().translation().is_none());
+    }
+
+    #[test]
+    fn only_the_owning_capture_can_restore_a_previously_visible_surface() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        let request = |id, visible| DesktopSurfaceRequest {
+            capture: fb_core::CaptureId::new(id),
+            surface: DesktopSurface::MainWindow,
+            visible,
+            reply: mpsc::sync_channel(1).0,
+        };
+        state.apply_surface_request(request(2, false));
+        state.apply_surface_request(request(1, true));
+        assert!(!state.is_visible());
+        state.apply_surface_request(request(2, true));
+        assert!(state.is_visible());
+        state.hide();
+        state.apply_surface_request(request(3, false));
+        state.apply_surface_request(request(3, true));
+        assert!(!state.is_visible());
+        state.restore();
+        state.apply_surface_request(request(4, false));
+        state.session_changed(false);
+        state.session_changed(true);
+        state.apply_surface_request(request(4, true));
+        assert!(
+            !state.is_visible(),
+            "late restore must respect session lock"
+        );
+    }
+
+    #[test]
+    fn declining_discard_preserves_the_editor_and_does_not_send_cancel() {
+        let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+        let mut state = DesktopAppState::new(FakeHandler {
+            return_to_editing: true,
+            ..Default::default()
+        });
+        let mut snapshot = EditorSnapshot::new(1, 1, fb_core::Revision::new(2));
+        snapshot.set_screenshot_available(true);
+        snapshot.set_preview_pixels(vec![1, 2, 3, 255]);
+        state.attach_editor(RuneEditorSurface::new(handle, snapshot));
+        state.show_editor();
+        state.close_editor();
+        assert!(state.editor_visible());
+        assert_eq!(
+            state.editor_snapshot().unwrap().preview_pixels(),
+            &[1, 2, 3, 255]
+        );
+        assert!(state.handler.editor_commands.is_empty());
+    }
+
+    #[test]
+    fn cancel_drops_the_ui_copy_of_pixels_and_private_text() {
+        let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        let mut snapshot = EditorSnapshot::new(1, 1, fb_core::Revision::new(2));
+        snapshot.set_screenshot_available(true);
+        snapshot.set_preview_pixels(vec![1, 2, 3, 255]);
+        snapshot.set_translation("private");
+        snapshot.set_text_input("private");
+        state.attach_editor(RuneEditorSurface::new(handle, snapshot));
+        state.show_editor();
+        state.close_editor();
+        let cleared = state.editor_snapshot().unwrap();
+        assert!(cleared.preview_pixels().is_empty());
+        assert!(cleared.translation().is_none());
+        assert!(cleared.text_input().is_empty());
+        assert!(cleared.take_commands().is_empty());
+    }
+
+    #[test]
     fn editor_cancel_closes_only_editor_surface_and_dispatches_public_command() {
         let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
         let mut state = DesktopAppState::new(FakeHandler::default());
@@ -970,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_submission_stays_visible_until_worker_success() {
+    fn saving_never_closes_the_editor_even_on_success() {
         #[derive(Default)]
         struct SubmitHandler {
             next_status: Option<String>,
@@ -1020,7 +1908,7 @@ mod tests {
         state.drain_commands();
         state.handler.next_status = Some("PNG 已保存".to_owned());
         state.drain_commands();
-        assert!(!state.editor_visible());
+        assert!(state.editor_visible());
     }
 
     #[test]

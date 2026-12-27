@@ -58,7 +58,7 @@ mod native {
         PhysicalTarget, Rotation,
     };
     use std::collections::BTreeMap;
-    use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, RECT};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -70,9 +70,8 @@ mod native {
         DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
-        DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1,
-        IDXGIOutputDuplication, IDXGIResource,
+        CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+        DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1, IDXGIResource,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::core::Interface;
@@ -83,19 +82,46 @@ mod native {
         bounds: RECT,
         dpi_percent: u16,
         rotation: Rotation,
-        duplication: IDXGIOutputDuplication,
+        output: IDXGIOutput1,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
-        staging: Option<ID3D11Texture2D>,
-        staging_size: (u32, u32),
+    }
+
+    impl OutputCapture {
+        fn validate(&self) -> Result<(), CaptureError> {
+            let desc =
+                unsafe { self.output.GetDesc() }.map_err(|_| CaptureError::TopologyChanged)?;
+            if !desc.AttachedToDesktop.as_bool()
+                || desc.Monitor.0 as usize as u64 != self.id
+                || desc.DesktopCoordinates != self.bounds
+                || rotation(desc.Rotation) != self.rotation
+                || monitor_dpi(desc.Monitor) != self.dpi_percent
+            {
+                return Err(CaptureError::TopologyChanged);
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug)]
     pub struct DxgiFrameSource {
         outputs: BTreeMap<u64, OutputCapture>,
+        trigger: Option<(CaptureId, i64)>,
     }
 
     impl DxgiFrameSource {
+        pub fn validate_topology(&self) -> Result<(), CaptureError> {
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+            let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+            if usize::try_from(count).ok() != Some(self.outputs.len()) {
+                return Err(CaptureError::TopologyChanged);
+            }
+            for output in self.outputs.values() {
+                output.validate()?;
+            }
+            Ok(())
+        }
+
         pub fn discover() -> Result<Self, CaptureInitError> {
             let factory =
                 unsafe { CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory1>() }
@@ -138,8 +164,6 @@ mod native {
                         .map_err(|error| classify_init(error.code()))?;
                         let device = device.ok_or(CaptureInitError::DeviceUnavailable)?;
                         let context = context.ok_or(CaptureInitError::DeviceUnavailable)?;
-                        let duplication = unsafe { output1.DuplicateOutput(&device) }
-                            .map_err(|error| classify_init(error.code()))?;
                         let id = desc.Monitor.0 as usize as u64;
                         let dpi_percent = monitor_dpi(desc.Monitor);
                         outputs.insert(
@@ -149,11 +173,9 @@ mod native {
                                 bounds: desc.DesktopCoordinates,
                                 dpi_percent,
                                 rotation: rotation(desc.Rotation),
-                                duplication,
+                                output: output1,
                                 device,
                                 context,
-                                staging: None,
-                                staging_size: (0, 0),
                             },
                         );
                     }
@@ -164,7 +186,10 @@ mod native {
             if outputs.is_empty() {
                 return Err(CaptureInitError::NoOutputs);
             }
-            Ok(Self { outputs })
+            Ok(Self {
+                outputs,
+                trigger: None,
+            })
         }
 
         pub const fn capability(&self) -> CaptureCapability {
@@ -208,26 +233,110 @@ mod native {
         }
     }
 
+    fn frame_time(
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        trigger: i64,
+        frequency: i64,
+        start: MonoTime,
+    ) -> Result<MonoTime, CaptureError> {
+        use fb_image::FrameRejection;
+        let rejected = |reason| CaptureError::FrameRejected(reason);
+        if info.ProtectedContentMaskedOut.as_bool() {
+            return Err(rejected(FrameRejection::ProtectedContent));
+        }
+        if info.LastPresentTime == 0 {
+            return Err(rejected(FrameRejection::CursorOnly));
+        }
+        if info.LastPresentTime <= trigger || frequency <= 0 {
+            return Err(rejected(FrameRejection::Stale));
+        }
+        let ticks = (info.LastPresentTime - trigger) as u128;
+        let elapsed = (ticks * 1000).div_ceil(frequency as u128);
+        if elapsed > 1000 {
+            return Err(CaptureError::TimedOut);
+        }
+        Ok(MonoTime::from_millis(
+            start.as_millis().saturating_add(elapsed as u64),
+        ))
+    }
+
+    #[test]
+    fn frame_metadata_rejects_mouse_protected_and_prehide_frames() {
+        use fb_image::FrameRejection;
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let check = |info: &DXGI_OUTDUPL_FRAME_INFO| {
+            frame_time(info, 1000, 10000, MonoTime::from_millis(30))
+        };
+        assert_eq!(
+            check(&info),
+            Err(CaptureError::FrameRejected(FrameRejection::CursorOnly))
+        );
+        info.LastPresentTime = 995;
+        assert_eq!(
+            check(&info),
+            Err(CaptureError::FrameRejected(FrameRejection::Stale))
+        );
+        info.LastPresentTime = 1250;
+        info.ProtectedContentMaskedOut = true.into();
+        assert_eq!(
+            check(&info),
+            Err(CaptureError::FrameRejected(
+                FrameRejection::ProtectedContent
+            ))
+        );
+        info.ProtectedContentMaskedOut = false.into();
+        assert_eq!(check(&info), Ok(MonoTime::from_millis(55)));
+    }
+
     impl FrameSource for DxgiFrameSource {
+        fn prepare(&mut self, capture: CaptureId) -> Result<(), CaptureError> {
+            let mut origin = 0;
+            unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut origin) }
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+            self.trigger = Some((capture, origin));
+            Ok(())
+        }
         fn acquire(
             &mut self,
-            _capture: CaptureId,
+            capture: CaptureId,
             target: PhysicalTarget,
             started_at: MonoTime,
             topology_generation: u64,
         ) -> Result<DesktopFrame, CaptureError> {
+            let (_, trigger) = self
+                .trigger
+                .take()
+                .filter(|(id, _)| *id == capture)
+                .ok_or(CaptureError::Cancelled)?;
+            let mut frequency = 0;
+            unsafe {
+                windows::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency)
+            }
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+            self.validate_topology()?;
             let output = self.output_mut(target.output)?;
+            if target.rotation != output.rotation {
+                return Err(CaptureError::TopologyChanged);
+            }
+            // Create duplication only after the UI acknowledged hiding every surface.
+            unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+
+            output.validate()?;
+            let duplication = unsafe { output.output.DuplicateOutput(&output.device) }
+                .map_err(|e| classify_capture(e.code()))?;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            let acquire = unsafe {
-                output
-                    .duplication
-                    .AcquireNextFrame(1_000, &mut info, &mut resource)
-            };
+            let acquire = unsafe { duplication.AcquireNextFrame(1_000, &mut info, &mut resource) };
             if let Err(error) = acquire {
                 return Err(classify_capture(error.code()));
             }
             let result = (|| {
+                if !crate::interactive_session() {
+                    return Err(CaptureError::Cancelled);
+                }
+                let captured_at = frame_time(&info, trigger, frequency, started_at)?;
+                output.validate()?;
                 let resource = resource.ok_or(CaptureError::CaptureUnavailable)?;
                 let source: ID3D11Texture2D = resource
                     .cast()
@@ -237,33 +346,27 @@ mod native {
                 if source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
                     return Err(CaptureError::CaptureUnavailable);
                 }
-                if output.staging_size != (source_desc.Width, source_desc.Height) {
-                    let staging_desc = D3D11_TEXTURE2D_DESC {
-                        Width: source_desc.Width,
-                        Height: source_desc.Height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: source_desc.Format,
-                        SampleDesc: source_desc.SampleDesc,
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut staging = None;
-                    unsafe {
-                        output
-                            .device
-                            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                    }
-                    .map_err(|_| CaptureError::CaptureUnavailable)?;
-                    output.staging = staging;
-                    output.staging_size = (source_desc.Width, source_desc.Height);
+                // Do not retain the full desktop texture beyond this transaction.
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: source_desc.Width,
+                    Height: source_desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: source_desc.Format,
+                    SampleDesc: source_desc.SampleDesc,
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging = None;
+                unsafe {
+                    output
+                        .device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 }
-                let staging = output
-                    .staging
-                    .as_ref()
-                    .ok_or(CaptureError::CaptureUnavailable)?;
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+                let staging = staging.as_ref().ok_or(CaptureError::CaptureUnavailable)?;
                 let src_resource: ID3D11Resource = source
                     .cast()
                     .map_err(|_| CaptureError::CaptureUnavailable)?;
@@ -284,21 +387,50 @@ mod native {
                     source_desc.Height,
                     output.bounds,
                     target,
-                    output.rotation,
-                    started_at,
+                    captured_at,
                     topology_generation,
                 );
                 unsafe { output.context.Unmap(staging, 0) };
                 frame
             })();
-            let release = unsafe { output.duplication.ReleaseFrame() };
+            let release = unsafe { duplication.ReleaseFrame() };
             if release.is_err() && result.is_ok() {
                 return Err(CaptureError::FrameRejected(
                     fb_image::FrameRejection::AccessLost,
                 ));
             }
+            self.validate_topology()?;
             result
         }
+    }
+
+    #[test]
+    fn rotated_left_monitor_discards_row_padding_and_maps_bgra_to_rgba() {
+        let mut pixels = [
+            3u8, 2, 1, 255, 6, 5, 4, 255, 99, 99, 99, 99, 9, 8, 7, 255, 12, 11, 10, 255, 99, 99,
+            99, 99, 15, 14, 13, 255, 18, 17, 16, 255, 99, 99, 99, 99,
+        ];
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: pixels.as_mut_ptr().cast(),
+            RowPitch: 12,
+            ..Default::default()
+        };
+        let bounds = RECT {
+            left: -3,
+            top: 0,
+            right: 0,
+            bottom: 2,
+        };
+        let target = PhysicalTarget {
+            output: 1,
+            rect_px: fb_core::RectPx::new(-2, 0, 2, 2),
+            rotation: Rotation::Degrees90,
+        };
+        let frame = copy_crop(mapped, 2, 3, bounds, target, MonoTime::from_millis(1), 1).unwrap();
+        assert_eq!(
+            frame.rgba8,
+            [7, 8, 9, 255, 1, 2, 3, 255, 10, 11, 12, 255, 4, 5, 6, 255]
+        );
     }
 
     fn copy_crop(
@@ -307,10 +439,10 @@ mod native {
         source_height: u32,
         bounds: RECT,
         target: PhysicalTarget,
-        rotation: Rotation,
-        started_at: MonoTime,
+        captured_at: MonoTime,
         topology_generation: u64,
     ) -> Result<DesktopFrame, CaptureError> {
+        let rotation = target.rotation;
         let relative_x = i64::from(target.rect_px.x) - i64::from(bounds.left);
         let relative_y = i64::from(target.rect_px.y) - i64::from(bounds.top);
         let width = target.rect_px.width;
@@ -320,25 +452,39 @@ mod native {
         }
         let right = relative_x as u64 + u64::from(width);
         let bottom = relative_y as u64 + u64::from(height);
-        if right > u64::from(source_width) || bottom > u64::from(source_height) {
+        let (display_width, display_height) = match rotation {
+            Rotation::Degrees90 | Rotation::Degrees270 => (source_height, source_width),
+            _ => (source_width, source_height),
+        };
+        if right > u64::from(display_width)
+            || bottom > u64::from(display_height)
+            || mapped.pData.is_null()
+            || u64::from(mapped.RowPitch) < u64::from(source_width) * 4
+        {
             return Err(CaptureError::InvalidTarget);
         }
         let row_pitch = mapped.RowPitch as usize;
         let source = mapped.pData as *const u8;
-        let mut rgba = vec![
-            0_u8;
-            usize::try_from(u64::from(width) * u64::from(height) * 4)
-                .map_err(|_| CaptureError::InvalidTarget)?
-        ];
+        let size = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(CaptureError::InvalidTarget)? as usize;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(size)
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        rgba.resize(size, 0);
         for y in 0..height {
             for x in 0..width {
-                let source_offset = (relative_y as usize + y as usize) * row_pitch
-                    + (relative_x as usize + x as usize) * 4;
+                let px = relative_x as u32 + x;
+                let py = relative_y as u32 + y;
+                let (sx, sy) = match rotation {
+                    Rotation::Degrees0 => (px, py),
+                    Rotation::Degrees90 => (py, source_height - 1 - px),
+                    Rotation::Degrees180 => (source_width - 1 - px, source_height - 1 - py),
+                    Rotation::Degrees270 => (source_width - 1 - py, px),
+                };
+                let source_offset = sy as usize * row_pitch + sx as usize * 4;
                 let pixel = unsafe { std::slice::from_raw_parts(source.add(source_offset), 4) };
-                // `PhysicalTarget` is already expressed in the desktop's physical orientation.
-                // DXGI duplication exposes that same orientation, so rotation affects target
-                // geometry in fb-image and does not require a second pixel transform here.
-                let _ = rotation;
                 let (dx, dy) = (x, y);
                 let destination = usize::try_from((dy * width + dx) * 4)
                     .map_err(|_| CaptureError::InvalidTarget)?;
@@ -350,7 +496,7 @@ mod native {
             width,
             height,
             rgba,
-            MonoTime::from_millis(started_at.as_millis().saturating_add(1)),
+            captured_at,
             topology_generation,
             FrameStatus::Ready,
         ))
@@ -367,18 +513,24 @@ mod native {
     }
 
     fn monitor_dpi(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> u16 {
+        query_monitor_dpi(monitor).unwrap_or(100)
+    }
+
+    pub(crate) fn query_monitor_dpi(
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    ) -> Option<u16> {
         let mut dpi_x = 96_u32;
         let mut dpi_y = 96_u32;
-        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.ok()?;
         let dpi = dpi_x.max(dpi_y);
-        u16::try_from((u64::from(dpi) * 100 + 48) / 96).unwrap_or(100)
+        u16::try_from((u64::from(dpi) * 100 + 48) / 96)
+            .ok()
+            .filter(|v| *v > 0)
     }
 
     fn classify_init(code: windows::core::HRESULT) -> CaptureInitError {
         if code == E_ACCESSDENIED {
             CaptureInitError::AccessDenied
-        } else if code == DXGI_ERROR_UNSUPPORTED || code == E_FAIL {
-            CaptureInitError::DeviceUnavailable
         } else {
             CaptureInitError::DeviceUnavailable
         }
@@ -391,8 +543,6 @@ mod native {
             CaptureError::FrameRejected(fb_image::FrameRejection::AccessLost)
         } else if code == E_ACCESSDENIED {
             CaptureError::FrameRejected(fb_image::FrameRejection::ProtectedContent)
-        } else if code == DXGI_ERROR_INVALID_CALL {
-            CaptureError::CaptureUnavailable
         } else {
             CaptureError::CaptureUnavailable
         }
@@ -403,6 +553,9 @@ mod native {
 
 #[cfg(windows)]
 pub use native::NativeFrameSource;
+
+#[cfg(windows)]
+pub(crate) use native::query_monitor_dpi;
 
 #[cfg(windows)]
 #[derive(Debug)]
@@ -422,6 +575,23 @@ impl WindowsCapture {
         self.source.capability()
     }
 
+    pub fn pointer_output(&self) -> Result<u64, fb_image::CaptureError> {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+            UI::WindowsAndMessaging::GetCursorPos,
+        };
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }
+            .map_err(|_| fb_image::CaptureError::DisplayUnavailable)?;
+        let id = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.0 as usize as u64;
+        if id == 0 {
+            Err(fb_image::CaptureError::DisplayUnavailable)
+        } else {
+            Ok(id)
+        }
+    }
+
     pub fn frame_source(&self) -> Result<&native::NativeFrameSource, CaptureInitError> {
         Ok(&self.source)
     }
@@ -437,6 +607,9 @@ impl WindowsCapture {
 
 #[cfg(windows)]
 impl fb_image::FrameSource for WindowsCapture {
+    fn prepare(&mut self, capture: fb_core::CaptureId) -> Result<(), fb_image::CaptureError> {
+        self.source.prepare(capture)
+    }
     fn acquire(
         &mut self,
         capture: fb_core::CaptureId,

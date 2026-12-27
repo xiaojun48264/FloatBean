@@ -424,7 +424,12 @@ impl<P: OcrProcess> OcrCoordinator<P> {
 
 /// Minimal recognizer seam used by the process boundary. Production builds can replace this
 /// implementation with a packaged offline model without changing the binary protocol.
+pub mod client;
+
 pub trait Recognizer {
+    fn available(&self) -> bool {
+        true
+    }
     fn recognize(&mut self, crop: &MaskedCrop) -> Result<String, OcrFailure>;
 }
 
@@ -485,7 +490,11 @@ struct WireFrame {
     payload: Vec<u8>,
 }
 
-fn read_frame<R: Read>(reader: &mut R) -> Result<Option<WireFrame>, ProcessError> {
+fn read_frame<R: Read>(
+    reader: &mut R,
+    expected: Option<u32>,
+    reply: bool,
+) -> Result<Option<WireFrame>, ProcessError> {
     let mut encoded = [0u8; HEADER_LEN];
     let mut first = [0u8; 1];
     if reader.read(&mut first)? == 0 {
@@ -499,6 +508,28 @@ fn read_frame<R: Read>(reader: &mut R) -> Result<Option<WireFrame>, ProcessError
     let header = FrameHeader::decode(&encoded, payload_len)?;
     validate_payload_length(header.message_type, payload_len)?;
 
+    if expected.is_some_and(|epoch| header.epoch != epoch) {
+        return Err(ProcessError::Protocol("wrong_epoch"));
+    }
+    let allowed = if reply {
+        matches!(
+            header.message_type,
+            MessageType::Handshake
+                | MessageType::Result
+                | MessageType::Error
+                | MessageType::CancelAck
+        )
+    } else if expected.is_none() {
+        header.message_type == MessageType::Handshake
+    } else {
+        matches!(
+            header.message_type,
+            MessageType::Ocr | MessageType::Translate | MessageType::Cancel
+        )
+    };
+    if !allowed {
+        return Err(ProcessError::Protocol("unexpected_message"));
+    }
     let mut payload = Vec::new();
     if header.message_type == MessageType::Ocr {
         let mut prefix = [0u8; 8];
@@ -572,7 +603,7 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
     mut recognizer: G,
     mut translation_service: Option<TranslationService<T>>,
 ) -> Result<(), ProcessError> {
-    let Some(handshake_frame) = read_frame(&mut reader)? else {
+    let Some(handshake_frame) = read_frame(&mut reader, None, false)? else {
         return Ok(());
     };
     if handshake_frame.header.message_type != MessageType::Handshake {
@@ -586,6 +617,10 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
         return Err(ProcessError::Protocol("ocr_not_supported"));
     }
     let epoch = handshake.epoch;
+    let h = handshake_frame.header;
+    if h.epoch != epoch || (h.session, h.revision, h.job) != (0, 0, 0) {
+        return Err(ProcessError::Protocol("invalid_handshake_route"));
+    }
     let (translation_supported_chinese, translation_supported_english) = translation_service
         .as_ref()
         .map(|service| {
@@ -598,7 +633,7 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
     let response = HandshakePayload::with_translation_directions(
         PROTOCOL_VERSION,
         epoch,
-        true,
+        recognizer.available(),
         translation_supported_chinese,
         translation_supported_english,
     )
@@ -613,13 +648,9 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
         &response,
     )?;
 
-    while let Some(frame) = read_frame(&mut reader)? {
+    while let Some(frame) = read_frame(&mut reader, Some(epoch), false)? {
         match frame.header.message_type {
             MessageType::Ocr => {
-                if frame.header.epoch != epoch {
-                    write_error(&mut writer, &frame, 2)?;
-                    continue;
-                }
                 let payload = decode_ocr_payload(&frame.payload)?;
                 let crop = MaskedCrop::new(payload.width, payload.height, payload.rgba8.to_vec())
                     .map_err(|_| ProcessError::Protocol("invalid_ocr_crop"))?;
@@ -638,10 +669,6 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                 }
             }
             MessageType::Translate => {
-                if frame.header.epoch != epoch {
-                    write_error(&mut writer, &frame, 2)?;
-                    continue;
-                }
                 let payload = decode_translate_payload(&frame.payload)?;
                 let source = match payload.source {
                     0 => Language::Auto,
@@ -708,21 +735,15 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                     }
                 }
             }
-            MessageType::Cancel => {
-                if frame.header.epoch != epoch {
-                    write_error(&mut writer, &frame, 2)?;
-                } else {
-                    write_frame(
-                        &mut writer,
-                        MessageType::CancelAck,
-                        frame.header.epoch,
-                        frame.header.session,
-                        frame.header.revision,
-                        frame.header.job,
-                        &[],
-                    )?;
-                }
-            }
+            MessageType::Cancel => write_frame(
+                &mut writer,
+                MessageType::CancelAck,
+                epoch,
+                frame.header.session,
+                frame.header.revision,
+                frame.header.job,
+                &[],
+            )?,
             _ => return Err(ProcessError::Protocol("unsupported_message")),
         }
     }

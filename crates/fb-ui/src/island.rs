@@ -7,6 +7,44 @@ use fb_core::{IslandAnimation, IslandPlacement};
 use rune::{Color, Cx, El, OverlayHandle, ScreenEdge, col, el, row, text};
 use std::collections::HashMap;
 
+pub const METRIC_LABELS: [&str; 5] = ["CPU", "内存", "GPU", "磁盘", "网络"];
+#[derive(Clone, Debug, Default)]
+pub struct MonitorView {
+    pub values: [String; 5],
+    pub details: [String; 5],
+    /// Age in milliseconds relative to the current window, and a unitless
+    /// fraction or a byte rate. Missing samples split the rendered line.
+    pub trends: [Vec<(u32, Option<f32>)>; 5],
+    pub secondary: [Vec<(u32, Option<f32>)>; 5],
+    pub rates: [[String; 2]; 2],
+    pub devices: [Vec<u64>; 5],
+    pub selected: [Option<usize>; 5],
+    pub extra: [String; 5],
+    pub detail_values: [String; 5],
+    pub memory_fraction: Option<f32>,
+    pub paused: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum MonitorAction {
+    Hover(bool),
+    Open,
+    Settings,
+    Escape,
+    SelectDevice(usize, u64),
+    ViewTranslation,
+    Capture(bool),
+    Cycle(usize),
+    Pause,
+    Toggle,
+}
+#[derive(Clone, Default)]
+struct MonitorControl(Option<std::sync::Arc<dyn Fn(MonitorAction) + Send + Sync>>);
+impl std::fmt::Debug for MonitorControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MonitorControl")
+    }
+}
+
 pub trait IslandSurface {
     fn placement(&self) -> IslandPlacement;
     fn show(&mut self);
@@ -43,7 +81,18 @@ pub struct MemoryIslandSurface {
 /// without rebuilding the native surface or replaying an entrance animation.
 #[derive(Debug, Clone)]
 pub struct IslandOverlayState {
+    control: MonitorControl,
+    pub monitor: MonitorView,
     pub expanded: bool,
+    pub active: bool,
+    pub prefs: fb_core::IslandPreferences,
+    pub translation_allowed: bool,
+    pub shortcut_warning: bool,
+    pub detail: Option<usize>,
+    pub device_menu: bool,
+    pub frame: Option<(f32, f32)>,
+    pub opacity: f32,
+    pub ring_phase: f32,
     pub animation: IslandAnimation,
     pub cpu_label: String,
     pub cpu_value: String,
@@ -59,7 +108,18 @@ pub struct IslandOverlayState {
 impl Default for IslandOverlayState {
     fn default() -> Self {
         Self {
+            monitor: Default::default(),
+            control: Default::default(),
             expanded: false,
+            active: false,
+            prefs: Default::default(),
+            translation_allowed: false,
+            shortcut_warning: false,
+            detail: None,
+            device_menu: false,
+            frame: None,
+            opacity: 1.,
+            ring_phase: 0.,
             animation: IslandAnimation::Spring,
             cpu_label: "CPU".to_owned(),
             cpu_value: "--".to_owned(),
@@ -74,69 +134,44 @@ impl Default for IslandOverlayState {
     }
 }
 
-/// Rune view for the always-on-top capsule. Stable keys are used by R1 layout and snapshot tests.
-pub fn island_overlay_view(state: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
-    let width = if state.expanded { 984.0 } else { 460.0 };
-    let height = if state.expanded { 180.0 } else { 92.0 };
-    row()
-        .key("island-surface")
-        .size(width, height)
-        .radius(height / 2.0)
-        .padding(18.0)
-        .gap(14.0)
-        .center_y()
-        .fill(Color::BLACK.alpha(0.96))
-        .child(
-            el().key("island-logo")
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(Color {
-                    r: 0.596,
-                    g: 0.965,
-                    b: 0.38,
-                    a: 1.0,
-                }),
-        )
-        .child(
-            col().key("island-cpu").gap(2.0).child(
-                text(format!("{} {}", state.cpu_label, state.cpu_value)).color(Color::WHITE),
-            ),
-        )
-        .child(
-            el().key("island-divider")
-                .size(1.0, 28.0)
-                .fill(Color::WHITE.alpha(0.22)),
-        )
-        .child(
-            col().key("island-gpu").gap(2.0).child(
-                text(format!("{} {}", state.gpu_label, state.gpu_value)).color(Color::WHITE),
-            ),
-        )
-        .child(
-            text(if state.activity.is_empty() {
-                ""
-            } else {
-                state.activity.as_str()
-            })
-            .key("island-activity"),
-        )
-        .child(
-            text(
-                state
-                    .progress
-                    .map_or_else(|| "".to_owned(), |progress| format!("进度 {progress}%")),
-            )
-            .key("island-progress"),
-        )
-        .child(text(state.completion.as_deref().unwrap_or("")).key("island-completion"))
+/// The transparent host stays anchored at the top centre. Reserve the spring's
+/// full excursion (about 498 × 303) so even its peak fits inside the swapchain.
+pub(crate) const ISLAND_CANVAS: (f32, f32) = (502., 306.);
+
+/// The original shifts the readouts 46 px left while the ring adds 86 px
+/// at 2x. A transparent right inset supplies the remaining 3 px of movement
+/// without widening the pill or its native input regions.
+pub fn island_window_size((w, h): (f32, f32)) -> (f32, f32) {
+    let (compact, height) = Face::Compact.size();
+    let (progress, _) = Face::Progress.size();
+    let slide = if h == height && w > compact && w <= progress {
+        (w - compact) / (progress - compact)
+    } else {
+        0.
+    };
+    (w + 3. * slide, h)
 }
 
+fn hover(s: &mut IslandOverlayState, inside: bool, _: &mut rune::Tx) {
+    if let Some(cb) = &s.control.0 {
+        cb(MonitorAction::Hover(inside));
+    }
+}
+
+#[path = "island_visual.rs"]
+mod visual;
+use crate::island_motion::{Face, Interaction};
+pub use visual::island_overlay_view;
+pub(crate) use visual::{island_key, island_window_view, logo, preview_capsule};
 /// Rune-backed implementation of the `IslandSurface` contract.
 ///
 /// The handle is created once by the desktop shell. All subsequent state and placement changes
 /// are sent to that handle, preserving the native window and avoiding animation replays while
 /// metrics are sampled.
 pub struct RuneIslandSurface {
+    pub(crate) on_presented: Option<fn()>,
+    pub(crate) motion: Interaction,
+    keys: bool,
     handle: OverlayHandle<IslandOverlayState>,
     placement: IslandPlacement,
     pending_placement: Option<IslandPlacement>,
@@ -147,9 +182,106 @@ pub struct RuneIslandSurface {
 }
 
 impl RuneIslandSurface {
+    pub(crate) fn bind_monitor(&self, cb: impl Fn(MonitorAction) + Send + Sync + 'static) {
+        self.handle
+            .update(move |s, _| s.control.0 = Some(std::sync::Arc::new(cb)));
+    }
+    pub(crate) fn configure(
+        &mut self,
+        prefs: &fb_core::IslandPreferences,
+        reduced: bool,
+        translation: bool,
+        shortcut_warning: bool,
+    ) {
+        self.motion.configure(prefs, reduced);
+        let prefs = prefs.clone();
+        self.handle.update(move |s, _| {
+            s.prefs = prefs;
+            s.translation_allowed = translation;
+            s.shortcut_warning = shortcut_warning;
+        });
+    }
+    pub(crate) fn retire(&mut self) {
+        self.hide();
+        self.handle.close();
+    }
+    pub(crate) fn tick(&mut self, now: std::time::Instant, activity: Face, tx: &mut rune::Tx) {
+        if !self.visible {
+            return;
+        }
+        let old = self.motion.frame;
+        if let Some(delay) = self.motion.tick(now, activity) {
+            tx.wake_after(delay);
+        }
+        let active = self.motion.active;
+        if self.keys == active && self.motion.frame == old {
+            return;
+        }
+        if self.keys != active {
+            if active {
+                self.handle.request_keys();
+            } else {
+                self.handle.release_keys();
+            }
+            self.keys = active;
+        }
+        let frame = self.motion.frame;
+        let reduced = self.motion.reduced;
+        self.handle.update(move |s, tx| {
+            // Interaction already sampled this frame. A second layout spring
+            // would move the content and its clip on different clocks.
+            if old.size != frame.size || old.opacity != frame.opacity {
+                tx.instant();
+            }
+            s.frame = Some(frame.size);
+            s.opacity = frame.opacity;
+            s.ring_phase = frame.phase;
+            s.active = active;
+            s.animation = if reduced {
+                IslandAnimation::Fade
+            } else {
+                IslandAnimation::Spring
+            };
+            s.expanded = frame.face == Face::Overview;
+            if !s.expanded {
+                s.detail = None;
+                s.device_menu = false;
+            }
+            s.activity = if frame.face == Face::Progress {
+                "翻译中".into()
+            } else {
+                String::new()
+            };
+            s.completion = (frame.face == Face::Completed).then(|| "翻译完成".into());
+        });
+    }
+    pub(crate) fn update_monitor(&self, monitor: MonitorView) {
+        self.handle.update(move |s, _| {
+            let display = |i: usize| {
+                if monitor.paused {
+                    "已暂停".into()
+                } else if monitor.values[i].is_empty() {
+                    "--".into()
+                } else {
+                    monitor.values[i].clone()
+                }
+            };
+            s.cpu_value = display(0);
+            s.gpu_value = display(2);
+            s.monitor = monitor;
+        });
+    }
+    pub(crate) fn hide_confirmed(&mut self, done: impl FnOnce() + Send + 'static) {
+        self.hide();
+        self.handle.after_hidden(move |_, _| done());
+    }
+
     pub fn new(handle: OverlayHandle<IslandOverlayState>, placement: IslandPlacement) -> Self {
         Self {
             handle,
+            on_presented: None,
+            motion: Default::default(),
+            keys: false,
             placement,
             pending_placement: None,
             visible: false,
@@ -172,11 +304,11 @@ impl RuneIslandSurface {
     }
 
     fn apply_placement(&self, placement: IslandPlacement) {
-        self.handle.set_edge(ScreenEdge::Top);
-        self.handle.resize((
-            placement.rect().width as f32,
-            placement.rect().height as f32,
-        ));
+        self.handle
+            .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
+                placement.display_id() as isize,
+            )));
+        self.handle.place(ScreenEdge::Top, 13.);
         let rect = placement.rect();
         self.handle.update(move |state, _| {
             state.origin_x = rect.x;
@@ -194,21 +326,44 @@ impl IslandSurface for RuneIslandSurface {
         if let Some(placement) = self.pending_placement.take() {
             self.placement = placement;
         }
+        self.motion.reset();
         self.apply_placement(self.placement);
         self.handle.update(|state, _| {
             state.expanded = false;
+            state.frame = None;
+            state.opacity = 1.;
+            state.detail = None;
+            state.device_menu = false;
+            state.active = false;
             state.activity.clear();
             state.progress = None;
             state.completion = None;
         });
         self.handle.show();
+        if let Some(ready) = self.on_presented {
+            self.handle.after_presented(move |_, surface, _| {
+                if surface.is_presented() {
+                    ready();
+                }
+            });
+        }
         self.visible = true;
     }
 
     fn hide(&mut self) {
+        self.motion.reset();
+        if self.keys {
+            self.handle.release_keys();
+            self.keys = false;
+        }
         self.handle.hide();
         self.handle.update(|state, _| {
             state.expanded = false;
+            state.frame = None;
+            state.opacity = 1.;
+            state.detail = None;
+            state.device_menu = false;
+            state.active = false;
             state.activity.clear();
             state.progress = None;
             state.completion = None;
@@ -228,11 +383,12 @@ impl IslandSurface for RuneIslandSurface {
 
     fn begin_expand(&mut self, animation: IslandAnimation) {
         self.animation_starts = self.animation_starts.saturating_add(1);
-        self.handle.update(move |state, _| {
+        self.handle.update(move |state, tx| {
+            tx.instant();
             state.expanded = true;
+            state.frame = Some(Face::Overview.size());
             state.animation = animation;
         });
-        self.handle.resize((984.0, 180.0));
     }
 
     fn update_readings(
@@ -252,8 +408,10 @@ impl IslandSurface for RuneIslandSurface {
         let gpu_value = gpu_value.to_owned();
         self.handle.update(move |state, _| {
             state.cpu_label = cpu_label;
+            state.monitor.values[0] = cpu_value.clone();
             state.cpu_value = cpu_value;
             state.gpu_label = gpu_label;
+            state.monitor.values[2] = gpu_value.clone();
             state.gpu_value = gpu_value;
         });
     }
@@ -377,8 +535,19 @@ mod tests {
         assert!(runtime.find("island-surface").is_some());
         assert!(runtime.find("island-cpu").is_some());
         assert!(runtime.find("island-gpu").is_some());
+        assert!(runtime.find("island-logo").is_some());
+        assert!(runtime.find("island-divider").is_some());
+        assert!(runtime.find("island-activity").is_none());
+        assert!(runtime.find("island-completion").is_none());
+        runtime.update(|s, _| s.activity = "翻译中".into());
+        runtime.frame(0.016);
         assert!(runtime.find("island-activity").is_some());
         assert!(runtime.find("island-progress").is_some());
+        assert!(runtime.find("island-cpu").is_some());
+        assert!(runtime.find("island-gpu").is_some());
+        runtime.update(|s, _| s.completion = Some("翻译完成".into()));
+        runtime.frame(0.016);
         assert!(runtime.find("island-completion").is_some());
+        assert!(runtime.find("island-progress").is_none());
     }
 }

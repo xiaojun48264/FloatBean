@@ -1,0 +1,34 @@
+presented reduced=false
+nonactivating=true
+317ms Compact 239.2 x 46.1 alpha=0.89
+334ms Compact 265.4 x 72.1 alpha=0.77
+351ms Compact 305.3 x 111.7 alpha=0.66
+369ms Compact 355.8 x 161.9 alpha=0.54
+388ms Compact 410.2 x 215.8 alpha=0.41
+406ms Compact 452.4 x 257.7 alpha=0.29
+425ms Compact 469.7 x 274.9 alpha=0.17
+444ms Compact 482.3 x 287.4 alpha=0.04
+463ms Overview 490.6 x 295.6 alpha=0.08
+486ms Overview 496.4 x 301.3 alpha=0.24
+513ms Overview 498.1 x 303.1 alpha=0.42
+533ms Overview 497.2 x 302.1 alpha=0.55
+552ms Overview 495.4 x 300.4 alpha=0.68
+572ms Overview 493.4 x 298.4 alpha=0.81
+592ms Overview 492.1 x 297.1 alpha=0.95
+612ms Overview 492.0 x 297.0 alpha=1.00
+1081ms Overview 421.4 x 226.9 alpha=0.84
+1100ms Overview 363.7 x 169.7 alpha=0.69
+1119ms Overview 318.0 x 124.4 alpha=0.53
+1137ms Overview 284.6 x 91.2 alpha=0.38
+1156ms Overview 259.2 x 66.0 alpha=0.22
+1175ms Overview 242.0 x 48.9 alpha=0.07
+1194ms Compact 231.0 x 38.0 alpha=0.09
+1211ms Compact 225.7 x 37.0 alpha=0.24
+1228ms Compact 223.9 x 37.0 alpha=0.38
+1245ms Compact 224.4 x 37.0 alpha=0.52
+1263ms Compact 226.4 x 37.0 alpha=0.67
+1281ms Compact 228.7 x 37.0 alpha=0.82
+1301ms Compact 230.0 x 37.0 alpha=0.98
+1319ms Compact 230.0 x 37.0 alpha=1.00
+converged frames=30 passive=true
+hidden
