@@ -143,6 +143,48 @@ fn malformed_primary_uses_compatible_backup() {
 }
 
 #[test]
+fn truncated_primary_with_schema_uses_compatible_backup() {
+    let path = temp_path("truncated-backup");
+    let backup = path.with_extension("bak");
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"island":{"placementMode":"every-display"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &backup,
+        r#"{"schemaVersion":1,"island":{"placementMode":"pointer-display"}}"#,
+    )
+    .unwrap();
+    let result = PreferencesStore::at(&path).load().unwrap();
+    assert_eq!(
+        result.preferences.island.placement_mode,
+        IslandPlacementMode::PointerDisplay
+    );
+    assert!(result.reset_fields.iter().any(|f| f == "preferences"));
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(backup);
+}
+
+#[test]
+fn missing_primary_uses_compatible_backup() {
+    let path = temp_path("missing-backup");
+    let backup = path.with_extension("bak");
+    std::fs::write(
+        &backup,
+        r#"{"schemaVersion":1,"island":{"placementMode":"every-display"}}"#,
+    )
+    .unwrap();
+    let result = PreferencesStore::at(&path).load().unwrap();
+    assert_eq!(
+        result.preferences.island.placement_mode,
+        IslandPlacementMode::EveryDisplay
+    );
+    assert!(result.reset_fields.iter().any(|f| f == "preferences"));
+    let _ = std::fs::remove_file(backup);
+}
+
+#[test]
 fn legacy_schema_is_migrated_on_explicit_migrate_load() {
     let path = temp_path("migrate");
     std::fs::write(
@@ -160,4 +202,19 @@ fn legacy_schema_is_migrated_on_explicit_migrate_load() {
     );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("bak"));
+}
+
+#[test]
+fn diagnostics_redact_paths_and_network_addresses() {
+    let mut log = DiagnosticLog::new("10.0.0.7");
+    log.record(
+        DiagnosticRecord::new(r#"C:\Users\Alice\secret.txt"#, 17, 1, DurationBucket::Short)
+            .with_version("192.168.1.10"),
+    );
+    let preview = log.preview();
+    assert!(!preview.contains("Alice"));
+    assert!(!preview.contains("secret"));
+    assert!(!preview.contains("192.168.1.10"));
+    assert!(!preview.contains("10.0.0.7"));
+    assert!(preview.contains("redacted,17,redacted,1,short"));
 }
