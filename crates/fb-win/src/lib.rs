@@ -15,6 +15,9 @@ pub const fn api_schema() -> u16 {
 mod selection;
 pub use selection::*;
 
+mod capture;
+pub use capture::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
