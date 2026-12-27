@@ -93,3 +93,54 @@ fn editor_snapshot_exposes_owned_pixel_preview() {
     runtime.frame(0.0);
     assert!(runtime.find("editor-pixel-preview").is_some());
 }
+
+#[test]
+fn editor_snapshot_exposes_owned_pixels_and_annotations_for_preview() {
+    let mut state = EditorSnapshot::new(2, 2, Revision::new(9));
+    state.set_preview_pixels(vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+    ]);
+    state.set_preview_annotations(vec![fb_ui::PreviewAnnotation::new(
+        3,
+        RectPx::new(0, 0, 1, 1),
+    )]);
+    assert_eq!(state.preview_pixels().len(), 16);
+    assert_eq!(state.preview_annotations().len(), 1);
+    assert_eq!(state.preview_annotations()[0].id(), 3);
+}
+
+#[test]
+fn editor_canvas_renders_multiple_owned_pixel_colors_with_stable_cells() {
+    let mut state = EditorSnapshot::new(2, 2, Revision::new(9));
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+    ]);
+    let mut runtime = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    runtime.frame(0.0);
+    let first = runtime
+        .find("editor-pixel-r0-c0")
+        .expect("first sampled pixel");
+    let second = runtime
+        .find("editor-pixel-r0-c1")
+        .expect("second sampled pixel");
+    assert!(first.0 < second.0);
+    assert!(first.1 >= 0.0);
+    assert!(runtime.find("editor-pixel-grid").is_some());
+    let fills = runtime.instances();
+    assert!(
+        fills
+            .iter()
+            .any(|instance| instance.fill[0] > 0.9 && instance.fill[1] < 0.1)
+    );
+    assert!(
+        fills
+            .iter()
+            .any(|instance| instance.fill[1] > 0.9 && instance.fill[0] < 0.1)
+    );
+}

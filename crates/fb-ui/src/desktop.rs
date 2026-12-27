@@ -10,8 +10,9 @@ use rune::{
 };
 use std::fmt::Display;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    mpsc::{self, SyncSender},
 };
 use std::thread;
 use std::time::Duration;
@@ -67,6 +68,12 @@ pub trait DesktopCommandHandler: 'static {
         None
     }
     fn set_waker(&mut self, _waker: DesktopWake) {}
+
+    /// Return the worker-owned bridge used to marshal native surface changes onto Rune's UI
+    /// thread. Production handlers opt in, while memory-only handlers keep the default path.
+    fn capture_surface_bridge(&self) -> Option<DesktopSurfaceBridge> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +83,105 @@ pub struct DesktopDispatch {
 }
 
 pub type DesktopWake = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// The three Rune surfaces participating in secure display capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSurface {
+    MainWindow,
+    Island,
+    Editor,
+}
+
+/// A request sent by the capture worker and completed by the Rune UI thread.
+pub struct DesktopSurfaceRequest {
+    surface: DesktopSurface,
+    visible: bool,
+    reply: SyncSender<Result<(), String>>,
+}
+
+impl DesktopSurfaceRequest {
+    pub fn surface(&self) -> DesktopSurface {
+        self.surface
+    }
+
+    pub const fn visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn respond(self, result: Result<(), String>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// Thread-safe queue bridging the capture worker to Rune's UI thread. Rune handles are never
+/// touched from the worker. Each request waits for an explicit UI-thread acknowledgement.
+#[derive(Clone)]
+pub struct DesktopSurfaceBridge {
+    queue: Arc<Mutex<std::collections::VecDeque<DesktopSurfaceRequest>>>,
+    wake: Arc<Mutex<Option<DesktopWake>>>,
+}
+
+impl std::fmt::Debug for DesktopSurfaceBridge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DesktopSurfaceBridge")
+            .field(
+                "queued",
+                &self.queue.lock().map(|queue| queue.len()).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl DesktopSurfaceBridge {
+    pub fn new() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            wake: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_waker(&self, waker: DesktopWake) {
+        *self.wake.lock().expect("surface bridge wake lock poisoned") = Some(waker);
+    }
+
+    pub fn request(&self, surface: DesktopSurface, visible: bool) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(0);
+        self.queue
+            .lock()
+            .expect("surface bridge queue lock poisoned")
+            .push_back(DesktopSurfaceRequest {
+                surface,
+                visible,
+                reply,
+            });
+        if let Some(waker) = self
+            .wake
+            .lock()
+            .expect("surface bridge wake lock poisoned")
+            .clone()
+        {
+            waker();
+        }
+        response
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "Rune surface request timed out".to_owned())?
+    }
+
+    pub fn take_requests(&self) -> Vec<DesktopSurfaceRequest> {
+        let mut queue = self
+            .queue
+            .lock()
+            .expect("surface bridge queue lock poisoned");
+        queue.drain(..).collect()
+    }
+}
+
+impl Default for DesktopSurfaceBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Mutable Rune state. The product handler is deliberately kept behind this UI-owned state so
 /// tray and shortcut callbacks always enqueue work on the Rune thread.
@@ -90,6 +196,8 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     pending_editor_submission: Option<EditorCommand>,
     visible: bool,
     show_callback: Option<DesktopWake>,
+    hide_callback: Option<DesktopWake>,
+    surface_bridge: Option<DesktopSurfaceBridge>,
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
@@ -105,6 +213,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             pending_editor_submission: None,
             visible: true,
             show_callback: None,
+            hide_callback: None,
+            surface_bridge: None,
         }
     }
 
@@ -164,6 +274,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.show_callback = Some(callback);
     }
 
+    pub fn set_hide_callback(&mut self, callback: DesktopWake) {
+        self.hide_callback = Some(callback);
+    }
+
+    pub fn attach_surface_bridge(&mut self, bridge: DesktopSurfaceBridge) {
+        self.surface_bridge = Some(bridge);
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -177,6 +295,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     pub fn hide(&mut self) {
         self.visible = false;
         self.shell.blur();
+        if let Some(callback) = self.hide_callback.as_ref() {
+            callback();
+        }
     }
 
     /// Restore the app from a tray or shortcut command and request native visibility.
@@ -186,6 +307,67 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if let Some(callback) = self.show_callback.as_ref() {
             callback();
         }
+    }
+
+    fn set_native_visibility(&mut self, visible: bool) {
+        self.visible = visible;
+        if visible {
+            if let Some(callback) = self.show_callback.as_ref() {
+                callback();
+            }
+        } else {
+            self.shell.blur();
+            if let Some(callback) = self.hide_callback.as_ref() {
+                callback();
+            }
+        }
+    }
+
+    fn apply_surface_request(&mut self, request: DesktopSurfaceRequest) {
+        let result = match request.surface() {
+            DesktopSurface::MainWindow => {
+                self.set_native_visibility(request.visible());
+                Ok(())
+            }
+            DesktopSurface::Island => {
+                if let Some(island) = self.island.as_mut() {
+                    if request.visible() {
+                        island.show();
+                    } else {
+                        island.hide();
+                    }
+                    Ok(())
+                } else {
+                    Err("Rune island surface is not attached".to_owned())
+                }
+            }
+            DesktopSurface::Editor => {
+                if let Some(editor) = self.editor.as_mut() {
+                    if request.visible() {
+                        editor.show();
+                    } else {
+                        editor.hide();
+                    }
+                    Ok(())
+                } else {
+                    Err("Rune editor surface is not attached".to_owned())
+                }
+            }
+        };
+        request.respond(result);
+    }
+
+    fn drain_surface_requests(&mut self) -> bool {
+        let requests = self
+            .surface_bridge
+            .as_ref()
+            .map(DesktopSurfaceBridge::take_requests)
+            .unwrap_or_default();
+        let changed = !requests.is_empty();
+        for request in requests {
+            self.apply_surface_request(request);
+        }
+        changed
     }
 
     /// Close only the editor surface. The desktop shell remains available, and Esc is never
@@ -286,7 +468,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     fn drain_commands(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.drain_surface_requests();
         changed |= self.drain_editor_commands();
         while let Some(action) = self.pending.pop_front() {
             let dispatch = self.handler.dispatch_with_effect(action);
@@ -533,6 +715,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         return Ok(());
     }
 
+    let capture_surface_bridge = handler.capture_surface_bridge();
     let mut spec = AppSpec::without_init("浮豆", (480.0, 320.0), desktop_view::<H>);
     spec.poll = Some(desktop_poll::<H>);
     spec.on_key = Some(desktop_on_key::<H>);
@@ -603,11 +786,20 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
             EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
         ));
     });
+    if let Some(bridge) = capture_surface_bridge {
+        let bridge_wake_handle = handle.clone();
+        handle.update(move |state, _| {
+            bridge.set_waker(Arc::new(move || bridge_wake_handle.wake()));
+            state.attach_surface_bridge(bridge);
+        });
+    }
     let wake_handle = handle.clone();
     let show_handle = handle.clone();
+    let hide_handle = handle.clone();
     handle.update(move |state, _| {
         state.set_waker(Arc::new(move || wake_handle.wake()));
         state.set_show_callback(Arc::new(move || show_handle.show()));
+        state.set_hide_callback(Arc::new(move || hide_handle.hide()));
     });
     let shortcut_monitor_stop = Arc::new(AtomicBool::new(false));
     let shortcut_monitor = {
@@ -912,5 +1104,27 @@ mod tests {
         assert!(state.is_visible());
         assert!(state.shell.has_focus());
         assert_eq!(shown.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+    #[test]
+    fn capture_surface_bridge_round_trips_worker_request_on_ui_thread() {
+        let bridge = DesktopSurfaceBridge::new();
+        let worker_bridge = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            worker_bridge
+                .request(DesktopSurface::Editor, false)
+                .expect("UI should acknowledge editor hide");
+        });
+        let request = loop {
+            if let Some(request) = bridge.take_requests().pop() {
+                break request;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(request.surface(), DesktopSurface::Editor);
+        assert!(!request.visible());
+        request.respond(Ok(()));
+        worker
+            .join()
+            .expect("capture worker should receive acknowledgement");
     }
 }

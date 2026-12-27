@@ -24,10 +24,11 @@ use fb_language::{
 use fb_win::WindowsSelectionAutomation;
 
 pub use fb_ui::{
-    CleanupAdapter, DesktopDispatch, EditorCommand, EditorSnapshot, EditorTool, EscapeOutcome,
-    FocusLayer, HotkeyError, HotkeyManager, InstanceLease, InstanceStart, MemoryCleanupAdapter,
-    MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray, ShellAction, ShellLifecycle,
-    ShellState, Shortcut, ShortcutAction, ShortcutBindings, ShortcutModifiers, ShortcutParseError,
+    CleanupAdapter, DesktopDispatch, DesktopSurface, DesktopSurfaceBridge, EditorCommand,
+    EditorSnapshot, EditorTool, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager,
+    InstanceLease, InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker,
+    MemoryShortcutRegistry, MemoryTray, PreviewAnnotation, ShellAction, ShellLifecycle, ShellState,
+    Shortcut, ShortcutAction, ShortcutBindings, ShortcutModifiers, ShortcutParseError,
     ShortcutRegistrar, TrayAction, TrayAdapter,
 };
 
@@ -257,6 +258,60 @@ impl OverlayController for RuntimeCaptureOverlays {
             Self::Memory(overlays) => overlays.restore(surface, capture),
             Self::Injected(overlays) => overlays.restore(surface, capture),
         }
+    }
+}
+
+/// Production overlay controller. The capture worker only enqueues requests through the bridge,
+/// and Rune handles are touched by `DesktopAppState` on the UI thread after an acknowledgement.
+#[derive(Debug, Clone)]
+struct RuneOverlayController {
+    bridge: fb_ui::DesktopSurfaceBridge,
+}
+
+impl RuneOverlayController {
+    fn new(bridge: fb_ui::DesktopSurfaceBridge) -> Self {
+        Self { bridge }
+    }
+
+    fn map(surface: SurfaceId) -> Option<DesktopSurface> {
+        match surface.value() {
+            1 => Some(DesktopSurface::MainWindow),
+            2 => Some(DesktopSurface::Island),
+            3 => Some(DesktopSurface::Editor),
+            _ => None,
+        }
+    }
+}
+
+impl OverlayController for RuneOverlayController {
+    fn surfaces(&mut self) -> Vec<SurfaceId> {
+        vec![SurfaceId::new(1), SurfaceId::new(2), SurfaceId::new(3)]
+    }
+
+    fn hide(
+        &mut self,
+        surface: SurfaceId,
+        _capture: CaptureId,
+    ) -> Result<HideReceipt, CaptureError> {
+        let Some(mapped) = Self::map(surface) else {
+            return Err(CaptureError::HiddenSurface(surface));
+        };
+        self.bridge
+            .request(mapped, false)
+            .map_err(|_| CaptureError::HiddenSurface(surface))?;
+        Ok(HideReceipt {
+            surface,
+            confirmed: true,
+        })
+    }
+
+    fn restore(&mut self, surface: SurfaceId, _capture: CaptureId) -> Result<(), CaptureError> {
+        let Some(mapped) = Self::map(surface) else {
+            return Err(CaptureError::RestoreFailed(surface));
+        };
+        self.bridge
+            .request(mapped, true)
+            .map_err(|_| CaptureError::RestoreFailed(surface))
     }
 }
 
@@ -1106,7 +1161,12 @@ pub fn run(runtime: Runtime) -> Result<(), ()> {
 
     #[cfg(not(test))]
     {
-        fb_ui::run_desktop(RuntimeDesktopHandler::new(runtime)).map_err(|_| ())
+        let surface_bridge = DesktopSurfaceBridge::new();
+        fb_ui::run_desktop(RuntimeDesktopHandler::new_with_surface_bridge(
+            runtime,
+            surface_bridge,
+        ))
+        .map_err(|_| ())
     }
 }
 
@@ -1118,13 +1178,28 @@ struct RuntimeDesktopHandler {
     worker: Option<JoinHandle<()>>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
     editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
+    capture_surface_bridge: Option<DesktopSurfaceBridge>,
 }
 
 const MAX_RESULT_STATUSES: usize = 8;
 
 #[cfg_attr(test, allow(dead_code))]
 impl RuntimeDesktopHandler {
+    #[cfg(test)]
     fn new(runtime: Runtime) -> Self {
+        Self::spawn(runtime, None)
+    }
+
+    fn new_with_surface_bridge(runtime: Runtime, bridge: DesktopSurfaceBridge) -> Self {
+        Self::spawn(runtime, Some(bridge))
+    }
+
+    fn spawn(mut runtime: Runtime, capture_surface_bridge: Option<DesktopSurfaceBridge>) -> Self {
+        if let Some(bridge) = capture_surface_bridge.as_ref() {
+            runtime.capture = runtime
+                .capture
+                .with_overlay_controller(RuneOverlayController::new(bridge.clone()));
+        }
         let (commands, command_rx) = mpsc::sync_channel(2);
         let (result_tx, results) = mpsc::sync_channel(MAX_RESULT_STATUSES);
         let wake = Arc::new(Mutex::new(None));
@@ -1144,6 +1219,7 @@ impl RuntimeDesktopHandler {
             worker: Some(worker),
             wake,
             editor_snapshot,
+            capture_surface_bridge,
         }
     }
 }
@@ -1159,6 +1235,10 @@ impl Drop for RuntimeDesktopHandler {
 
 #[cfg_attr(test, allow(dead_code))]
 impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
+    fn capture_surface_bridge(&self) -> Option<DesktopSurfaceBridge> {
+        self.capture_surface_bridge.clone()
+    }
+
     fn set_waker(&mut self, waker: fb_ui::DesktopWake) {
         *self.wake.lock().expect("runtime wake lock poisoned") = Some(waker);
     }
@@ -1332,13 +1412,20 @@ fn publish_editor_snapshot(runtime: &Runtime, target: &Arc<Mutex<Option<EditorSn
     snapshot.set_screenshot_available(true);
     snapshot.set_status("编辑中");
     snapshot.set_text_input(runtime.capture.text_input());
-    snapshot.set_preview_pixel(
-        runtime
-            .capture
-            .last_composite()
-            .and_then(|composite| composite.rgba8().get(..4))
-            .and_then(|pixel| pixel.try_into().ok()),
-    );
+    if let Some(composite) = runtime.capture.last_composite() {
+        snapshot.set_preview_extent(composite.extent().width, composite.extent().height);
+        snapshot.set_preview_pixels(composite.rgba8().to_vec());
+    }
+    let annotations = editor
+        .masked_crop()
+        .map(|crop| {
+            crop.annotations()
+                .iter()
+                .map(|annotation| PreviewAnnotation::new(annotation.id, annotation.rect))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    snapshot.set_preview_annotations(annotations);
     if let Some(actual) = runtime.capture.stale_translation_revision() {
         snapshot.mark_stale(actual);
     }
@@ -1754,6 +1841,13 @@ mod tests {
     }
 
     #[test]
+    fn production_handler_registers_rune_surface_controller_bridge() {
+        let bridge = DesktopSurfaceBridge::new();
+        let handler = RuntimeDesktopHandler::new_with_surface_bridge(startup(), bridge);
+        assert!(handler.capture_surface_bridge().is_some());
+    }
+
+    #[test]
     fn desktop_handler_captures_region_without_platform_hardware() {
         let mut handler = RuntimeDesktopHandler::new(startup());
         assert_eq!(handler.dispatch(ShellAction::CaptureRegion), "正在取景截图");
@@ -1782,6 +1876,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(snapshot.extent(), (160, 96));
+        assert!(snapshot.preview_extent().1 > snapshot.extent().1);
+        assert_eq!(
+            snapshot.preview_pixels().len(),
+            usize::try_from(snapshot.preview_extent().0)
+                .unwrap()
+                .saturating_mul(usize::try_from(snapshot.preview_extent().1).unwrap())
+                .saturating_mul(4)
+        );
         let first_revision = snapshot.revision();
         assert!(
             handler

@@ -35,6 +35,28 @@ pub enum EditorCommand {
     CreateSticker,
 }
 
+/// A small, UI-owned annotation projection. The image adapter keeps the annotation kind and
+/// source pixels, while Rune only needs a stable id and physical rectangle to draw its overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewAnnotation {
+    id: u64,
+    rect: RectPx,
+}
+
+impl PreviewAnnotation {
+    pub const fn new(id: u64, rect: RectPx) -> Self {
+        Self { id, rect }
+    }
+
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    pub const fn rect(self) -> RectPx {
+        self.rect
+    }
+}
+
 /// A read-only snapshot of the editor state supplied by the runtime worker.
 ///
 /// `screenshot_available` remains explicit even when an offline fallback cannot provide a native
@@ -43,11 +65,15 @@ pub enum EditorCommand {
 pub struct EditorSnapshot {
     extent_width: u32,
     extent_height: u32,
+    preview_extent_width: u32,
+    preview_extent_height: u32,
     revision: Revision,
     selection: RectPx,
     tool: EditorTool,
     text_input: String,
     preview_pixel: Option<[u8; 4]>,
+    preview_pixels: Vec<u8>,
+    preview_annotations: Vec<PreviewAnnotation>,
     screenshot_available: bool,
     translation: Option<String>,
     stale_revision: Option<Revision>,
@@ -60,11 +86,15 @@ impl EditorSnapshot {
         Self {
             extent_width: width,
             extent_height: height,
+            preview_extent_width: width,
+            preview_extent_height: height,
             revision,
             selection: RectPx::new(0, 0, width, height),
             tool: EditorTool::Select,
             text_input: String::new(),
             preview_pixel: None,
+            preview_pixels: Vec::new(),
+            preview_annotations: Vec::new(),
             screenshot_available: false,
             translation: None,
             stale_revision: None,
@@ -75,6 +105,10 @@ impl EditorSnapshot {
 
     pub fn extent(&self) -> (u32, u32) {
         (self.extent_width, self.extent_height)
+    }
+
+    pub fn preview_extent(&self) -> (u32, u32) {
+        (self.preview_extent_width, self.preview_extent_height)
     }
 
     pub const fn revision(&self) -> Revision {
@@ -95,6 +129,16 @@ impl EditorSnapshot {
 
     pub fn preview_pixel(&self) -> Option<[u8; 4]> {
         self.preview_pixel
+    }
+
+    /// Owned RGBA pixels copied from the worker's rendered composite. Keeping ownership in the
+    /// snapshot lets Rune rebuild its retained cell tree without borrowing worker state.
+    pub fn preview_pixels(&self) -> &[u8] {
+        &self.preview_pixels
+    }
+
+    pub fn preview_annotations(&self) -> &[PreviewAnnotation] {
+        &self.preview_annotations
     }
 
     pub const fn screenshot_available(&self) -> bool {
@@ -129,6 +173,23 @@ impl EditorSnapshot {
 
     pub fn set_preview_pixel(&mut self, pixel: Option<[u8; 4]>) {
         self.preview_pixel = pixel;
+    }
+
+    pub fn set_preview_pixels(&mut self, pixels: impl Into<Vec<u8>>) {
+        self.preview_pixels = pixels.into();
+        self.preview_pixel = self
+            .preview_pixels
+            .get(..4)
+            .and_then(|pixel| pixel.try_into().ok());
+    }
+
+    pub fn set_preview_extent(&mut self, width: u32, height: u32) {
+        self.preview_extent_width = width;
+        self.preview_extent_height = height;
+    }
+
+    pub fn set_preview_annotations(&mut self, annotations: impl Into<Vec<PreviewAnnotation>>) {
+        self.preview_annotations = annotations.into();
     }
 
     pub fn set_revision(&mut self, revision: Revision) {
@@ -304,6 +365,104 @@ fn action_button(key: &'static str, label: &'static str, command: EditorCommand)
         .child(text(label))
 }
 
+const PREVIEW_GRID_COLUMNS: u32 = 32;
+const PREVIEW_GRID_ROWS: u32 = 24;
+const PREVIEW_INSET: f32 = 16.0;
+const PREVIEW_GRID_WIDTH: f32 = 668.0;
+const PREVIEW_GRID_HEIGHT: f32 = 320.0;
+
+fn preview_source_pixel(state: &EditorSnapshot, x: u32, y: u32) -> Option<[u8; 4]> {
+    let (width, height) = state.preview_extent();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let area = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    if state.preview_pixels().len() != area.checked_mul(4)? {
+        return None;
+    }
+    let index = usize::try_from(y)
+        .ok()?
+        .checked_mul(usize::try_from(width).ok()?)?
+        .checked_add(usize::try_from(x).ok()?)?
+        .checked_mul(4)?;
+    state
+        .preview_pixels()
+        .get(index..index + 4)?
+        .try_into()
+        .ok()
+}
+
+fn preview_grid(state: &EditorSnapshot) -> El {
+    let (source_width, source_height) = state.preview_extent();
+    let cols = source_width.clamp(1, PREVIEW_GRID_COLUMNS);
+    let rows = source_height.clamp(1, PREVIEW_GRID_ROWS);
+    let cell_width = PREVIEW_GRID_WIDTH / cols as f32;
+    let cell_height = PREVIEW_GRID_HEIGHT / rows as f32;
+    let rows_view = (0..rows).map(|row_index| {
+        let cells = (0..cols).map(|column_index| {
+            let source_x = ((u64::from(column_index) * u64::from(source_width)) / u64::from(cols))
+                .min(u64::from(source_width.saturating_sub(1))) as u32;
+            let source_y = ((u64::from(row_index) * u64::from(source_height)) / u64::from(rows))
+                .min(u64::from(source_height.saturating_sub(1))) as u32;
+            let color = preview_source_pixel(state, source_x, source_y).map_or(
+                Color {
+                    r: 0.055,
+                    g: 0.07,
+                    b: 0.09,
+                    a: 1.0,
+                },
+                |pixel| Color {
+                    r: f32::from(pixel[0]) / 255.0,
+                    g: f32::from(pixel[1]) / 255.0,
+                    b: f32::from(pixel[2]) / 255.0,
+                    a: f32::from(pixel[3]) / 255.0,
+                },
+            );
+            el().key(format!("editor-pixel-r{row_index}-c{column_index}"))
+                .label(format!("像素 {source_x},{source_y}"))
+                .size(cell_width, cell_height)
+                .fill(color)
+        });
+        row()
+            .key(format!("editor-pixel-row-{row_index}"))
+            .size(PREVIEW_GRID_WIDTH, cell_height)
+            .children(cells)
+    });
+    col()
+        .key("editor-pixel-grid")
+        .size(PREVIEW_GRID_WIDTH, PREVIEW_GRID_HEIGHT)
+        .gap(0.0)
+        .children(rows_view)
+}
+
+fn annotation_overlays(state: &EditorSnapshot) -> impl Iterator<Item = El> + '_ {
+    let (source_width, source_height) = state.extent();
+    state.preview_annotations().iter().map(move |annotation| {
+        let rect = annotation.rect();
+        let x =
+            PREVIEW_INSET + rect.x.max(0) as f32 * PREVIEW_GRID_WIDTH / source_width.max(1) as f32;
+        let y = PREVIEW_INSET
+            + rect.y.max(0) as f32 * PREVIEW_GRID_HEIGHT / source_height.max(1) as f32;
+        let width = rect.width as f32 * PREVIEW_GRID_WIDTH / source_width.max(1) as f32;
+        let height = rect.height as f32 * PREVIEW_GRID_HEIGHT / source_height.max(1) as f32;
+        el().key(format!("editor-annotation-{}", annotation.id()))
+            .label(format!("标注 {}", annotation.id()))
+            .absolute(x, y)
+            .size(width.max(1.0), height.max(1.0))
+            .border(
+                2.0,
+                Color {
+                    r: 1.0,
+                    g: 0.85,
+                    b: 0.2,
+                    a: 0.95,
+                },
+            )
+    })
+}
+
 /// Stable Rune editor view. The canvas shows the frozen crop dimensions even when the offline
 /// frame adapter cannot supply a native texture. A drag always maps to physical pixels.
 pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayState>) -> El {
@@ -311,6 +470,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
     const CANVAS_HEIGHT: f32 = 440.0;
     let source_extent = state.extent();
     let canvas_state = state.clone();
+    let annotation_count = state.preview_annotations().len();
     let canvas = el()
         .key("editor-canvas")
         .size(CANVAS_WIDTH, CANVAS_HEIGHT)
@@ -352,6 +512,11 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                     "{} × {} px",
                     source_extent.0, source_extent.1
                 )))
+                .child(preview_grid(state))
+                .child(
+                    text(format!("已载入 {} 个标注", annotation_count))
+                        .key("editor-annotation-preview"),
+                )
                 .child(
                     text(format!(
                         "选区 {}×{} @ ({},{})",
@@ -365,6 +530,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
         );
     // Keep a clone alive in the closure capture on older Rune revisions that require all move
     // captures to be used. The actual state is the retained overlay state above.
+    let canvas = canvas.children(annotation_overlays(state));
     let _ = canvas_state;
     let toolbar = row()
         .key("editor-toolbar")
