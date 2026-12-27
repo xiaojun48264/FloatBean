@@ -1,13 +1,11 @@
 //! Public startup contract for the desktop process.
-//!
-//! The real Windows event loop and desktop surface are intentionally deferred
-//! to a later ticket. This contract gives the executable a side-effect-free
-//! startup boundary that can be exercised by tests today.
 
-use fb_core::CoreIdentity;
+use fb_core::{
+    CoreIdentity, SelectionAction, SelectionAutomation, SelectionCompletion, SelectionLanguage,
+    SelectionTranslationCoordinator, SelectionTranslationRequest, Ticket,
+};
+use fb_win::WindowsSelectionAutomation;
 
-// Keep the desktop shell seam available from the executable crate. Production startup can
-// replace these in-memory adapters with Rune/Windows implementations without changing callers.
 pub use fb_ui::{
     CleanupAdapter, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceLease,
     InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray,
@@ -15,31 +13,95 @@ pub use fb_ui::{
     ShortcutModifiers, ShortcutParseError, ShortcutRegistrar, TrayAction, TrayAdapter,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Runtime-owned queue handed to the language-process bridge by the desktop event loop.
+#[derive(Debug, Default)]
+pub struct RuntimeTranslationDispatcher {
+    requests: Vec<SelectionTranslationRequest>,
+}
+
+impl RuntimeTranslationDispatcher {
+    pub fn pending(&self) -> &[SelectionTranslationRequest] {
+        &self.requests
+    }
+
+    pub fn take_pending(&mut self) -> Vec<SelectionTranslationRequest> {
+        std::mem::take(&mut self.requests)
+    }
+}
+
+impl fb_ui::SelectionTranslationDispatcher for RuntimeTranslationDispatcher {
+    fn dispatch(&mut self, request: SelectionTranslationRequest) {
+        self.requests.push(request);
+    }
+}
+
+pub struct SelectionRuntime<A = WindowsSelectionAutomation> {
+    controller: fb_ui::SelectionShortcutController<A, RuntimeTranslationDispatcher>,
+}
+
+impl<A: SelectionAutomation> SelectionRuntime<A> {
+    pub fn new(automation: A) -> Self {
+        Self {
+            controller: fb_ui::SelectionShortcutController::new(
+                SelectionTranslationCoordinator::new(automation, 500),
+                RuntimeTranslationDispatcher::default(),
+                SelectionLanguage::Auto,
+            ),
+        }
+    }
+
+    /// Handle one shell event. Only the selection shortcut performs an automation query.
+    pub fn handle_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        ticket: Ticket,
+    ) -> Option<SelectionAction> {
+        self.controller.on_shortcut(action, ticket)
+    }
+
+    pub fn complete(&mut self, ticket: Ticket, text: impl Into<String>) -> SelectionCompletion {
+        self.controller.complete(ticket, text)
+    }
+
+    pub fn pending_requests(&self) -> &[SelectionTranslationRequest] {
+        self.controller.dispatcher().pending()
+    }
+
+    pub fn take_pending_requests(&mut self) -> Vec<SelectionTranslationRequest> {
+        self.controller.dispatcher_mut().take_pending()
+    }
+}
+
 pub struct Runtime {
     pub identity: CoreIdentity,
     pub protocol_version: u16,
+    selection: SelectionRuntime,
 }
 
-/// Construct the process state without writing to stdout or touching desktop APIs.
-pub const fn startup() -> Runtime {
+impl Runtime {
+    pub fn selection_mut(&mut self) -> &mut SelectionRuntime {
+        &mut self.selection
+    }
+}
+
+/// Construct process state without reading a selection. Reading starts only after a shortcut.
+pub fn startup() -> Runtime {
     Runtime {
         identity: CoreIdentity::current(),
         protocol_version: fb_wire::PROTOCOL_VERSION,
+        selection: SelectionRuntime::new(WindowsSelectionAutomation::default()),
     }
 }
 
 /// Run the current process contract.
-///
-/// The event loop is a later-ticket scope. Keeping this boundary explicit lets
-/// the binary remain silent while desktop integration is implemented.
-pub const fn run(_runtime: Runtime) -> Result<(), ()> {
+pub fn run(_runtime: Runtime) -> Result<(), ()> {
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fb_core::{AutomationSelection, FocusId};
 
     #[test]
     fn startup_exposes_current_contract_without_output() {
@@ -47,5 +109,33 @@ mod tests {
         assert_eq!(runtime.identity, CoreIdentity::current());
         assert_eq!(runtime.protocol_version, fb_wire::PROTOCOL_VERSION);
         assert_eq!(run(runtime), Ok(()));
+    }
+
+    #[test]
+    fn runtime_routes_only_selection_shortcut_to_translation_dispatcher() {
+        let mut runtime = Runtime {
+            identity: CoreIdentity::current(),
+            protocol_version: fb_wire::PROTOCOL_VERSION,
+            selection: SelectionRuntime::new(WindowsSelectionAutomation::with_adapter(
+                fb_win::MemorySelectionAutomation::with_response(AutomationSelection::readable(
+                    FocusId::new(1),
+                    "Hello",
+                )),
+            )),
+        };
+        let ticket = Ticket::new(1, 2, 3, 4);
+        assert!(
+            runtime
+                .selection_mut()
+                .handle_shortcut(ShortcutAction::ToggleIsland, ticket)
+                .is_none()
+        );
+        assert!(
+            runtime
+                .selection_mut()
+                .handle_shortcut(ShortcutAction::TranslateSelection, ticket)
+                .is_some()
+        );
+        assert_eq!(runtime.selection_mut().pending_requests().len(), 1);
     }
 }
