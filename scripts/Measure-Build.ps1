@@ -104,8 +104,12 @@ function Read-CargoTimingData {
         # Cargo test and library units can legitimately omit timing sections.
         # Their null sections do not identify a terminal linker phase. Link
         # work requires explicit mode or target evidence for a linkable artifact.
-        $isLink = $mode -match '(?i)(^|[-_])link($|[-_])' -or
+        # Cargo check and test units can retain the artifact target name, so a
+        # trailing action marker is evidence that the unit is compiler work.
+        $hasLinkEvidence = $mode -match '(?i)(^|[-_])link($|[-_])' -or
             $target -match '(?i)(\((bin|cdylib|dylib|staticlib|proc-macro)(\s|\))|"(bin|cdylib|dylib|staticlib|proc-macro)")'
+        $hasNonTerminalAction = $target -match '(?i)\(\s*(check|check-test|test)\s*\)\s*$'
+        $isLink = $hasLinkEvidence -and -not $hasNonTerminalAction
         if ($isLink) {
             $linkSeconds += $duration
             $linkUnits++

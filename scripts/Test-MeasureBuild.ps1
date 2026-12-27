@@ -22,6 +22,8 @@ if not "%FLOATBEAN_FAKE_TIMING%"=="1" goto done
 if not exist "%CARGO_TARGET_DIR%\cargo-timings" mkdir "%CARGO_TARGET_DIR%\cargo-timings"
 if "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" goto empty_units
 if "%FLOATBEAN_FAKE_TEST_UNITS%"=="1" goto test_units
+if "%FLOATBEAN_FAKE_ACTION_UNITS%"=="1" if "%1"=="build" goto build_bin
+if "%FLOATBEAN_FAKE_ACTION_UNITS%"=="1" goto check_action
 if "%FLOATBEAN_FAKE_NO_LINK%"=="1" goto no_link
 >"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]},{"i":1,"name":"floatbean","mode":"link","target":" (bin)","start":0.001,"duration":0.001,"sections":[]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":1,"waiting":1,"inactive":0},{"t":0.002,"active":0,"waiting":0,"inactive":0}];
 goto done
@@ -33,6 +35,12 @@ goto done
 goto done
 :no_link
 >"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"fb-core","mode":"compile","target":" (check)","start":0,"duration":0.001,"sections":[["frontend",{"start":0,"end":0.001}]]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":0,"waiting":0,"inactive":0}];
+goto done
+:check_action
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"floatbean","mode":"link","target":"floatbean \"bin\" (check)","start":0,"duration":0.001,"sections":[]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":0,"waiting":0,"inactive":0}];
+goto done
+:build_bin
+>"%CARGO_TARGET_DIR%\cargo-timings\cargo-timing-fake.html" echo const UNIT_DATA = [{"i":0,"name":"floatbean","mode":"link","target":"floatbean \"bin\"","start":0,"duration":0.001,"sections":[]}]; const CONCURRENCY_DATA = [{"t":0,"active":1,"waiting":0,"inactive":0},{"t":0.001,"active":0,"waiting":0,"inactive":0}];
 :done
 exit /b 0
 '@ | Set-Content -LiteralPath (Join-Path $fakeBin 'cargo.cmd') -Encoding ascii
@@ -110,6 +118,27 @@ exit /b 0
         }
     }
     Write-Output 'PASS test units with null sections remain compile work'
+    $actionOutput = Join-Path $case 'action-output'
+    Remove-Item Env:FLOATBEAN_FAKE_TEST_UNITS -ErrorAction SilentlyContinue
+    $env:FLOATBEAN_FAKE_ACTION_UNITS = '1'
+    & pwsh -NoProfile -File $measure -Scope Language -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $actionOutput -ChangedPath 'crates/fb-language/src/main.rs' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Measure-Build failed while collecting the Cargo action-marker fixture' }
+    $actionRows = @(Import-Csv -LiteralPath (Join-Path $actionOutput 'samples.csv'))
+    $checkRows = @($actionRows | Where-Object { $_.scenario -in @('cold_affected','warm_affected') })
+    if ($checkRows.Count -eq 0) { throw 'Cargo action-marker fixture produced no check rows' }
+    foreach ($row in $checkRows) {
+        if ([string]$row.link_ms -ne '0' -or [string]$row.phase_reason -notmatch '(^|;)link=no_link_stage(;|$)') {
+            throw "Cargo (check) target was misclassified as a terminal link for $($row.scenario)"
+        }
+    }
+    $buildRows = @($actionRows | Where-Object { $_.scenario -in @('language_binary','warm_language_binary') })
+    if ($buildRows.Count -eq 0) { throw 'Cargo build fixture produced no binary rows' }
+    foreach ($row in $buildRows) {
+        if ([double]$row.link_ms -le 0 -or [string]$row.phase_reason -notmatch '(^|;)link=terminal_link(;|$)') {
+            throw "Cargo build bin target was not classified as a terminal link for $($row.scenario)"
+        }
+    }
+    Write-Output 'PASS Cargo check targets exclude terminal links while build bins retain them'
     $emptyOutput = Join-Path $case 'empty-units-output'
     $env:FLOATBEAN_FAKE_EMPTY_UNITS = '1'
     & pwsh -NoProfile -File $measure -Scope Language -Rounds 5 -Workers 1 -WorkRoot $workRoot -OutputDirectory $emptyOutput -ChangedPath 'crates/fb-language/src/main.rs' 2>&1 | Out-Null
@@ -128,6 +157,7 @@ exit /b 0
     Remove-Item Env:FLOATBEAN_FAKE_TIMING -ErrorAction SilentlyContinue
     Remove-Item Env:FLOATBEAN_FAKE_NO_LINK -ErrorAction SilentlyContinue
     Remove-Item Env:FLOATBEAN_FAKE_TEST_UNITS -ErrorAction SilentlyContinue
+    Remove-Item Env:FLOATBEAN_FAKE_ACTION_UNITS -ErrorAction SilentlyContinue
     Remove-Item Env:FLOATBEAN_FAKE_EMPTY_UNITS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $case) { Remove-Item -LiteralPath $case -Recurse -Force }
 }
