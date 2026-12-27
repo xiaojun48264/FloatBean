@@ -535,6 +535,10 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         self.retryable.get(&ticket)
     }
 
+    pub fn process_mut(&mut self) -> &mut P {
+        &mut self.process
+    }
+
     pub fn events(&self) -> &[TaskEvent] {
         &self.events
     }

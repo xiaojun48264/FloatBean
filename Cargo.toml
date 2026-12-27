@@ -24,6 +24,7 @@ fb-image = { path = "crates/fb-image" }
 fb-win = { path = "crates/fb-win" }
 fb-ui = { path = "crates/fb-ui" }
 fb-wire = { path = "crates/fb-wire" }
+fb-language = { path = "crates/fb-language" }
 
 [profile.dev]
 debug = 0

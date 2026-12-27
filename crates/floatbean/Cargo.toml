@@ -11,6 +11,7 @@ fb-image.workspace = true
 fb-win.workspace = true
 fb-ui.workspace = true
 fb-wire.workspace = true
+fb-language.workspace = true
 
 [lib]
 path = "src/lib.rs"

@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "fb-core",
  "fb-image",
+ "fb-language",
  "fb-metrics",
  "fb-ui",
  "fb-win",
