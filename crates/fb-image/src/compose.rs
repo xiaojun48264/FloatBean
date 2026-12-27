@@ -1,12 +1,128 @@
-use fb_core::{MonoTime, Revision};
-use fb_metrics::{
-    FrozenMetricsSnapshot, MetricKind, MetricSeriesSnapshot, MetricUnit, SnapshotCoverage,
-};
+use fb_core::{DeviceGeneration, MonoTime, Revision};
 
 use crate::{Annotation, AnnotationKind, MaskedCrop, PixelExtent};
 
 pub const COMPOSITE_PANEL_HEIGHT: u32 = 64;
 const MAX_TEXT_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeviceKind {
+    Cpu,
+    Memory,
+    Gpu,
+    Disk,
+    Volume,
+    Network,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceIdentity {
+    pub kind: DeviceKind,
+    pub id: u64,
+    pub generation: DeviceGeneration,
+}
+impl DeviceIdentity {
+    pub const fn new(kind: DeviceKind, id: u64, generation: DeviceGeneration) -> Self {
+        Self {
+            kind,
+            id,
+            generation,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MetricKind {
+    CpuTotal,
+    CpuLogical(u16),
+    MemoryUsed,
+    MemoryAvailable,
+    MemoryTotal,
+    MemoryFraction,
+    GpuUtilization,
+    GpuDedicatedUsed,
+    GpuDedicatedTotal,
+    GpuSharedUsed,
+    GpuSharedTotal,
+    GpuTemperature,
+    DiskReadBytesPerSecond,
+    DiskWriteBytesPerSecond,
+    DiskActivityFraction,
+    VolumeAvailable,
+    VolumeTotal,
+    NetworkReceiveBytesPerSecond,
+    NetworkTransmitBytesPerSecond,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricUnit {
+    Fraction,
+    Bytes,
+    BytesPerSecond,
+    Celsius,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricPoint {
+    at: MonoTime,
+    value: Option<f64>,
+    unit: MetricUnit,
+}
+impl MetricPoint {
+    pub const fn new(at: MonoTime, value: Option<f64>, unit: MetricUnit) -> Self {
+        Self { at, value, unit }
+    }
+    pub const fn at(&self) -> MonoTime {
+        self.at
+    }
+    pub const fn value(&self) -> Option<f64> {
+        self.value
+    }
+    pub const fn unit(&self) -> MetricUnit {
+        self.unit
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricSeriesSnapshot {
+    device: DeviceIdentity,
+    metric: MetricKind,
+    points: Vec<MetricPoint>,
+}
+impl MetricSeriesSnapshot {
+    pub fn new(device: DeviceIdentity, metric: MetricKind, points: Vec<MetricPoint>) -> Self {
+        Self {
+            device,
+            metric,
+            points,
+        }
+    }
+    pub const fn device(&self) -> DeviceIdentity {
+        self.device
+    }
+    pub const fn metric(&self) -> MetricKind {
+        self.metric
+    }
+    pub fn points(&self) -> &[MetricPoint] {
+        &self.points
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCoverage {
+    pub start: Option<MonoTime>,
+    pub end: MonoTime,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrozenMetricsSnapshot {
+    end_time: MonoTime,
+    series: Vec<MetricSeriesSnapshot>,
+}
+impl FrozenMetricsSnapshot {
+    pub fn new(end_time: MonoTime, series: Vec<MetricSeriesSnapshot>) -> Self {
+        Self { end_time, series }
+    }
+    pub const fn end_time(&self) -> MonoTime {
+        self.end_time
+    }
+    pub fn series(&self) -> &[MetricSeriesSnapshot] {
+        &self.series
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposeError {
@@ -770,13 +886,13 @@ fn metric_label(metric: MetricKind) -> &'static str {
     }
 }
 
-fn device_kind_label(kind: fb_metrics::DeviceKind) -> &'static str {
+fn device_kind_label(kind: DeviceKind) -> &'static str {
     match kind {
-        fb_metrics::DeviceKind::Cpu => "CPU",
-        fb_metrics::DeviceKind::Memory => "MEM",
-        fb_metrics::DeviceKind::Gpu => "GPU",
-        fb_metrics::DeviceKind::Disk => "DISK",
-        fb_metrics::DeviceKind::Volume => "VOL",
-        fb_metrics::DeviceKind::Network => "NET",
+        DeviceKind::Cpu => "CPU",
+        DeviceKind::Memory => "MEM",
+        DeviceKind::Gpu => "GPU",
+        DeviceKind::Disk => "DISK",
+        DeviceKind::Volume => "VOL",
+        DeviceKind::Network => "NET",
     }
 }

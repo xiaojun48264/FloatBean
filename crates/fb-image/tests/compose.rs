@@ -1,20 +1,9 @@
-use fb_core::{DeviceGeneration, MemoryCounterSnapshot, MonoTime, MonotonicClock, Revision};
+use fb_core::{DeviceGeneration, MonoTime, Revision};
 use fb_image::{
-    ComposeError, CompositeRequest, EditorSession, MaskColor, PixelExtent, StatusEntry, compose,
+    ComposeError, CompositeRequest, DeviceIdentity, DeviceKind, EditorSession,
+    FrozenMetricsSnapshot, MaskColor, MetricKind, MetricPoint, MetricSeriesSnapshot, MetricUnit,
+    PixelExtent, StatusEntry, compose,
 };
-use fb_metrics::{DeviceIdentity, MetricKind, MetricsCollector, SnapshotRequest};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-
-#[derive(Clone)]
-struct Clock(Arc<AtomicU64>);
-impl MonotonicClock for Clock {
-    fn now(&self) -> MonoTime {
-        MonoTime::from_millis(self.0.load(Ordering::Relaxed))
-    }
-}
 
 fn crop() -> fb_image::MaskedCrop {
     let mut editor = EditorSession::new(
@@ -30,19 +19,19 @@ fn crop() -> fb_image::MaskedCrop {
     editor.masked_crop().unwrap()
 }
 
-fn snapshot() -> fb_metrics::FrozenMetricsSnapshot {
-    let now = Arc::new(AtomicU64::new(1_000));
-    let clock = Clock(now.clone());
-    let mut collector = MetricsCollector::with_interval(clock, 1_000);
-    let device = DeviceIdentity::memory(1, DeviceGeneration::new(1));
-    collector.sample_memory(device, MemoryCounterSnapshot::new(100, 50));
-    now.store(2_000, Ordering::Relaxed);
-    collector.sample_memory(device, MemoryCounterSnapshot::new(100, 40));
-    collector.freeze_snapshot(SnapshotRequest::new(
+fn snapshot() -> FrozenMetricsSnapshot {
+    let device = DeviceIdentity::new(DeviceKind::Memory, 1, DeviceGeneration::new(1));
+    FrozenMetricsSnapshot::new(
         MonoTime::from_millis(2_000),
-        [device],
-        [MetricKind::MemoryUsed],
-    ))
+        vec![MetricSeriesSnapshot::new(
+            device,
+            MetricKind::MemoryUsed,
+            vec![
+                MetricPoint::new(MonoTime::from_millis(1_000), Some(50.0), MetricUnit::Bytes),
+                MetricPoint::new(MonoTime::from_millis(2_000), Some(60.0), MetricUnit::Bytes),
+            ],
+        )],
+    )
 }
 
 #[test]
