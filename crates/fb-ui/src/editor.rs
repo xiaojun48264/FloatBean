@@ -24,6 +24,7 @@ pub enum EditorTool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
     SetTool(EditorTool),
+    SetText(String),
     Select(RectPx),
     ApplyAnnotation { tool: EditorTool, rect: RectPx },
     Undo,
@@ -45,6 +46,7 @@ pub struct EditorSnapshot {
     revision: Revision,
     selection: RectPx,
     tool: EditorTool,
+    text_input: String,
     screenshot_available: bool,
     translation: Option<String>,
     stale_revision: Option<Revision>,
@@ -60,6 +62,7 @@ impl EditorSnapshot {
             revision,
             selection: RectPx::new(0, 0, width, height),
             tool: EditorTool::Select,
+            text_input: String::new(),
             screenshot_available: false,
             translation: None,
             stale_revision: None,
@@ -84,6 +87,10 @@ impl EditorSnapshot {
         self.tool
     }
 
+    pub fn text_input(&self) -> &str {
+        &self.text_input
+    }
+
     pub const fn screenshot_available(&self) -> bool {
         self.screenshot_available
     }
@@ -106,6 +113,12 @@ impl EditorSnapshot {
 
     pub fn set_tool(&mut self, tool: EditorTool) {
         self.tool = tool;
+    }
+
+    pub fn set_text_input(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.text_input = text.clone();
+        self.queue(EditorCommand::SetText(text));
     }
 
     pub fn set_revision(&mut self, revision: Revision) {
@@ -400,6 +413,14 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                 state.status()
             ))
             .key("editor-revision"),
+        )
+        .child(
+            text(if state.text_input().is_empty() {
+                "文字输入：点击后由宿主注入文本"
+            } else {
+                "文字输入已就绪"
+            })
+            .key("editor-text-input"),
         )
         .child(
             text(state.translation().map_or_else(

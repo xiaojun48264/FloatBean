@@ -205,6 +205,59 @@ impl OverlayController for MemoryCaptureOverlays {
     }
 }
 
+enum RuntimeCaptureOverlays {
+    Memory(MemoryCaptureOverlays),
+    Injected(Box<dyn OverlayController + Send>),
+}
+
+impl std::fmt::Debug for RuntimeCaptureOverlays {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeCaptureOverlays")
+            .field(
+                "kind",
+                &match self {
+                    Self::Memory(_) => "memory",
+                    Self::Injected(_) => "injected",
+                },
+            )
+            .finish()
+    }
+}
+
+impl Default for RuntimeCaptureOverlays {
+    fn default() -> Self {
+        Self::Memory(MemoryCaptureOverlays::default())
+    }
+}
+
+impl OverlayController for RuntimeCaptureOverlays {
+    fn surfaces(&mut self) -> Vec<SurfaceId> {
+        match self {
+            Self::Memory(overlays) => overlays.surfaces(),
+            Self::Injected(overlays) => overlays.surfaces(),
+        }
+    }
+
+    fn hide(
+        &mut self,
+        surface: SurfaceId,
+        capture: CaptureId,
+    ) -> Result<HideReceipt, CaptureError> {
+        match self {
+            Self::Memory(overlays) => overlays.hide(surface, capture),
+            Self::Injected(overlays) => overlays.hide(surface, capture),
+        }
+    }
+
+    fn restore(&mut self, surface: SurfaceId, capture: CaptureId) -> Result<(), CaptureError> {
+        match self {
+            Self::Memory(overlays) => overlays.restore(surface, capture),
+            Self::Injected(overlays) => overlays.restore(surface, capture),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct MemoryCaptureFrames;
 
@@ -287,7 +340,7 @@ impl FrameSource for RuntimeCaptureFrames {
 pub struct CaptureRuntime {
     clock: RuntimeClock,
     topology: DisplayTopology,
-    overlays: MemoryCaptureOverlays,
+    overlays: RuntimeCaptureOverlays,
     frames: RuntimeCaptureFrames,
     backend_status: CaptureBackendStatus,
     last_target: Option<PhysicalTarget>,
@@ -300,6 +353,7 @@ pub struct CaptureRuntime {
     active_hidden: Vec<SurfaceId>,
     submit: Option<fb_image::SubmissionProtocol>,
     stale_translation_revision: Option<Revision>,
+    text_input: String,
     ocr: MemoryOcrProvider,
     clipboard: RuntimeClipboard,
     stickers: RuntimeStickers,
@@ -376,7 +430,7 @@ impl Default for CaptureRuntime {
                 1,
                 vec![DisplayOutput::new(1, RectPx::new(0, 0, 640, 480), 100)],
             ),
-            overlays: MemoryCaptureOverlays::default(),
+            overlays: RuntimeCaptureOverlays::default(),
             frames: RuntimeCaptureFrames::default(),
             backend_status: CaptureBackendStatus::OfflineMemory,
             last_target: None,
@@ -389,6 +443,7 @@ impl Default for CaptureRuntime {
             active_hidden: Vec::new(),
             submit: None,
             stale_translation_revision: None,
+            text_input: String::new(),
             ocr: MemoryOcrProvider,
             clipboard: RuntimeClipboard::default(),
             stickers: RuntimeStickers::default(),
@@ -412,6 +467,17 @@ impl CaptureRuntime {
 
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
         self.last_receipt.as_ref()
+    }
+
+    /// Replace the in-memory surface list with a host-owned controller. The controller is
+    /// called synchronously by the capture worker, so a Rune host can implement it as a
+    /// thread-safe command queue and return only after each hide receipt is confirmed.
+    pub fn with_overlay_controller<O>(mut self, overlays: O) -> Self
+    where
+        O: OverlayController + Send + 'static,
+    {
+        self.overlays = RuntimeCaptureOverlays::Injected(Box::new(overlays));
+        self
     }
 
     pub fn last_composite(&self) -> Option<&Composite> {
@@ -449,6 +515,7 @@ impl CaptureRuntime {
         self.last_composite = None;
         self.submit = None;
         self.stale_translation_revision = None;
+        self.text_input.clear();
     }
 
     pub fn complete_editor(&mut self) {
@@ -459,6 +526,7 @@ impl CaptureRuntime {
         self.last_composite = None;
         self.submit = None;
         self.stale_translation_revision = None;
+        self.text_input.clear();
     }
 
     fn restore_capture_surfaces(&mut self) {
@@ -514,6 +582,29 @@ impl CaptureRuntime {
         self.last_composite = Some(composite);
         self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
         Ok(())
+    }
+
+    pub fn set_text(
+        &mut self,
+        revision: Revision,
+        text: impl Into<String>,
+    ) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        self.text_input = text.into();
+        Ok(())
+    }
+
+    pub fn text_input(&self) -> &str {
+        &self.text_input
     }
     pub fn undo(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
         let editor = self
@@ -1078,6 +1169,10 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
+        let terminal_submission = matches!(
+            &command,
+            EditorCommand::SubmitPng | EditorCommand::CopyPng | EditorCommand::CreateSticker
+        );
         match self
             .commands
             .as_ref()
@@ -1086,7 +1181,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         {
             Ok(()) => DesktopDispatch {
                 status: "正在更新截图编辑器".to_owned(),
-                committed: true,
+                // Terminal submissions commit on the worker thread. Keeping this false prevents
+                // the UI from hiding the editor before the OS/file adapter reports success.
+                committed: !terminal_submission,
             },
             Err(mpsc::TrySendError::Full(_)) => DesktopDispatch {
                 status: "编辑器操作繁忙，请稍后再试".to_owned(),
@@ -1208,6 +1305,7 @@ fn publish_editor_snapshot(runtime: &Runtime, target: &Arc<Mutex<Option<EditorSn
     let mut snapshot = EditorSnapshot::new(extent.width, extent.height, editor.revision());
     snapshot.set_screenshot_available(true);
     snapshot.set_status("编辑中");
+    snapshot.set_text_input(runtime.capture.text_input());
     if let Some(actual) = runtime.capture.stale_translation_revision() {
         snapshot.mark_stale(actual);
     }
@@ -1222,8 +1320,14 @@ fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> Strin
         return "编辑器未打开".to_owned();
     };
     let revision = editor.revision();
+    let text_input = runtime.capture.text_input().to_owned();
     match command {
         EditorCommand::SetTool(tool) => format!("已选择编辑工具：{tool:?}"),
+        EditorCommand::SetText(text) => match runtime.capture.set_text(revision, text) {
+            Ok(()) => "文字输入已更新".to_owned(),
+            Err(fb_image::EditError::StaleRevision { .. }) => "编辑器版本已过期".to_owned(),
+            Err(error) => format!("文字输入失败：{error:?}"),
+        },
         EditorCommand::Select(rect) => {
             if rect.width == 0 || rect.height == 0 {
                 "选区为空".to_owned()
@@ -1255,7 +1359,7 @@ fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> Strin
                     .ok_or(fb_image::EditError::Cancelled)
                     .and_then(|editor| {
                         editor
-                            .add_annotation(AnnotationKind::Text("注释".to_owned()), rect)
+                            .add_annotation(AnnotationKind::Text(text_input.clone()), rect)
                             .map(|_| ())
                     }),
                 EditorTool::Brush => runtime
@@ -1292,10 +1396,14 @@ fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> Strin
             runtime.capture.cancel_editor();
             "编辑器已取消".to_owned()
         }
-        EditorCommand::SubmitPng => match runtime.capture.submit_png(revision) {
-            Ok(png) => format!("PNG 已提交（{} 字节）", png.len()),
-            Err(error) => format!("PNG 提交失败：{error:?}"),
-        },
+        EditorCommand::SubmitPng => {
+            let requested =
+                std::env::temp_dir().join(format!("floatbean-capture-{}.png", revision.value()));
+            match runtime.capture.export_file(revision, requested) {
+                Ok(_) => "PNG 已保存".to_owned(),
+                Err(error) => format!("PNG 保存失败：{error:?}"),
+            }
+        }
         EditorCommand::CopyPng => match runtime.capture.copy_to_clipboard(revision) {
             Ok(()) => "已复制 PNG 到剪贴板".to_owned(),
             Err(error) => format!("剪贴板提交失败：{error:?}"),
@@ -1375,6 +1483,54 @@ mod tests {
     }
 
     #[test]
+    fn injected_overlay_controller_hides_all_surfaces_and_restores_on_cancel() {
+        #[derive(Clone, Default)]
+        struct SharedOverlays(Arc<Mutex<Vec<(char, SurfaceId)>>>);
+        impl OverlayController for SharedOverlays {
+            fn surfaces(&mut self) -> Vec<SurfaceId> {
+                vec![SurfaceId::new(10), SurfaceId::new(11), SurfaceId::new(12)]
+            }
+            fn hide(
+                &mut self,
+                surface: SurfaceId,
+                _capture: CaptureId,
+            ) -> Result<HideReceipt, CaptureError> {
+                self.0.lock().unwrap().push(('h', surface));
+                Ok(HideReceipt {
+                    surface,
+                    confirmed: true,
+                })
+            }
+            fn restore(
+                &mut self,
+                surface: SurfaceId,
+                _capture: CaptureId,
+            ) -> Result<(), CaptureError> {
+                self.0.lock().unwrap().push(('r', surface));
+                Ok(())
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut capture =
+            CaptureRuntime::default().with_overlay_controller(SharedOverlays(Arc::clone(&events)));
+        capture.capture(Revision::new(1)).unwrap();
+        capture.cancel_editor();
+        let events = events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                ('h', SurfaceId::new(10)),
+                ('h', SurfaceId::new(11)),
+                ('h', SurfaceId::new(12)),
+                ('r', SurfaceId::new(10)),
+                ('r', SurfaceId::new(11)),
+                ('r', SurfaceId::new(12)),
+            ]
+        );
+    }
+
+    #[test]
     fn select_command_changes_editor_crop_and_revision() {
         let mut capture = CaptureRuntime::default();
         capture.capture(Revision::new(7)).unwrap();
@@ -1388,6 +1544,43 @@ mod tests {
             PixelExtent::new(10, 10)
         );
         assert!(editor.revision() > before);
+    }
+
+    #[test]
+    fn export_failure_keeps_editor_visible_for_retry() {
+        let mut capture = CaptureRuntime::default();
+        capture.capture(Revision::new(2)).unwrap();
+        let revision = capture.editor().unwrap().revision();
+        let path = std::env::temp_dir()
+            .join(format!("floatbean-missing-parent-{}", std::process::id()))
+            .join("capture.png");
+        let result = capture.export_file(revision, path);
+        assert!(matches!(result, Err(fb_image::SubmitError::Io(_))));
+        assert!(capture.capture_active());
+        assert!(capture.editor().is_some());
+    }
+
+    #[test]
+    fn text_annotation_uses_worker_text_input_state() {
+        let mut runtime = startup();
+        runtime.capture.capture(Revision::new(4)).unwrap();
+        let revision = runtime.capture.editor().unwrap().revision();
+        assert_eq!(
+            handle_editor_command(&mut runtime, EditorCommand::SetText("hello".into())),
+            "文字输入已更新"
+        );
+        let _ = handle_editor_command(
+            &mut runtime,
+            EditorCommand::ApplyAnnotation {
+                tool: EditorTool::Text,
+                rect: RectPx::new(0, 0, 8, 8),
+            },
+        );
+        assert!(matches!(
+            runtime.capture.editor().unwrap().annotations().first().map(|a| &a.kind),
+            Some(AnnotationKind::Text(text)) if text == "hello"
+        ));
+        assert!(runtime.capture.editor().unwrap().revision() > revision);
     }
 
     #[test]

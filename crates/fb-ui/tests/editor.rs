@@ -67,3 +67,14 @@ fn editor_buttons_queue_public_commands_and_tool_selection() {
         vec![EditorCommand::SetTool(EditorTool::Occlusion)]
     );
 }
+
+#[test]
+fn editor_snapshot_keeps_text_input_state_for_text_annotations() {
+    let mut state = EditorSnapshot::new(32, 16, Revision::new(1));
+    state.set_text_input("hello");
+    assert_eq!(state.text_input(), "hello");
+    assert_eq!(
+        state.take_commands(),
+        vec![EditorCommand::SetText("hello".into())]
+    );
+}
