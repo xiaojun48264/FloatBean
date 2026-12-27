@@ -84,6 +84,7 @@ pub struct MaskedCrop {
     extent: crate::PixelExtent,
     rgba8: Vec<u8>,
     source_revision: Revision,
+    annotations: Vec<Annotation>,
 }
 
 impl MaskedCrop {
@@ -96,6 +97,21 @@ impl MaskedCrop {
             extent,
             rgba8,
             source_revision,
+            annotations: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_parts_with_annotations(
+        extent: crate::PixelExtent,
+        rgba8: Vec<u8>,
+        source_revision: Revision,
+        annotations: Vec<Annotation>,
+    ) -> Self {
+        Self {
+            extent,
+            rgba8,
+            source_revision,
+            annotations,
         }
     }
 
@@ -107,6 +123,9 @@ impl MaskedCrop {
     }
     pub const fn source_revision(&self) -> Revision {
         self.source_revision
+    }
+    pub fn annotations(&self) -> &[Annotation] {
+        &self.annotations
     }
 }
 
@@ -332,11 +351,41 @@ impl EditorSession {
                 }
             }
         }
-        Ok(MaskedCrop {
+        let crop_x = self.crop.x;
+        let crop_y = self.crop.y;
+        let annotations = self
+            .annotations
+            .iter()
+            .filter_map(|annotation| {
+                let x = annotation.rect.x.saturating_sub(crop_x);
+                let y = annotation.rect.y.saturating_sub(crop_y);
+                let right = i64::from(x).saturating_add(i64::from(annotation.rect.width));
+                let bottom = i64::from(y).saturating_add(i64::from(annotation.rect.height));
+                let left = i64::from(x).max(0);
+                let top = i64::from(y).max(0);
+                let clipped_right = right.min(i64::from(extent.width));
+                let clipped_bottom = bottom.min(i64::from(extent.height));
+                if clipped_right <= left || clipped_bottom <= top {
+                    return None;
+                }
+                Some(Annotation {
+                    id: annotation.id,
+                    kind: annotation.kind.clone(),
+                    rect: RectPx::new(
+                        i32::try_from(left).ok()?,
+                        i32::try_from(top).ok()?,
+                        u32::try_from(clipped_right - left).ok()?,
+                        u32::try_from(clipped_bottom - top).ok()?,
+                    ),
+                })
+            })
+            .collect();
+        Ok(MaskedCrop::from_parts_with_annotations(
             extent,
-            rgba8: output,
-            source_revision: self.revision,
-        })
+            output,
+            self.revision,
+            annotations,
+        ))
     }
 
     pub fn cancel(&mut self, reason: InvalidationReason) {
