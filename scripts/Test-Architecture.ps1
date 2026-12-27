@@ -103,9 +103,7 @@ try {
         'fb-core' = @()
         'fb-metrics' = @('fb-core')
         'fb-image' = @('fb-core')
-        # Windows UI Automation is isolated behind a target-specific dependency. It is only
-        # present for Windows builds and cannot enter the core, UI, or language packages.
-        'fb-win' = @('fb-core','windows')
+        'fb-win' = @('fb-core')
         'fb-ui' = @('fb-core','rune')
         'fb-wire' = @()
         'floatbean' = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire')
