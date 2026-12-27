@@ -226,10 +226,193 @@ impl MetricsSnapshot {
             .map(MetricSeriesSnapshot::points)
             .unwrap_or(&[])
     }
+
+    fn selected(&self, devices: &[DeviceIdentity], metrics: &[MetricKind]) -> Self {
+        let series = self
+            .series
+            .iter()
+            .filter(|series| devices.contains(&series.device) && metrics.contains(&series.metric))
+            .cloned()
+            .collect();
+        Self {
+            at: self.at,
+            series,
+        }
+    }
 }
 
 pub type HistorySnapshot = MetricsSnapshot;
 pub type MetricSnapshot = MetricsSnapshot;
+
+/// The devices and metric kinds captured at the screenshot trigger instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRequest {
+    end_time: MonoTime,
+    devices: Vec<DeviceIdentity>,
+    metrics: Vec<MetricKind>,
+}
+
+impl SnapshotRequest {
+    pub fn new<D, M>(end_time: MonoTime, devices: D, metrics: M) -> Self
+    where
+        D: IntoIterator<Item = DeviceIdentity>,
+        M: IntoIterator<Item = MetricKind>,
+    {
+        Self {
+            end_time,
+            devices: devices.into_iter().collect(),
+            metrics: metrics.into_iter().collect(),
+        }
+    }
+
+    pub fn at<D, M>(end_time: MonoTime, devices: D, metrics: M) -> Self
+    where
+        D: IntoIterator<Item = DeviceIdentity>,
+        M: IntoIterator<Item = MetricKind>,
+    {
+        Self::new(end_time, devices, metrics)
+    }
+
+    pub const fn end_time(&self) -> MonoTime {
+        self.end_time
+    }
+
+    pub fn devices(&self) -> &[DeviceIdentity] {
+        &self.devices
+    }
+
+    pub fn metrics(&self) -> &[MetricKind] {
+        &self.metrics
+    }
+}
+
+/// The actual interval represented by a frozen snapshot. `start` remains empty when
+/// no selected series had a published point at the trigger instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCoverage {
+    pub start: Option<MonoTime>,
+    pub end: MonoTime,
+}
+
+impl SnapshotCoverage {
+    pub const fn duration_ms(self) -> u64 {
+        match self.start {
+            Some(start) => self.end.saturating_duration_since(start),
+            None => 0,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.start.is_none()
+    }
+}
+
+/// Immutable performance data captured at one screenshot trigger instant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrozenMetricsSnapshot {
+    snapshot: MetricsSnapshot,
+    coverage: SnapshotCoverage,
+    performance_enabled: bool,
+}
+
+impl FrozenMetricsSnapshot {
+    pub const fn end_time(&self) -> MonoTime {
+        self.snapshot.at
+    }
+
+    pub const fn coverage(&self) -> SnapshotCoverage {
+        self.coverage
+    }
+
+    pub fn points(&self, device: DeviceIdentity, metric: MetricKind) -> &[MetricPoint] {
+        self.snapshot.points(device, metric)
+    }
+
+    pub fn series(&self) -> &[MetricSeriesSnapshot] {
+        self.snapshot.series()
+    }
+
+    pub fn snapshot(&self) -> &MetricsSnapshot {
+        &self.snapshot
+    }
+
+    pub const fn performance_enabled(&self) -> bool {
+        self.performance_enabled
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        !self.performance_enabled
+    }
+}
+
+pub type PerformanceSnapshot = FrozenMetricsSnapshot;
+
+/// A screenshot editing session owns one frozen snapshot. Device changes, text edits and
+/// export retries only change presentation state and never query the live collector again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotSession {
+    frozen: FrozenMetricsSnapshot,
+    selected_device: Option<DeviceIdentity>,
+    selected_metrics: Vec<MetricKind>,
+    attached_performance: bool,
+}
+
+impl SnapshotSession {
+    pub fn begin<C>(collector: &MetricsCollector<C>, request: SnapshotRequest) -> Self
+    where
+        C: MonotonicClock,
+    {
+        let frozen = collector.freeze_snapshot(request.clone());
+        let selected_device = request.devices.first().copied();
+        let attached_performance = frozen.performance_enabled() && !request.metrics.is_empty();
+        Self {
+            frozen,
+            selected_device,
+            selected_metrics: request.metrics,
+            attached_performance,
+        }
+    }
+
+    pub fn retry(&self) -> &FrozenMetricsSnapshot {
+        &self.frozen
+    }
+
+    pub fn snapshot(&self) -> &FrozenMetricsSnapshot {
+        &self.frozen
+    }
+
+    pub fn select_device(&mut self, device: DeviceIdentity) {
+        self.selected_device = Some(device);
+    }
+
+    pub const fn selected_device(&self) -> Option<DeviceIdentity> {
+        self.selected_device
+    }
+
+    pub fn cancel_metric(&mut self, metric: MetricKind) -> bool {
+        let before = self.selected_metrics.len();
+        self.selected_metrics
+            .retain(|candidate| *candidate != metric);
+        if self.selected_metrics.is_empty() {
+            self.attached_performance = false;
+        }
+        before != self.selected_metrics.len()
+    }
+
+    pub const fn performance_enabled(&self) -> bool {
+        self.attached_performance
+    }
+
+    pub const fn attached_performance(&self) -> bool {
+        self.attached_performance
+    }
+
+    pub fn selected_metrics(&self) -> &[MetricKind] {
+        &self.selected_metrics
+    }
+}
+
+pub type SnapshotHandle = SnapshotSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SeriesKey {
@@ -1311,6 +1494,45 @@ impl<C: MonotonicClock> MetricsCollector<C> {
     pub fn snapshot_at(&self, at: MonoTime) -> MetricsSnapshot {
         self.history
             .snapshot_at(at, None, self.interval_ms.saturating_mul(2))
+    }
+
+    /// Copy the selected history as an immutable value at the requested trigger instant.
+    /// Sampling that occurs after `end_time` cannot enter the returned value.
+    pub fn freeze_snapshot(&self, request: SnapshotRequest) -> FrozenMetricsSnapshot {
+        let live =
+            self.history
+                .snapshot_at(request.end_time, None, self.interval_ms.saturating_mul(2));
+        let snapshot = live.selected(&request.devices, &request.metrics);
+        let start = snapshot
+            .series()
+            .iter()
+            .flat_map(|series| series.points().iter().map(MetricPoint::at))
+            .min();
+        FrozenMetricsSnapshot {
+            coverage: SnapshotCoverage {
+                start,
+                end: request.end_time,
+            },
+            performance_enabled: !snapshot.series().is_empty(),
+            snapshot,
+        }
+    }
+
+    pub fn capture_snapshot(&self, request: SnapshotRequest) -> FrozenMetricsSnapshot {
+        self.freeze_snapshot(request)
+    }
+
+    pub fn freeze_at<D, M>(
+        &self,
+        end_time: MonoTime,
+        devices: D,
+        metrics: M,
+    ) -> FrozenMetricsSnapshot
+    where
+        D: IntoIterator<Item = DeviceIdentity>,
+        M: IntoIterator<Item = MetricKind>,
+    {
+        self.freeze_snapshot(SnapshotRequest::new(end_time, devices, metrics))
     }
 
     pub fn snapshot_for(&self, device: DeviceIdentity) -> MetricsSnapshot {
