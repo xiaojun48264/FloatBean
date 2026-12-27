@@ -255,6 +255,42 @@ pub struct CaptureRuntime {
     active_hidden: Vec<SurfaceId>,
     submit: Option<fb_image::SubmissionProtocol>,
     ocr: MemoryOcrProvider,
+    clipboard: RuntimeClipboard,
+    stickers: RuntimeStickers,
+}
+
+#[derive(Debug, Default)]
+struct RuntimeClipboard {
+    png: Option<Vec<u8>>,
+}
+impl fb_image::ClipboardSink for RuntimeClipboard {
+    fn set_png(&mut self, png: &[u8]) -> Result<(), fb_image::ClipboardError> {
+        self.png = Some(png.to_vec());
+        Ok(())
+    }
+}
+#[derive(Debug, Default)]
+struct RuntimeStickers {
+    next: u64,
+    png: std::collections::BTreeMap<u64, Vec<u8>>,
+}
+impl fb_image::StickerSink for RuntimeStickers {
+    type Id = u64;
+    fn create_sticker(&mut self, png: &[u8]) -> Result<Self::Id, fb_image::SubmitError> {
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.png.insert(id, png.to_vec());
+        Ok(id)
+    }
+}
+impl fb_image::StickerCloser for RuntimeStickers {
+    type Id = u64;
+    fn close_sticker(&mut self, id: Self::Id) -> Result<(), fb_image::StickerCloseError> {
+        self.png
+            .remove(&id)
+            .map(|_| ())
+            .ok_or(fb_image::StickerCloseError::Failed)
+    }
 }
 
 /// OCR is a runtime port.  Production Windows builds can inject a local engine while tests use
@@ -304,6 +340,8 @@ impl Default for CaptureRuntime {
             active_hidden: Vec::new(),
             submit: None,
             ocr: MemoryOcrProvider,
+            clipboard: RuntimeClipboard::default(),
+            stickers: RuntimeStickers::default(),
         }
     }
 }
@@ -420,6 +458,52 @@ impl CaptureRuntime {
         let png = protocol.encode(&crop, token)?;
         self.complete_editor();
         Ok(png)
+    }
+
+    pub fn copy_to_clipboard(&mut self, revision: Revision) -> Result<(), fb_image::SubmitError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::SubmitError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::SubmitError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::SubmitError::Cancelled)?;
+        let protocol = self
+            .submit
+            .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
+        protocol.set_current_revision(revision);
+        protocol.copy_to_clipboard(&crop, &mut self.clipboard)?;
+        self.complete_editor();
+        Ok(())
+    }
+
+    pub fn create_sticker(&mut self, revision: Revision) -> Result<u64, fb_image::SubmitError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::SubmitError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::SubmitError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::SubmitError::Cancelled)?;
+        let protocol = self
+            .submit
+            .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
+        protocol.set_current_revision(revision);
+        let id = protocol.create_sticker(&crop, &mut self.stickers)?;
+        self.complete_editor();
+        Ok(id)
     }
 
     pub fn capture(&mut self, revision: Revision) -> Result<RuntimeCaptureReceipt, CaptureError> {
