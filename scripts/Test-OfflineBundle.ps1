@@ -25,5 +25,22 @@ try {
   Add-Content -LiteralPath (Join-Path $bundle 'floatbean.exe') -Value 'tamper'
   & pwsh -NoProfile -File (Join-Path $root 'scripts/Verify-OfflineBundle.ps1') -BundleDirectory $bundle -TrustedSignature 'test-signature' 2>$null
   if ($LASTEXITCODE -eq 0) { throw 'tampered bundle accepted' }
+
+  function Assert-UnsafeOutputRejected {
+    param([string]$name, [string]$unsafeOutput)
+    $sourceSentinel = Join-Path $source 'floatbean.exe'
+    $outputSentinel = Join-Path $unsafeOutput "$name-sentinel.txt"
+    New-Item -ItemType Directory -Force -Path $unsafeOutput | Out-Null
+    Set-Content -LiteralPath $outputSentinel -Value "$name sentinel" -NoNewline
+    & pwsh -NoProfile -File (Join-Path $root 'scripts/New-OfflineBundle.ps1') `
+      -SourceDirectory $source -OutputDirectory $unsafeOutput -Version '1.2.3' -Signature 'test-signature' 2>$null
+    if ($LASTEXITCODE -eq 0) { throw "unsafe output accepted: $name" }
+    if (-not (Test-Path -LiteralPath $sourceSentinel -PathType Leaf)) { throw "source was removed: $name" }
+    if (-not (Test-Path -LiteralPath $outputSentinel -PathType Leaf)) { throw "unsafe output was modified: $name" }
+  }
+
+  Assert-UnsafeOutputRejected -name 'equal' -unsafeOutput $source
+  Assert-UnsafeOutputRejected -name 'child' -unsafeOutput (Join-Path $source 'nested-output')
+  Assert-UnsafeOutputRejected -name 'parent' -unsafeOutput $temp
   Write-Output 'PASS offline bundle manifest and tamper rejection'
 } finally { if (Test-Path $temp) { Remove-Item -LiteralPath $temp -Recurse -Force } }

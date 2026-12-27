@@ -13,7 +13,25 @@ $ErrorActionPreference = 'Stop'
 $source = [IO.Path]::GetFullPath($SourceDirectory)
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if (-not (Test-Path -LiteralPath $source -PathType Container)) { throw "Source directory does not exist: $source" }
-if ($source -eq $output) { throw 'OutputDirectory must differ from SourceDirectory' }
+
+function Test-PathWithinDirectory {
+    param(
+        [Parameter(Mandatory)][string]$Candidate,
+        [Parameter(Mandatory)][string]$Ancestor
+    )
+
+    $relative = [IO.Path]::GetRelativePath($Ancestor, $Candidate)
+    if ($relative -eq '.') { return $true }
+    if ([IO.Path]::IsPathRooted($relative)) { return $false }
+    return $relative -ne '..' -and
+        -not $relative.StartsWith('../', [StringComparison]::Ordinal) -and
+        -not $relative.StartsWith('..\', [StringComparison]::Ordinal)
+}
+
+if ((Test-PathWithinDirectory -Candidate $output -Ancestor $source) -or
+    (Test-PathWithinDirectory -Candidate $source -Ancestor $output)) {
+    throw 'OutputDirectory must be unrelated to SourceDirectory'
+}
 if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $files = @(Get-ChildItem -LiteralPath $source -Recurse -File | Sort-Object FullName)
