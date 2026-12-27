@@ -256,14 +256,78 @@ pub fn startup() -> Runtime {
 }
 
 /// Run the current process contract.
-pub fn run(_runtime: Runtime) -> Result<(), ()> {
-    Ok(())
+pub fn run(runtime: Runtime) -> Result<(), ()> {
+    #[cfg(test)]
+    {
+        let _ = runtime;
+        return Ok(());
+    }
+
+    #[cfg(not(test))]
+    {
+        fb_ui::run_desktop(RuntimeDesktopHandler::new(runtime)).map_err(|_| ())
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct RuntimeDesktopHandler {
+    runtime: Runtime,
+    session: u64,
+    revision: u64,
+    job: u64,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl RuntimeDesktopHandler {
+    fn new(runtime: Runtime) -> Self {
+        Self {
+            runtime,
+            session: 1,
+            revision: 0,
+            job: 0,
+        }
+    }
+
+    fn next_ticket(&mut self) -> Ticket {
+        self.revision = self.revision.saturating_add(1);
+        self.job = self.job.saturating_add(1);
+        Ticket::new(1, self.session, self.revision, self.job)
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
+    fn dispatch(&mut self, action: ShellAction) -> String {
+        let ticket = self.next_ticket();
+        match self.runtime.handle_shortcut(action, ticket) {
+            Some(SelectionAction::Translate { activity, .. }) => activity.to_owned(),
+            Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
+            None => match action {
+                ShellAction::ToggleIsland => "灵动岛已切换".to_owned(),
+                ShellAction::CaptureRegion => "已准备取景截图".to_owned(),
+                ShellAction::CaptureTranslation => "已准备截图翻译".to_owned(),
+                ShellAction::TranslateSelection => "未能开始选区翻译".to_owned(),
+            },
+        }
+    }
+
+    fn poll(&mut self) -> Option<String> {
+        self.runtime
+            .poll_language()
+            .into_iter()
+            .next()
+            .map(|completion| match completion {
+                SelectionCompletion::Accepted { text, .. } => format!("翻译完成：{text}"),
+                SelectionCompletion::Stale { .. } => "已忽略过期翻译结果".to_owned(),
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fb_core::{AutomationSelection, FocusId};
+    use fb_ui::DesktopCommandHandler;
 
     #[test]
     fn startup_exposes_current_contract_without_output() {
@@ -356,5 +420,26 @@ mod tests {
             runtime.poll_language().as_slice(),
             [SelectionCompletion::Accepted { text, .. }] if text == "你好"
         ));
+    }
+
+    #[test]
+    fn desktop_handler_routes_shortcut_and_completion_into_statuses() {
+        let runtime = Runtime {
+            identity: CoreIdentity::current(),
+            protocol_version: fb_wire::PROTOCOL_VERSION,
+            selection: SelectionRuntime::new(WindowsSelectionAutomation::with_adapter(
+                fb_win::MemorySelectionAutomation::with_response(AutomationSelection::readable(
+                    FocusId::new(4),
+                    "Hello",
+                )),
+            )),
+            language: RuntimeLanguageBridge::default(),
+        };
+        let mut handler = RuntimeDesktopHandler::new(runtime);
+        assert_eq!(
+            handler.dispatch(ShellAction::TranslateSelection),
+            "正在翻译选区"
+        );
+        assert_eq!(handler.poll().as_deref(), Some("翻译完成：你好"));
     }
 }
