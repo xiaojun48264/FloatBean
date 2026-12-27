@@ -798,3 +798,11 @@ pub use translation::{
     TranslationTicket, Translator, detect_language, evaluate_quality, evaluate_translator_quality,
     fixed_quality_cases,
 };
+
+mod task;
+
+pub use task::{
+    CancelDisposition, FocusPolicy, LanguageTaskCoordinator, LanguageTaskFailure,
+    LanguageTaskProcess, LanguageTaskRequest, LanguageTaskResponse, LanguageTaskResult,
+    LanguageTicket, ProcessRestart, ResultTrayEntry, TaskEvent, TaskStage,
+};
