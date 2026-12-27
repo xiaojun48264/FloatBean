@@ -594,6 +594,39 @@ impl CaptureRuntime {
         }
     }
 
+    fn rebuild_composite(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::EditError::Cancelled)?;
+        let display_label = self
+            .last_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.local_label().to_owned())
+            .unwrap_or_else(|| "display".to_owned());
+        let composite = CompositeRequest::new(crop, revision)
+            .map_err(|_| fb_image::EditError::Cancelled)?
+            .with_status(
+                StatusEntry::new("显示器", display_label)
+                    .map_err(|_| fb_image::EditError::Cancelled)?,
+            )
+            .with_island_summary("截图已捕获")
+            .map_err(|_| fb_image::EditError::Cancelled)?
+            .render()
+            .map_err(|_| fb_image::EditError::Cancelled)?;
+        self.last_composite = Some(composite);
+        Ok(())
+    }
+
     pub fn add_occlusion(
         &mut self,
         revision: Revision,
@@ -610,10 +643,11 @@ impl CaptureRuntime {
                 actual: revision,
             });
         }
-        editor.add_occlusion(rect, color).map(|_| {
-            self.last_composite = None;
-            self.submit = Some(fb_image::SubmissionProtocol::new(editor.revision()));
-        })
+        editor.add_occlusion(rect, color)?;
+        let next_revision = editor.revision();
+        self.rebuild_composite(next_revision)?;
+        self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
+        Ok(())
     }
 
     pub fn select(&mut self, revision: Revision, rect: RectPx) -> Result<(), fb_image::EditError> {
@@ -629,25 +663,7 @@ impl CaptureRuntime {
         }
         editor.select_crop(rect)?;
         let next_revision = editor.revision();
-        let crop = editor
-            .masked_crop()
-            .map_err(|_| fb_image::EditError::Cancelled)?;
-        let display_label = self
-            .last_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.local_label().to_owned())
-            .unwrap_or_else(|| "display".to_owned());
-        let composite = CompositeRequest::new(crop, next_revision)
-            .map_err(|_| fb_image::EditError::Cancelled)?
-            .with_status(
-                StatusEntry::new("显示器", display_label)
-                    .map_err(|_| fb_image::EditError::Cancelled)?,
-            )
-            .with_island_summary("截图已捕获")
-            .map_err(|_| fb_image::EditError::Cancelled)?
-            .render()
-            .map_err(|_| fb_image::EditError::Cancelled)?;
-        self.last_composite = Some(composite);
+        self.rebuild_composite(next_revision)?;
         self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
         Ok(())
     }
@@ -685,7 +701,11 @@ impl CaptureRuntime {
                 actual: revision,
             });
         }
-        editor.undo()
+        editor.undo()?;
+        let next_revision = editor.revision();
+        self.rebuild_composite(next_revision)?;
+        self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
+        Ok(())
     }
     pub fn redo(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
         let editor = self
@@ -698,7 +718,11 @@ impl CaptureRuntime {
                 actual: revision,
             });
         }
-        editor.redo()
+        editor.redo()?;
+        let next_revision = editor.revision();
+        self.rebuild_composite(next_revision)?;
+        self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
+        Ok(())
     }
     pub fn submit_png(&mut self, revision: Revision) -> Result<Vec<u8>, fb_image::SubmitError> {
         let editor = self
@@ -1656,6 +1680,30 @@ mod tests {
             PixelExtent::new(10, 10)
         );
         assert!(editor.revision() > before);
+    }
+
+    #[test]
+    fn editor_preview_rebuilds_owned_composite_after_occlusion_and_history() {
+        let mut capture = CaptureRuntime::default();
+        capture.capture(Revision::new(7)).unwrap();
+        let first = capture.editor().unwrap().revision();
+        capture
+            .add_occlusion(first, RectPx::new(1, 1, 4, 4), MaskColor::new(0, 0, 0))
+            .unwrap();
+        let after_occlusion = capture.editor().unwrap().revision();
+        assert!(
+            capture
+                .last_composite()
+                .is_some_and(|composite| !composite.rgba8().is_empty())
+        );
+        capture.undo(after_occlusion).unwrap();
+        let after_undo = capture.editor().unwrap().revision();
+        assert!(after_undo > after_occlusion);
+        assert!(
+            capture
+                .last_composite()
+                .is_some_and(|composite| !composite.rgba8().is_empty())
+        );
     }
 
     #[test]
