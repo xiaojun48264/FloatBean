@@ -460,6 +460,33 @@ impl CaptureRuntime {
         Ok(png)
     }
 
+    pub fn export_file(
+        &mut self,
+        revision: Revision,
+        requested: impl AsRef<std::path::Path>,
+    ) -> Result<std::path::PathBuf, fb_image::SubmitError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::SubmitError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::SubmitError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::SubmitError::Cancelled)?;
+        let protocol = self
+            .submit
+            .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
+        protocol.set_current_revision(revision);
+        let output = protocol.export_file(&crop, requested)?;
+        self.complete_editor();
+        Ok(output)
+    }
+
     pub fn copy_to_clipboard(&mut self, revision: Revision) -> Result<(), fb_image::SubmitError> {
         let editor = self
             .last_editor
