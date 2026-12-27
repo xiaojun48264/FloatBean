@@ -2,6 +2,9 @@
 
 use fb_core::api_version;
 
+mod capture;
+pub use capture::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelExtent {
     pub width: u32,
