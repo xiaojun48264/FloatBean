@@ -15,7 +15,7 @@ use fb_core::{
 use fb_image::{
     AnnotationKind, CaptureCoordinator, CaptureError, CaptureIntent, Composite, CompositeRequest,
     DesktopFrame, DisplayOutput, DisplayTopology, EditorSession, FrameSource, FrameStatus,
-    HideReceipt, MaskColor, OverlayController, PixelExtent, SurfaceId,
+    HideReceipt, MaskColor, OverlayController, PhysicalTarget, PixelExtent, SurfaceId,
 };
 use fb_language::{
     Language as ProcessLanguage, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskRequest,
@@ -136,6 +136,15 @@ pub struct RuntimeCaptureReceipt {
     pub capture_id: CaptureId,
     pub revision: Revision,
     pub extent: PixelExtent,
+}
+
+/// Identifies which capture boundary is active. A memory adapter is explicit so a production
+/// startup failure cannot be mistaken for a real DXGI frame source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureBackendStatus {
+    OfflineMemory,
+    WindowsDxgi,
+    WindowsFallback(fb_win::CaptureInitError),
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +289,9 @@ pub struct CaptureRuntime {
     topology: DisplayTopology,
     overlays: MemoryCaptureOverlays,
     frames: RuntimeCaptureFrames,
+    backend_status: CaptureBackendStatus,
+    last_target: Option<PhysicalTarget>,
+    last_snapshot: Option<Snapshot>,
     next_capture: u64,
     last_receipt: Option<RuntimeCaptureReceipt>,
     last_editor: Option<EditorSession>,
@@ -366,6 +378,9 @@ impl Default for CaptureRuntime {
             ),
             overlays: MemoryCaptureOverlays::default(),
             frames: RuntimeCaptureFrames::default(),
+            backend_status: CaptureBackendStatus::OfflineMemory,
+            last_target: None,
+            last_snapshot: None,
             next_capture: 1,
             last_receipt: None,
             last_editor: None,
@@ -391,6 +406,7 @@ impl CaptureRuntime {
         let mut runtime = Self::default();
         runtime.topology = native.topology(1);
         runtime.frames = RuntimeCaptureFrames::Windows(native);
+        runtime.backend_status = CaptureBackendStatus::WindowsDxgi;
         Ok(runtime)
     }
 
@@ -404,6 +420,15 @@ impl CaptureRuntime {
 
     pub fn capture_active(&self) -> bool {
         self.active_capture.is_some()
+    }
+    pub const fn backend_status(&self) -> CaptureBackendStatus {
+        self.backend_status
+    }
+    pub const fn last_target(&self) -> Option<PhysicalTarget> {
+        self.last_target
+    }
+    pub fn last_snapshot(&self) -> Option<&Snapshot> {
+        self.last_snapshot.as_ref()
     }
     pub fn stale_translation_revision(&self) -> Option<Revision> {
         self.stale_translation_revision
@@ -464,6 +489,31 @@ impl CaptureRuntime {
             self.last_composite = None;
             self.submit = Some(fb_image::SubmissionProtocol::new(editor.revision()));
         })
+    }
+
+    pub fn select(&mut self, revision: Revision, rect: RectPx) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_mut()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        editor.select_crop(rect)?;
+        let next_revision = editor.revision();
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::EditError::Cancelled)?;
+        let composite = CompositeRequest::new(crop, next_revision)
+            .map_err(|_| fb_image::EditError::Cancelled)?
+            .render()
+            .map_err(|_| fb_image::EditError::Cancelled)?;
+        self.last_composite = Some(composite);
+        self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
+        Ok(())
     }
     pub fn undo(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
         let editor = self
@@ -594,28 +644,69 @@ impl CaptureRuntime {
         }
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
-        let snapshot = Snapshot::at(self.clock.now(), "memory-display".to_owned(), Vec::new());
-        let output = self.topology.outputs.first().map_or(1, |output| output.id);
-        let intent = CaptureIntent::new(capture_id, output, RectPx::new(32, 24, 160, 96), snapshot);
+        let output = self
+            .topology
+            .outputs
+            .first()
+            .copied()
+            .ok_or(CaptureError::DisplayUnavailable)?;
+        let dpi = u32::from(output.dpi_percent.max(1));
+        let logical_width = (u64::from(output.bounds_px.width) * 100 / u64::from(dpi))
+            .try_into()
+            .unwrap_or(output.bounds_px.width);
+        let logical_height = (u64::from(output.bounds_px.height) * 100 / u64::from(dpi))
+            .try_into()
+            .unwrap_or(output.bounds_px.height);
+        let crop_width = (logical_width / 4).max(1);
+        let crop_height = (logical_height / 5).max(1);
+        let logical_rect = RectPx::new(
+            logical_width.saturating_sub(crop_width) as i32 / 2,
+            logical_height.saturating_sub(crop_height) as i32 / 2,
+            crop_width,
+            crop_height,
+        );
+        let snapshot = Snapshot::at(
+            self.clock.now(),
+            format!("display-{}", output.id),
+            Vec::new(),
+        );
+        let intent = CaptureIntent::new(capture_id, output.id, logical_rect, snapshot);
         let secure = {
             let mut coordinator =
                 CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
             coordinator.capture(self.topology.clone(), intent)?
         };
-        self.active_capture = Some(capture_id);
-        self.active_hidden = secure.hidden().to_vec();
-        let frame = secure.frame();
+        let hidden = secure.hidden().to_vec();
+        let target = secure.target();
+        let snapshot = secure.snapshot().clone();
+        let frame = secure.frame().clone();
         let extent = PixelExtent::new(frame.width, frame.height);
         let crop_rect = RectPx::new(0, 0, frame.width, frame.height);
-        let editor = EditorSession::new(extent, frame.rgba8.clone(), crop_rect, revision)
-            .map_err(|_| CaptureError::CaptureUnavailable)?;
-        let crop = editor
-            .masked_crop()
-            .map_err(|_| CaptureError::CaptureUnavailable)?;
-        let composite = CompositeRequest::new(crop, revision)
-            .map_err(|_| CaptureError::CaptureUnavailable)?
-            .render()
-            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let prepared = (|| {
+            let editor = EditorSession::new(extent, frame.rgba8, crop_rect, revision)
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+            let crop = editor
+                .masked_crop()
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+            let composite = CompositeRequest::new(crop, revision)
+                .map_err(|_| CaptureError::CaptureUnavailable)?
+                .render()
+                .map_err(|_| CaptureError::CaptureUnavailable)?;
+            Ok::<_, CaptureError>((editor, composite))
+        })();
+        let (editor, composite) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                for surface in hidden {
+                    let _ = self.overlays.restore(surface, capture_id);
+                }
+                return Err(error);
+            }
+        };
+        self.active_capture = Some(capture_id);
+        self.active_hidden = secure.hidden().to_vec();
+        self.last_target = Some(target);
+        self.last_snapshot = Some(snapshot);
         let receipt = RuntimeCaptureReceipt {
             capture_id,
             revision,
@@ -861,12 +952,29 @@ impl Runtime {
 
 /// Construct process state without reading a selection. Reading starts only after a shortcut.
 pub fn startup() -> Runtime {
+    let capture = {
+        #[cfg(all(windows, not(test)))]
+        {
+            match CaptureRuntime::with_windows_capture() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let mut runtime = CaptureRuntime::default();
+                    runtime.backend_status = CaptureBackendStatus::WindowsFallback(error);
+                    runtime
+                }
+            }
+        }
+        #[cfg(any(not(windows), test))]
+        {
+            CaptureRuntime::default()
+        }
+    };
     Runtime {
         identity: CoreIdentity::current(),
         protocol_version: fb_wire::PROTOCOL_VERSION,
         selection: SelectionRuntime::new(WindowsSelectionAutomation::default()),
         language: RuntimeLanguageBridge::default(),
-        capture: CaptureRuntime::default(),
+        capture,
         capture_translation_ticket: None,
     }
 }
@@ -1120,7 +1228,11 @@ fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> Strin
             if rect.width == 0 || rect.height == 0 {
                 "选区为空".to_owned()
             } else {
-                format!("已选择 {}×{} 像素区域", rect.width, rect.height)
+                match runtime.capture.select(revision, rect) {
+                    Ok(()) => format!("已选择 {}×{} 像素区域", rect.width, rect.height),
+                    Err(fb_image::EditError::StaleRevision { .. }) => "编辑器版本已过期".to_owned(),
+                    Err(error) => format!("选区失败：{error:?}"),
+                }
             }
         }
         EditorCommand::ApplyAnnotation { tool, rect } => {
@@ -1248,6 +1360,34 @@ mod tests {
         capture.cancel_editor();
         assert!(!capture.capture_active());
         assert!(capture.editor().is_none());
+    }
+
+    #[test]
+    fn capture_runtime_reports_explicit_offline_backend_and_trigger_snapshot() {
+        let mut capture = CaptureRuntime::default();
+        assert_eq!(
+            capture.backend_status(),
+            CaptureBackendStatus::OfflineMemory
+        );
+        capture.capture(Revision::new(7)).unwrap();
+        assert_eq!(capture.last_snapshot().unwrap().local_label(), "display-1");
+        assert_eq!(capture.last_target().unwrap().output, 1);
+    }
+
+    #[test]
+    fn select_command_changes_editor_crop_and_revision() {
+        let mut capture = CaptureRuntime::default();
+        capture.capture(Revision::new(7)).unwrap();
+        let before = capture.editor().unwrap().revision();
+        capture
+            .select(before, RectPx::new(1, 1, 10, 10))
+            .expect("selection should update the owned editor session");
+        let editor = capture.editor().unwrap();
+        assert_eq!(
+            editor.masked_crop().unwrap().extent(),
+            PixelExtent::new(10, 10)
+        );
+        assert!(editor.revision() > before);
     }
 
     #[test]

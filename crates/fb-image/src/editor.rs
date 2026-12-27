@@ -320,6 +320,22 @@ impl EditorSession {
         self.language_result.as_ref()
     }
 
+    /// Replace the current crop with a selection from the owned crop pixels. The previous
+    /// source is discarded and the revision advances, so in-flight OCR and export results
+    /// cannot be applied to the newly selected pixels.
+    pub fn select_crop(&mut self, selection: RectPx) -> Result<(), EditError> {
+        self.ensure_active()?;
+        let crop = self.masked_crop()?;
+        let selected = EditorSession::new(
+            crop.extent(),
+            crop.rgba8().to_vec(),
+            selection,
+            self.revision.next(),
+        )?;
+        *self = selected;
+        Ok(())
+    }
+
     /// Produce only the selected crop. Occlusion pixels are replaced with an opaque
     /// colour before the buffer leaves the editor, so transparency cannot reveal the source.
     pub fn masked_crop(&self) -> Result<MaskedCrop, EditError> {

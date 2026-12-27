@@ -17,6 +17,21 @@ fn session() -> EditorSession {
 }
 
 #[test]
+fn selecting_a_crop_replaces_the_active_pixels_and_bumps_revision() {
+    let mut editor = session();
+    let before = editor.revision();
+    editor
+        .select_crop(RectPx::new(1, 1, 1, 1))
+        .expect("selection should be applied to the owned pixels");
+    assert_eq!(editor.crop(), RectPx::new(1, 1, 1, 1));
+    assert_eq!(
+        editor.masked_crop().unwrap().extent(),
+        PixelExtent::new(1, 1)
+    );
+    assert!(editor.revision() > before);
+}
+
+#[test]
 fn occlusion_is_flat_opaque_and_masked_crop_is_compact() {
     let mut editor = session();
     let revision = editor.revision();
