@@ -5,8 +5,8 @@
 //! UI boundary.
 
 use rune::{
-    App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    Tx, col, text,
+    App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, OverlaySpec, Tray, TrayEvent, TrayIcon,
+    TrayItem, TraySpec, Tx, col, text,
 };
 use std::sync::{
     Arc,
@@ -15,7 +15,12 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use crate::{EscapeOutcome, ShellAction, ShellState, ShortcutAction, ShortcutBindings};
+use fb_core::{IslandPlacement, RectPx};
+
+use crate::{
+    EscapeOutcome, IslandOverlayState, RuneIslandSurface, ShellAction, ShellState, ShortcutAction,
+    ShortcutBindings, island_overlay_view,
+};
 
 const MAX_PENDING_ACTIONS: usize = 2;
 
@@ -36,6 +41,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     status: String,
     ticks: u64,
     shell: ShellState,
+    island: Option<RuneIslandSurface>,
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
@@ -46,7 +52,19 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
+            island: None,
         }
+    }
+
+    /// Attach the single Rune island surface created by the desktop host.
+    pub fn attach_island(&mut self, surface: RuneIslandSurface) {
+        self.island = Some(surface);
+    }
+
+    pub fn island_visible(&self) -> bool {
+        self.island
+            .as_ref()
+            .is_some_and(RuneIslandSurface::is_visible)
     }
 
     pub fn enqueue(&mut self, action: ShellAction) -> bool {
@@ -77,6 +95,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     fn drain_commands(&mut self) -> bool {
         let mut changed = false;
         while let Some(action) = self.pending.pop_front() {
+            if action == ShellAction::ToggleIsland {
+                if let Some(island) = self.island.as_mut() {
+                    island.toggle();
+                }
+            }
             self.status = self.handler.dispatch(action);
             changed = true;
         }
@@ -272,14 +295,24 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         .get(ShortcutAction::TranslateSelection)
         .expect("default selection shortcut")
         .to_string();
-    let app = App::new(spec)
+    let mut app = App::new(spec)
         .with_state(DesktopAppState::new(handler))
         .keep_running()
         .global_shortcut(toggle_island.as_str(), on_toggle::<H>)
         .global_shortcut(capture_region.as_str(), on_capture::<H>)
         .global_shortcut(capture_translation.as_str(), on_capture_translation::<H>)
         .global_shortcut(translate_selection.as_str(), on_translate_selection::<H>);
+    let island_handle = app.overlay(
+        OverlaySpec::new("floatbean-island", (460.0, 92.0), island_overlay_view).interactive(true),
+        IslandOverlayState::default(),
+    );
     let handle = app.handle();
+    handle.update(move |state, _| {
+        state.attach_island(RuneIslandSurface::new(
+            island_handle,
+            IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
+        ));
+    });
     let wake_handle = handle.clone();
     handle.update(move |state, _| {
         state.set_waker(Arc::new(move || wake_handle.wake()));
@@ -402,5 +435,22 @@ mod tests {
         assert!(state.enqueue(ShellAction::CaptureRegion));
         assert!(!state.enqueue(ShellAction::CaptureTranslation));
         assert_eq!(state.status(), "操作繁忙，请稍后再试");
+    }
+
+    #[test]
+    fn toggle_action_drives_the_attached_rune_island_surface() {
+        let (_, handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.attach_island(RuneIslandSurface::new(
+            handle,
+            IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
+        ));
+
+        assert!(state.enqueue(ShellAction::ToggleIsland));
+        assert!(state.drain_commands());
+        assert!(state.island_visible());
+        assert!(state.enqueue(ShellAction::ToggleIsland));
+        assert!(state.drain_commands());
+        assert!(!state.island_visible());
     }
 }
