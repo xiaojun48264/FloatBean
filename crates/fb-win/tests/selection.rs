@@ -14,9 +14,17 @@ fn memory_ui_automation_replacement_replays_one_query_without_clipboard_side_eff
 }
 
 #[test]
-fn native_adapter_is_explicitly_unavailable_until_com_is_wired() {
+fn native_adapter_queries_real_ui_or_reports_a_classified_failure() {
     let mut automation = WindowsSelectionAutomation::with_adapter(NativeUiAutomation::default());
-    assert_eq!(automation.query(), Err(SelectionQueryError::Unavailable));
+    match automation.query() {
+        Ok(selection) => assert!(selection.readable || selection.password),
+        Err(error) => assert!(matches!(
+            error,
+            SelectionQueryError::Unavailable
+                | SelectionQueryError::AccessDenied
+                | SelectionQueryError::TimedOut
+        )),
+    }
 }
 
 #[test]

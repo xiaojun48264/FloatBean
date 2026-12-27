@@ -3,11 +3,21 @@ use fb_language::{
     LanguageTaskRequest, LanguageTaskResponse, ProcessRestart, TaskEvent, TaskStage,
 };
 
-#[derive(Default)]
 struct FakeProcess {
     submitted: Vec<LanguageTaskRequest>,
     cancelled: Vec<fb_language::LanguageTicket>,
     fail_cancel: bool,
+    cancel_disposition: CancelDisposition,
+}
+impl Default for FakeProcess {
+    fn default() -> Self {
+        Self {
+            submitted: Vec::new(),
+            cancelled: Vec::new(),
+            fail_cancel: false,
+            cancel_disposition: CancelDisposition::AwaitingAck,
+        }
+    }
 }
 impl LanguageTaskProcess for FakeProcess {
     fn submit(&mut self, request: &LanguageTaskRequest) -> Result<(), LanguageTaskFailure> {
@@ -22,7 +32,7 @@ impl LanguageTaskProcess for FakeProcess {
         if self.fail_cancel {
             return Err(LanguageTaskFailure::ProcessUnavailable);
         }
-        Ok(CancelDisposition::AwaitingAck)
+        Ok(self.cancel_disposition)
     }
 }
 
@@ -158,7 +168,13 @@ fn accepted_result_dispatches_the_next_waiting_task() {
 
 #[test]
 fn same_source_update_purges_queued_old_revision_before_dispatch() {
-    let mut manager = LanguageTaskCoordinator::new(FakeProcess::default(), 1);
+    let mut manager = LanguageTaskCoordinator::new(
+        FakeProcess {
+            cancel_disposition: CancelDisposition::Acknowledged,
+            ..FakeProcess::default()
+        },
+        1,
+    );
     let running = request(1, 1, 7);
     let old_waiting = request(2, 1, 7);
     let other = request(3, 1, 8);
@@ -167,8 +183,7 @@ fn same_source_update_purges_queued_old_revision_before_dispatch() {
     manager.submit(old_waiting).unwrap();
     manager.submit(other.clone()).unwrap();
     manager.submit(update.clone()).unwrap();
-    assert_eq!(manager.waiting_len(), 2);
-    manager.cancel_ack(running.ticket()).unwrap();
+    assert_eq!(manager.waiting_len(), 1);
     assert_eq!(manager.current_ticket(), Some(other.ticket()));
     assert_eq!(manager.retryable(update.ticket()), None);
 }
