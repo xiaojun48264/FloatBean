@@ -4,7 +4,7 @@
 
 | 项目 | 状态 | 证据 |
 | --- | --- | --- |
-| 英译中、中译英固定语料 | 通过 | `fb-language/tests/translation.rs`，双向各 100 条质量门 |
+| 英译中、中译英固定语料 | 失败（质量门阻断） | [离线翻译报告](FloatBean-Offline-Translation.md)：英译中 14/100、关键项 1/20；中译英 22/100、关键项 3/20，均未达到整体 95% 与关键项 20/20 的门槛。结果卡和翻译入口继续降级 |
 | 划词受保护输入与空选区 | 通过 | `fb-core/tests/selection.rs`、Windows UIA worker 流程 |
 | 任务取消、迟到回包和重启票据 | 通过 | `fb-language/tests/tasks.rs` 11 项队列与离线桥测试 |
 | 出站请求和诊断脱敏 | 通过 | TranslationService `network_accessed == false` 与诊断测试 |
