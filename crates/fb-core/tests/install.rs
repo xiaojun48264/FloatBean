@@ -4,16 +4,21 @@ use fb_core::{
 };
 
 fn package(version: &str) -> (PackageManifest, Vec<ResourceMaterial>) {
-    let resource = ResourceDescriptor::new("language-en-zh", "r1", 12, "aabb");
+    let material = ResourceMaterial::from_bytes("language-en-zh", "r1", b"language-data".to_vec());
+    let resource = ResourceDescriptor::new(
+        material.name.clone(),
+        material.version.clone(),
+        material.size,
+        material.sha256.clone(),
+    );
     let manifest = PackageManifest::new(version, API_VERSION, vec![resource], "signed");
-    let material = ResourceMaterial::new("language-en-zh", 12, "AABB");
     (manifest, vec![material])
 }
 
 #[test]
 fn clean_install_validates_resources_and_keeps_settings() {
     let (manifest, resources) = package("1.0.0");
-    let mut lifecycle = InstallLifecycle::default();
+    let mut lifecycle = InstallLifecycle::with_trusted_signature("signed");
     lifecycle
         .clean_install(manifest.clone(), &resources, b"settings".to_vec())
         .unwrap();
@@ -24,20 +29,29 @@ fn clean_install_validates_resources_and_keeps_settings() {
 #[test]
 fn tampered_resource_blocks_install() {
     let (manifest, mut resources) = package("1.0.0");
-    resources[0].size = 11;
-    let mut lifecycle = InstallLifecycle::default();
+    resources[0].bytes[0] ^= 1;
+    let mut lifecycle = InstallLifecycle::with_trusted_signature("signed");
     assert_eq!(
         lifecycle.clean_install(manifest, &resources, Vec::new()),
-        Err(InstallError::ResourceSizeMismatch)
+        Err(InstallError::ResourceHashMismatch)
     );
     assert_eq!(lifecycle.active_manifest(), None);
+}
+
+#[test]
+fn resource_material_computes_sha256_from_bytes() {
+    let material = ResourceMaterial::from_bytes("sample", "r1", b"abc".to_vec());
+    assert_eq!(
+        material.sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }
 
 #[test]
 fn interrupted_upgrade_rolls_back_without_losing_active_settings() {
     let (active, resources) = package("1.0.0");
     let (candidate, candidate_resources) = package("1.1.0");
-    let mut lifecycle = InstallLifecycle::default();
+    let mut lifecycle = InstallLifecycle::with_trusted_signature("signed");
     lifecycle
         .clean_install(active.clone(), &resources, b"settings".to_vec())
         .unwrap();
@@ -54,7 +68,7 @@ fn interrupted_upgrade_rolls_back_without_losing_active_settings() {
 fn committed_upgrade_changes_version_and_uninstall_can_preserve_settings() {
     let (active, resources) = package("1.0.0");
     let (candidate, candidate_resources) = package("1.1.0");
-    let mut lifecycle = InstallLifecycle::default();
+    let mut lifecycle = InstallLifecycle::with_trusted_signature("signed");
     lifecycle
         .clean_install(active, &resources, b"settings".to_vec())
         .unwrap();

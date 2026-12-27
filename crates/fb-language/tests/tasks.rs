@@ -1,6 +1,7 @@
 use fb_language::{
     CancelDisposition, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskProcess,
-    LanguageTaskRequest, LanguageTaskResponse, ProcessRestart, TaskEvent, TaskStage,
+    LanguageTaskRequest, LanguageTaskResponse, OfflineLanguageTaskProcess, ProcessRestart,
+    TaskEvent, TaskStage,
 };
 
 struct FakeProcess {
@@ -224,4 +225,21 @@ fn failed_cancel_preserves_new_intent_and_restores_cancel_state() {
     );
     assert!(!manager.is_cancel_requested(old.ticket()));
     assert_eq!(manager.retryable(update.ticket()), Some(&update));
+}
+
+#[test]
+fn offline_process_bridge_produces_a_ticket_bound_response() {
+    let mut process = OfflineLanguageTaskProcess::default();
+    let ticket = fb_language::LanguageTicket::new(1, 7, 1, 1, "1.0.0");
+    let request = LanguageTaskRequest::new(
+        ticket.clone(),
+        "Hello",
+        fb_language::Language::English,
+        fb_language::Language::Chinese,
+    );
+    process.submit(&request).unwrap();
+    let response = process.take_response().unwrap();
+    assert_eq!(response.ticket, ticket);
+    assert_eq!(response.text, "你好");
+    assert_eq!(response.resource_version, "1.0.0");
 }

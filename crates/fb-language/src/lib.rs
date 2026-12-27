@@ -804,5 +804,6 @@ mod task;
 pub use task::{
     CancelDisposition, FocusPolicy, LanguageTaskCoordinator, LanguageTaskFailure,
     LanguageTaskProcess, LanguageTaskRequest, LanguageTaskResponse, LanguageTaskResult,
-    LanguageTicket, ProcessRestart, ResultTrayEntry, TaskEvent, TaskStage,
+    LanguageTicket, OfflineLanguageTaskProcess, ProcessRestart, ResultTrayEntry, TaskEvent,
+    TaskStage,
 };

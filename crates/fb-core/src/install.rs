@@ -58,16 +58,22 @@ impl PackageManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceMaterial {
     pub name: String,
+    pub version: String,
+    pub bytes: Vec<u8>,
     pub size: u64,
     pub sha256: String,
 }
 
 impl ResourceMaterial {
-    pub fn new(name: impl Into<String>, size: u64, sha256: impl Into<String>) -> Self {
+    pub fn from_bytes(name: impl Into<String>, version: impl Into<String>, bytes: Vec<u8>) -> Self {
+        let size = bytes.len() as u64;
+        let sha256 = sha256_hex(&bytes);
         Self {
             name: name.into(),
+            version: version.into(),
+            bytes,
             size,
-            sha256: sha256.into(),
+            sha256,
         }
     }
 }
@@ -77,6 +83,7 @@ pub enum InstallError {
     EmptyVersion,
     IncompatibleProtocol,
     MissingSignature,
+    SignatureMismatch,
     EmptyResources,
     DuplicateResource,
     ResourceMissing,
@@ -93,6 +100,7 @@ impl fmt::Display for InstallError {
             Self::EmptyVersion => "empty_version",
             Self::IncompatibleProtocol => "incompatible_protocol",
             Self::MissingSignature => "missing_signature",
+            Self::SignatureMismatch => "signature_mismatch",
             Self::EmptyResources => "empty_resources",
             Self::DuplicateResource => "duplicate_resource",
             Self::ResourceMissing => "resource_missing",
@@ -112,11 +120,14 @@ enum InstallState {
     Absent,
     Installed {
         manifest: PackageManifest,
+        resources: Vec<ResourceMaterial>,
         settings: Vec<u8>,
     },
     Staged {
         active: PackageManifest,
+        active_resources: Vec<ResourceMaterial>,
         candidate: PackageManifest,
+        candidate_resources: Vec<ResourceMaterial>,
         settings: Vec<u8>,
     },
 }
@@ -124,25 +135,40 @@ enum InstallState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallLifecycle {
     state: InstallState,
+    trusted_signature: String,
 }
 
 impl Default for InstallLifecycle {
     fn default() -> Self {
         Self {
             state: InstallState::Absent,
+            trusted_signature: String::new(),
         }
     }
 }
 
 impl InstallLifecycle {
+    pub fn with_trusted_signature(signature: impl Into<String>) -> Self {
+        Self {
+            state: InstallState::Absent,
+            trusted_signature: signature.into(),
+        }
+    }
     pub fn clean_install(
         &mut self,
         manifest: PackageManifest,
         resources: &[ResourceMaterial],
         settings: Vec<u8>,
     ) -> Result<(), InstallError> {
-        validate_manifest(&manifest, resources)?;
-        self.state = InstallState::Installed { manifest, settings };
+        validate_manifest(&manifest, resources, &self.trusted_signature)?;
+        if !matches!(self.state, InstallState::Absent) {
+            return Err(InstallError::NoActivePackage);
+        }
+        self.state = InstallState::Installed {
+            manifest,
+            resources: resources.to_vec(),
+            settings,
+        };
         Ok(())
     }
 
@@ -151,18 +177,24 @@ impl InstallLifecycle {
         candidate: PackageManifest,
         resources: &[ResourceMaterial],
     ) -> Result<(), InstallError> {
-        let (active, settings) = match &self.state {
-            InstallState::Installed { manifest, settings } => (manifest.clone(), settings.clone()),
+        let (active, active_resources, settings) = match &self.state {
+            InstallState::Installed {
+                manifest,
+                resources,
+                settings,
+            } => (manifest.clone(), resources.clone(), settings.clone()),
             InstallState::Staged { .. } => return Err(InstallError::UpgradeAlreadyStaged),
             InstallState::Absent => return Err(InstallError::NoActivePackage),
         };
-        validate_manifest(&candidate, resources)?;
+        validate_manifest(&candidate, resources, &self.trusted_signature)?;
         if candidate.protocol_version != active.protocol_version {
             return Err(InstallError::IncompatibleProtocol);
         }
         self.state = InstallState::Staged {
             active,
+            active_resources,
             candidate,
+            candidate_resources: resources.to_vec(),
             settings,
         };
         Ok(())
@@ -171,6 +203,7 @@ impl InstallLifecycle {
     pub fn commit_upgrade(&mut self) -> Result<(), InstallError> {
         let InstallState::Staged {
             candidate,
+            candidate_resources,
             settings,
             ..
         } = std::mem::replace(&mut self.state, InstallState::Absent)
@@ -179,6 +212,7 @@ impl InstallLifecycle {
         };
         self.state = InstallState::Installed {
             manifest: candidate,
+            resources: candidate_resources,
             settings,
         };
         Ok(())
@@ -186,13 +220,17 @@ impl InstallLifecycle {
 
     pub fn rollback_upgrade(&mut self) -> Result<(), InstallError> {
         let InstallState::Staged {
-            active, settings, ..
+            active,
+            active_resources,
+            settings,
+            ..
         } = std::mem::replace(&mut self.state, InstallState::Absent)
         else {
             return Err(InstallError::NoUpgradeStaged);
         };
         self.state = InstallState::Installed {
             manifest: active,
+            resources: active_resources,
             settings,
         };
         Ok(())
@@ -224,11 +262,22 @@ impl InstallLifecycle {
             _ => None,
         }
     }
+
+    pub fn active_resources(&self) -> Option<&[ResourceMaterial]> {
+        match &self.state {
+            InstallState::Installed { resources, .. } => Some(resources),
+            InstallState::Staged {
+                active_resources, ..
+            } => Some(active_resources),
+            InstallState::Absent => None,
+        }
+    }
 }
 
 fn validate_manifest(
     manifest: &PackageManifest,
     resources: &[ResourceMaterial],
+    trusted_signature: &str,
 ) -> Result<(), InstallError> {
     if manifest.app_version.trim().is_empty() {
         return Err(InstallError::EmptyVersion);
@@ -238,6 +287,9 @@ fn validate_manifest(
     }
     if manifest.signature.trim().is_empty() {
         return Err(InstallError::MissingSignature);
+    }
+    if trusted_signature.is_empty() || manifest.signature != trusted_signature {
+        return Err(InstallError::SignatureMismatch);
     }
     if manifest.resources.is_empty() {
         return Err(InstallError::EmptyResources);
@@ -256,9 +308,102 @@ fn validate_manifest(
         if actual.size != expected.size {
             return Err(InstallError::ResourceSizeMismatch);
         }
+        if actual.version != expected.version {
+            return Err(InstallError::ResourceHashMismatch);
+        }
         if !actual.sha256.eq_ignore_ascii_case(&expected.sha256) {
+            return Err(InstallError::ResourceHashMismatch);
+        }
+        if actual.bytes.len() as u64 != actual.size || sha256_hex(&actual.bytes) != actual.sha256 {
             return Err(InstallError::ResourceHashMismatch);
         }
     }
     Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const ROUND: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let padded_len = (bytes.len() + 9).div_ceil(64) * 64;
+    let mut padded = vec![0u8; padded_len];
+    padded[..bytes.len()].copy_from_slice(bytes);
+    padded[bytes.len()] = 0x80;
+    padded[padded_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
+    let mut hash = INITIAL;
+    for chunk in padded.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (index, word) in words[..16].iter_mut().enumerate() {
+            let start = index * 4;
+            *word = u32::from_be_bytes(chunk[start..start + 4].try_into().expect("word"));
+        }
+        for index in 16..64 {
+            let x = words[index - 15].rotate_right(7)
+                ^ words[index - 15].rotate_right(18)
+                ^ (words[index - 15] >> 3);
+            let y = words[index - 2].rotate_right(17)
+                ^ words[index - 2].rotate_right(19)
+                ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(x)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(y);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+        );
+        for index in 0..64 {
+            let sigma_e = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ ((!e) & g);
+            let temp_1 = h
+                .wrapping_add(sigma_e)
+                .wrapping_add(choice)
+                .wrapping_add(ROUND[index])
+                .wrapping_add(words[index]);
+            let sigma_a = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp_2 = sigma_a.wrapping_add(majority);
+            (h, g, f, e, d, c, b, a) = (
+                g,
+                f,
+                e,
+                d.wrapping_add(temp_1),
+                c,
+                b,
+                a,
+                temp_1.wrapping_add(temp_2),
+            );
+        }
+        for (value, addend) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *value = value.wrapping_add(addend);
+        }
+    }
+    let mut output = [0u8; 32];
+    for (index, word) in hash.into_iter().enumerate() {
+        output[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    output
 }

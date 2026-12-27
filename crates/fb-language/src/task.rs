@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
-use crate::Language;
+use crate::{DeterministicTranslator, Language, TranslationRequest, TranslationService};
 
 /// The ownership tuple carried by every language task. Resource versions are included so an
 /// answer from an older packaged model cannot be committed after a restart or upgrade.
@@ -139,6 +139,63 @@ impl fmt::Display for LanguageTaskFailure {
 pub trait LanguageTaskProcess {
     fn submit(&mut self, request: &LanguageTaskRequest) -> Result<(), LanguageTaskFailure>;
     fn cancel(&mut self, ticket: LanguageTicket) -> Result<CancelDisposition, LanguageTaskFailure>;
+}
+
+/// In-process offline bridge used by the desktop runtime and integration tests. The production
+/// child-process transport can implement the same trait while preserving ticket ownership.
+pub struct OfflineLanguageTaskProcess {
+    service: TranslationService<DeterministicTranslator>,
+    responses: VecDeque<LanguageTaskResponse>,
+}
+
+impl Default for OfflineLanguageTaskProcess {
+    fn default() -> Self {
+        Self {
+            service: TranslationService::offline_default(),
+            responses: VecDeque::new(),
+        }
+    }
+}
+
+impl OfflineLanguageTaskProcess {
+    pub fn take_response(&mut self) -> Option<LanguageTaskResponse> {
+        self.responses.pop_front()
+    }
+}
+
+impl LanguageTaskProcess for OfflineLanguageTaskProcess {
+    fn submit(&mut self, request: &LanguageTaskRequest) -> Result<(), LanguageTaskFailure> {
+        let translation = TranslationRequest::new(
+            request.ticket.epoch,
+            request.ticket.session,
+            request.ticket.revision,
+            request.ticket.job,
+            request.source,
+            request.target,
+            request.ticket.input_version,
+            request.text.clone(),
+        )
+        .with_resource_version(request.ticket.resource_version.clone());
+        let response = self
+            .service
+            .translate(translation)
+            .map_err(|error| match error {
+                crate::TranslationFailure::ResourceVersionMismatch => {
+                    LanguageTaskFailure::ResourceVersionMismatch
+                }
+                _ => LanguageTaskFailure::ProcessUnavailable,
+            })?;
+        self.responses.push_back(
+            LanguageTaskResponse::success(request.ticket.clone(), response.text)
+                .with_resource_version(response.resource_version),
+        );
+        Ok(())
+    }
+
+    fn cancel(&mut self, ticket: LanguageTicket) -> Result<CancelDisposition, LanguageTaskFailure> {
+        self.responses.retain(|response| response.ticket != ticket);
+        Ok(CancelDisposition::Acknowledged)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
