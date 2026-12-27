@@ -211,9 +211,11 @@ impl CompositeRequest {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return Err(ComposeError::PerformanceUnavailable);
         };
-        if !snapshot.series().iter().any(|series| {
-            series.metric() == metric && series.points().iter().any(|point| point.value().is_some())
-        }) {
+        if !snapshot
+            .series()
+            .iter()
+            .any(|series| series_has_sample_until(series, snapshot.end_time(), metric))
+        {
             return Err(ComposeError::NoSamplesForMetric(metric));
         }
         if !self.selected_metrics.contains(&metric) {
@@ -337,7 +339,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
             let found = snapshot
                 .series()
                 .iter()
-                .any(|s| s.metric() == *metric && s.points().iter().any(|p| p.value().is_some()));
+                .any(|s| series_has_sample_until(s, snapshot.end_time(), *metric));
             if !found {
                 return Err(ComposeError::NoSamplesForMetric(*metric));
             }
@@ -347,7 +349,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
                 .series()
                 .iter()
                 .filter(|s| metrics.contains(&s.metric()))
-                .cloned(),
+                .filter_map(|s| visible_series(s, snapshot.end_time())),
         );
         coverage = Some(selected_coverage(snapshot, &series));
         trigger_time = Some(snapshot.end_time());
@@ -525,6 +527,7 @@ fn draw_series(
         let values: Vec<_> = s
             .points()
             .iter()
+            .filter(|point| point.at() <= coverage.end)
             .filter_map(|point| point.value().map(|value| (point, value)))
             .collect();
         if values.is_empty() {
@@ -583,12 +586,45 @@ fn selected_coverage(
     let start = series
         .iter()
         .flat_map(|series| series.points().iter())
-        .filter(|point| point.value().is_some())
+        .filter(|point| point.at() <= snapshot.end_time() && point.value().is_some())
         .map(|point| point.at())
         .min();
     SnapshotCoverage {
         start,
         end: snapshot.end_time(),
+    }
+}
+
+fn series_has_sample_until(
+    series: &MetricSeriesSnapshot,
+    end_time: MonoTime,
+    metric: MetricKind,
+) -> bool {
+    series.metric() == metric
+        && series
+            .points()
+            .iter()
+            .any(|point| point.at() <= end_time && point.value().is_some())
+}
+
+fn visible_series(
+    series: &MetricSeriesSnapshot,
+    end_time: MonoTime,
+) -> Option<MetricSeriesSnapshot> {
+    let points = series
+        .points()
+        .iter()
+        .filter(|point| point.at() <= end_time)
+        .cloned()
+        .collect::<Vec<_>>();
+    if points.iter().any(|point| point.value().is_some()) {
+        Some(MetricSeriesSnapshot::new(
+            series.device(),
+            series.metric(),
+            points,
+        ))
+    } else {
+        None
     }
 }
 

@@ -34,6 +34,26 @@ fn snapshot() -> FrozenMetricsSnapshot {
     )
 }
 
+fn snapshot_with_future_sample() -> FrozenMetricsSnapshot {
+    let device = DeviceIdentity::new(DeviceKind::Memory, 1, DeviceGeneration::new(1));
+    FrozenMetricsSnapshot::new(
+        MonoTime::from_millis(2_000),
+        vec![MetricSeriesSnapshot::new(
+            device,
+            MetricKind::MemoryUsed,
+            vec![
+                MetricPoint::new(MonoTime::from_millis(1_000), Some(50.0), MetricUnit::Bytes),
+                MetricPoint::new(MonoTime::from_millis(2_000), Some(60.0), MetricUnit::Bytes),
+                MetricPoint::new(
+                    MonoTime::from_millis(2_001),
+                    Some(9_999.0),
+                    MetricUnit::Bytes,
+                ),
+            ],
+        )],
+    )
+}
+
 #[test]
 fn plain_composite_preserves_pixels_and_has_no_panel() {
     let base = crop();
@@ -57,7 +77,55 @@ fn selected_metric_adds_frozen_panel_and_excludes_future_data() {
     assert_eq!(image.extent().height, 2 + fb_image::COMPOSITE_PANEL_HEIGHT);
     assert_eq!(image.attached_metrics(), &[MetricKind::MemoryUsed]);
     assert!(image.coverage().unwrap().end.as_millis() == 2_000);
+    assert_eq!(image.coverage().unwrap().start.unwrap().as_millis(), 1_000);
     assert!(image.rgba8().len() > 32);
+}
+
+#[test]
+fn samples_after_trigger_are_excluded_from_coverage_and_pixels() {
+    let baseline = CompositeRequest::new(crop(), Revision::new(6))
+        .unwrap()
+        .with_performance(snapshot())
+        .with_metrics([MetricKind::MemoryUsed])
+        .unwrap()
+        .render()
+        .unwrap();
+    let with_future_sample = CompositeRequest::new(crop(), Revision::new(6))
+        .unwrap()
+        .with_performance(snapshot_with_future_sample())
+        .with_metrics([MetricKind::MemoryUsed])
+        .unwrap()
+        .render()
+        .unwrap();
+
+    assert_eq!(with_future_sample.coverage(), baseline.coverage());
+    assert_eq!(with_future_sample.rgba8(), baseline.rgba8());
+}
+
+#[test]
+fn metric_with_only_samples_after_trigger_is_not_selectable() {
+    let device = DeviceIdentity::new(DeviceKind::Memory, 1, DeviceGeneration::new(1));
+    let future_only = FrozenMetricsSnapshot::new(
+        MonoTime::from_millis(2_000),
+        vec![MetricSeriesSnapshot::new(
+            device,
+            MetricKind::MemoryUsed,
+            vec![MetricPoint::new(
+                MonoTime::from_millis(2_001),
+                Some(60.0),
+                MetricUnit::Bytes,
+            )],
+        )],
+    );
+    let err = CompositeRequest::new(crop(), Revision::new(6))
+        .unwrap()
+        .with_performance(future_only)
+        .with_metrics([MetricKind::MemoryUsed])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ComposeError::NoSamplesForMetric(MetricKind::MemoryUsed)
+    );
 }
 
 #[test]
