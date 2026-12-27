@@ -155,6 +155,12 @@ impl EditorSnapshot {
         queue.drain(..).collect()
     }
 
+    /// Enqueue a command from a host-owned input adapter. Rune controls use the private queue
+    /// helper, while native text/input adapters can feed the same event-thread seam explicitly.
+    pub fn queue_command(&self, command: EditorCommand) {
+        self.queue(command);
+    }
+
     fn queue(&self, command: EditorCommand) {
         self.command_queue
             .lock()

@@ -87,6 +87,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     shell: ShellState,
     island: Option<RuneIslandSurface>,
     editor: Option<RuneEditorSurface>,
+    pending_editor_submission: Option<EditorCommand>,
     visible: bool,
     show_callback: Option<DesktopWake>,
 }
@@ -101,6 +102,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             shell: ShellState::default(),
             island: None,
             editor: None,
+            pending_editor_submission: None,
             visible: true,
             show_callback: None,
         }
@@ -225,6 +227,18 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 editor.show();
             }
         }
+        let submission_succeeded = self.status == "PNG 已保存"
+            || self.status.starts_with("已复制 PNG")
+            || self.status.starts_with("贴图已创建");
+        if submission_succeeded && self.pending_editor_submission.is_some() {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.hide();
+            }
+            self.shell.blur();
+            self.pending_editor_submission = None;
+        } else if self.status.contains("失败") {
+            self.pending_editor_submission = None;
+        }
     }
 
     fn drain_editor_commands(&mut self) -> bool {
@@ -235,6 +249,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             .unwrap_or_default();
         let mut changed = false;
         for command in commands {
+            let pending_command = command.clone();
             let should_hide = matches!(
                 command,
                 EditorCommand::Cancel
@@ -249,6 +264,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     editor.hide();
                 }
                 self.shell.blur();
+            } else if should_hide && self.status.starts_with("正在更新") {
+                // The worker has accepted the operation but has not committed the external
+                // side effect. Keep the editor visible until a success status arrives.
+                self.pending_editor_submission = Some(pending_command);
             }
             changed = true;
         }
@@ -756,6 +775,60 @@ mod tests {
         assert!(!state.editor_visible());
         assert!(state.is_visible());
         assert_eq!(state.handler.editor_commands, [EditorCommand::Cancel]);
+    }
+
+    #[test]
+    fn terminal_submission_stays_visible_until_worker_success() {
+        #[derive(Default)]
+        struct SubmitHandler {
+            next_status: Option<String>,
+        }
+        impl DesktopCommandHandler for SubmitHandler {
+            fn dispatch(&mut self, _action: ShellAction) -> String {
+                String::new()
+            }
+            fn poll(&mut self) -> Option<String> {
+                self.next_status.take()
+            }
+            fn dispatch_editor(&mut self, _command: EditorCommand) -> DesktopDispatch {
+                DesktopDispatch {
+                    status: "正在更新截图编辑器".to_owned(),
+                    committed: false,
+                }
+            }
+        }
+
+        let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+        let mut state = DesktopAppState::new(SubmitHandler::default());
+        state.attach_editor(RuneEditorSurface::new(
+            handle,
+            EditorSnapshot::new(640, 480, fb_core::Revision::new(2)),
+        ));
+        state.show_editor();
+        state
+            .editor
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .queue_command(EditorCommand::SubmitPng);
+        state.drain_commands();
+        assert!(state.editor_visible());
+
+        state.handler.next_status = Some("PNG 保存失败：Io(\"denied\")".to_owned());
+        state.drain_commands();
+        assert!(state.editor_visible());
+
+        state.show_editor();
+        state
+            .editor
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .queue_command(EditorCommand::SubmitPng);
+        state.drain_commands();
+        state.handler.next_status = Some("PNG 已保存".to_owned());
+        state.drain_commands();
+        assert!(!state.editor_visible());
     }
 
     #[test]
