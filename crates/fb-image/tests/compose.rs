@@ -111,3 +111,67 @@ fn stale_base_revision_is_rejected() {
         Err(ComposeError::StaleRevision { .. })
     ));
 }
+
+#[test]
+fn committed_annotations_are_flattened_into_composite_pixels() {
+    let mut editor = EditorSession::new(
+        PixelExtent::new(12, 8),
+        vec![40; 12 * 8 * 4],
+        fb_core::RectPx::new(0, 0, 12, 8),
+        Revision::new(1),
+    )
+    .unwrap();
+    editor
+        .add_annotation(
+            fb_image::AnnotationKind::Rectangle,
+            fb_core::RectPx::new(1, 1, 6, 4),
+        )
+        .unwrap();
+    editor
+        .add_annotation(
+            fb_image::AnnotationKind::Text("OK".to_string()),
+            fb_core::RectPx::new(2, 2, 8, 5),
+        )
+        .unwrap();
+    let base = editor.masked_crop().unwrap();
+    let revision = editor.revision();
+    let image = CompositeRequest::new(base.clone(), revision)
+        .unwrap()
+        .render()
+        .unwrap();
+    assert_eq!(image.rendered_annotations(), 2);
+    assert!(
+        image
+            .rgba8()
+            .chunks_exact(4)
+            .zip(base.rgba8().chunks_exact(4))
+            .any(|(actual, original)| actual != original)
+    );
+}
+
+#[test]
+fn flattened_panel_contains_status_text_and_snapshot_metadata_pixels() {
+    let request = CompositeRequest::new(crop(), Revision::new(6))
+        .unwrap()
+        .with_performance(snapshot())
+        .with_metrics([MetricKind::MemoryUsed])
+        .unwrap()
+        .with_status(StatusEntry::new("CPU", "42%").unwrap())
+        .with_translation("译文")
+        .unwrap()
+        .with_island_summary("GPU 8%")
+        .unwrap();
+    let image = request.render().unwrap();
+    assert_eq!(image.trigger_time().unwrap().as_millis(), 2_000);
+    let panel = &image.rgba8()[16..];
+    assert!(
+        panel
+            .chunks_exact(4)
+            .any(|pixel| pixel == [210, 220, 235, 255])
+    );
+    assert!(
+        panel
+            .chunks_exact(4)
+            .any(|pixel| pixel == [130, 220, 160, 255])
+    );
+}

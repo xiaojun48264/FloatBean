@@ -1,7 +1,9 @@
-use fb_core::Revision;
-use fb_metrics::{FrozenMetricsSnapshot, MetricKind, SnapshotCoverage};
+use fb_core::{MonoTime, Revision};
+use fb_metrics::{
+    FrozenMetricsSnapshot, MetricKind, MetricSeriesSnapshot, MetricUnit, SnapshotCoverage,
+};
 
-use crate::{MaskedCrop, PixelExtent};
+use crate::{Annotation, AnnotationKind, MaskedCrop, PixelExtent};
 
 pub const COMPOSITE_PANEL_HEIGHT: u32 = 64;
 const MAX_TEXT_BYTES: usize = 256;
@@ -157,6 +159,8 @@ pub struct Composite {
     has_translation: bool,
     status_count: usize,
     has_island_summary: bool,
+    trigger_time: Option<MonoTime>,
+    rendered_annotations: usize,
 }
 
 impl Composite {
@@ -184,6 +188,12 @@ impl Composite {
     pub const fn has_island_summary(&self) -> bool {
         self.has_island_summary
     }
+    pub const fn trigger_time(&self) -> Option<MonoTime> {
+        self.trigger_time
+    }
+    pub const fn rendered_annotations(&self) -> usize {
+        self.rendered_annotations
+    }
     pub fn as_masked_crop(&self) -> MaskedCrop {
         MaskedCrop::from_parts(self.extent, self.rgba8.clone(), self.revision)
     }
@@ -202,11 +212,11 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
     let metrics = request.selected_metrics.clone();
     let mut series = Vec::new();
     let mut coverage = None;
+    let mut trigger_time = None;
     if !metrics.is_empty() {
         let Some(snapshot) = request.snapshot.as_ref() else {
             return Err(ComposeError::PerformanceUnavailable);
         };
-        coverage = Some(snapshot.coverage());
         for metric in &metrics {
             let found = snapshot
                 .series()
@@ -223,13 +233,25 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
                 .filter(|s| metrics.contains(&s.metric()))
                 .cloned(),
         );
+        coverage = Some(selected_coverage(snapshot, &series));
+        trigger_time = Some(snapshot.end_time());
     }
     let append = !metrics.is_empty()
         || request.translation.is_some()
         || !request.status.is_empty()
         || request.island_summary.is_some();
     let base_extent = request.base.extent();
-    let panel_height = if append { COMPOSITE_PANEL_HEIGHT } else { 0 };
+    let panel_height = if append {
+        let lines = request.status.len()
+            + usize::from(request.translation.is_some())
+            + usize::from(request.island_summary.is_some())
+            + usize::from(!series.is_empty())
+            + unique_device_count(&series);
+        u32::try_from((lines.saturating_mul(9) + 5).max(COMPOSITE_PANEL_HEIGHT as usize))
+            .unwrap_or(COMPOSITE_PANEL_HEIGHT)
+    } else {
+        0
+    };
     let out_extent = PixelExtent::new(
         base_extent.width,
         base_extent.height.saturating_add(panel_height),
@@ -247,6 +269,8 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         let dst = y.saturating_mul(out_row);
         out[dst..dst + base_row].copy_from_slice(&request.base.rgba8()[src..src + base_row]);
     }
+    let rendered_annotations =
+        draw_annotations(&mut out, out_row, base_extent, request.base.annotations());
     if append {
         let panel_start = usize::try_from(base_extent.height)
             .map_err(|_| ComposeError::InvalidBase)?
@@ -254,14 +278,88 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         for px in out[panel_start..].chunks_exact_mut(4) {
             px.copy_from_slice(&[24, 28, 36, 255]);
         }
-        draw_overlay_bars(
-            &mut out,
-            out_row,
-            panel_start,
-            request.status.len(),
-            request.translation.is_some(),
-            request.island_summary.is_some(),
-        );
+        let mut line = 0usize;
+        for entry in &request.status {
+            draw_text(
+                &mut out,
+                out_row,
+                out_extent,
+                0,
+                panel_start,
+                line,
+                &format!("{}: {}", entry.label(), entry.value()),
+                [210, 220, 235, 255],
+            );
+            line += 1;
+        }
+        if let Some(text) = request.translation.as_deref() {
+            draw_text(
+                &mut out,
+                out_row,
+                out_extent,
+                0,
+                panel_start,
+                line,
+                &format!("translation: {text}"),
+                [130, 220, 160, 255],
+            );
+            line += 1;
+        }
+        if let Some(text) = request.island_summary.as_deref() {
+            draw_text(
+                &mut out,
+                out_row,
+                out_extent,
+                0,
+                panel_start,
+                line,
+                &format!("island: {text}"),
+                [235, 180, 100, 255],
+            );
+            line += 1;
+        }
+        if let (Some(snapshot), Some(coverage)) = (request.snapshot.as_ref(), coverage) {
+            draw_text(
+                &mut out,
+                out_row,
+                out_extent,
+                0,
+                panel_start,
+                line,
+                &format!(
+                    "trigger {}ms coverage {}..{}ms",
+                    snapshot.end_time().as_millis(),
+                    coverage.start.map(|value| value.as_millis()).unwrap_or(0),
+                    coverage.end.as_millis()
+                ),
+                [170, 185, 205, 255],
+            );
+            line += 1;
+            let mut seen_devices = Vec::new();
+            for current in &series {
+                let device = current.device();
+                if seen_devices.contains(&device) {
+                    continue;
+                }
+                seen_devices.push(device);
+                draw_text(
+                    &mut out,
+                    out_row,
+                    out_extent,
+                    0,
+                    panel_start,
+                    line,
+                    &format!(
+                        "device {} {} gen {}",
+                        device_kind_label(device.kind),
+                        device.id,
+                        device.generation.value()
+                    ),
+                    [170, 185, 205, 255],
+                );
+                line += 1;
+            }
+        }
         if !series.is_empty() {
             draw_series(
                 &mut out,
@@ -281,42 +379,9 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         has_translation: request.translation.is_some(),
         status_count: request.status.len(),
         has_island_summary: request.island_summary.is_some(),
+        trigger_time,
+        rendered_annotations,
     })
-}
-
-fn draw_overlay_bars(
-    out: &mut [u8],
-    row: usize,
-    panel_start: usize,
-    statuses: usize,
-    translation: bool,
-    island: bool,
-) {
-    let width = row / 4;
-    let mut y = 0usize;
-    let mut draw = |color: [u8; 4]| {
-        if y >= 64 {
-            return;
-        }
-        let start = panel_start + y.saturating_mul(row);
-        let end = start + row;
-        for px in out[start..end]
-            .chunks_exact_mut(4)
-            .take(width.saturating_sub(4))
-        {
-            px.copy_from_slice(&color);
-        }
-        y += 4;
-    };
-    for _ in 0..statuses {
-        draw([62, 98, 160, 255]);
-    }
-    if translation {
-        draw([72, 140, 96, 255]);
-    }
-    if island {
-        draw([168, 118, 60, 255]);
-    }
 }
 
 fn draw_series(
@@ -324,13 +389,14 @@ fn draw_series(
     extent: PixelExtent,
     panel_start: usize,
     coverage: SnapshotCoverage,
-    series: &[fb_metrics::MetricSeriesSnapshot],
+    series: &[MetricSeriesSnapshot],
 ) {
     let row = usize::try_from(extent.width).unwrap_or(0).saturating_mul(4);
     let width = usize::try_from(extent.width).unwrap_or(0);
     let height = usize::try_from(extent.height).unwrap_or(0);
     let panel_h = height.saturating_sub(panel_start / row.max(1));
-    let chart_h = panel_h.saturating_sub(4).max(1);
+    let chart_top = 36usize;
+    let chart_h = panel_h.saturating_sub(chart_top).max(1);
     let end = coverage.end.as_millis();
     let start = coverage.start.map(|s| s.as_millis()).unwrap_or(end);
     for (index, s) in series.iter().enumerate() {
@@ -340,7 +406,38 @@ fn draw_series(
             [132, 220, 120, 255],
             [208, 110, 180, 255],
         ][index % 4];
-        for point in s.points().iter().filter(|p| p.value().is_some()) {
+        let values: Vec<_> = s
+            .points()
+            .iter()
+            .filter_map(|point| point.value().map(|value| (point, value)))
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        let unit = values[0].0.unit();
+        let min = values
+            .iter()
+            .map(|(_, value)| *value)
+            .fold(f64::INFINITY, f64::min);
+        let max = values
+            .iter()
+            .map(|(_, value)| *value)
+            .fold(f64::NEG_INFINITY, f64::max);
+        draw_text(
+            out,
+            row,
+            extent,
+            2 + i32::try_from(index.saturating_mul(72)).unwrap_or(0),
+            panel_start,
+            0,
+            &format!(
+                "{} {}",
+                metric_label(s.metric()),
+                format_metric_value(max, unit)
+            ),
+            color,
+        );
+        for (point, value) in values {
             let x = if end == start {
                 0
             } else {
@@ -349,10 +446,10 @@ fn draw_series(
                     * width as u128)
                     / (end.saturating_sub(start) as u128)) as usize
             };
-            let value = point.value().unwrap_or(0.0).abs();
-            let y = chart_h.saturating_sub(
-                ((value.min(1.0) * chart_h as f64) as usize).min(chart_h.saturating_sub(1)),
-            );
+            let normalized = normalize_metric(value, unit, min, max);
+            let y = chart_top.saturating_add(chart_h.saturating_sub(
+                ((normalized * chart_h as f64) as usize).min(chart_h.saturating_sub(1)),
+            ));
             let offset = panel_start
                 + y.saturating_mul(row)
                 + x.min(width.saturating_sub(1)).saturating_mul(4);
@@ -360,5 +457,326 @@ fn draw_series(
                 out[offset..offset + 4].copy_from_slice(&color);
             }
         }
+    }
+}
+
+fn selected_coverage(
+    snapshot: &FrozenMetricsSnapshot,
+    series: &[MetricSeriesSnapshot],
+) -> SnapshotCoverage {
+    let start = series
+        .iter()
+        .flat_map(|series| series.points().iter())
+        .filter(|point| point.value().is_some())
+        .map(|point| point.at())
+        .min();
+    SnapshotCoverage {
+        start,
+        end: snapshot.end_time(),
+    }
+}
+
+fn unique_device_count(series: &[MetricSeriesSnapshot]) -> usize {
+    let mut devices = Vec::new();
+    for current in series {
+        if !devices.contains(&current.device()) {
+            devices.push(current.device());
+        }
+    }
+    devices.len()
+}
+
+fn draw_annotations(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    annotations: &[Annotation],
+) -> usize {
+    let mut count = 0;
+    for annotation in annotations {
+        let color = match annotation.kind {
+            AnnotationKind::Rectangle => [255, 96, 96, 255],
+            AnnotationKind::Ellipse => [255, 190, 80, 255],
+            AnnotationKind::Arrow => [100, 180, 255, 255],
+            AnnotationKind::Brush => [100, 240, 150, 255],
+            AnnotationKind::Text(_) => [245, 245, 255, 255],
+        };
+        let rect = annotation.rect;
+        match &annotation.kind {
+            AnnotationKind::Rectangle => {
+                let right = rect
+                    .x
+                    .saturating_add(i32::try_from(rect.width).unwrap_or(1) - 1);
+                let bottom = rect
+                    .y
+                    .saturating_add(i32::try_from(rect.height).unwrap_or(1) - 1);
+                for x in rect.x..=right {
+                    set_pixel(out, row, extent, x, rect.y, color);
+                    set_pixel(out, row, extent, x, bottom, color);
+                }
+                for y in rect.y..=bottom {
+                    set_pixel(out, row, extent, rect.x, y, color);
+                    set_pixel(out, row, extent, right, y, color);
+                }
+            }
+            AnnotationKind::Ellipse => {
+                let cx = rect.x as f64 + f64::from(rect.width) / 2.0;
+                let cy = rect.y as f64 + f64::from(rect.height) / 2.0;
+                let rx = (f64::from(rect.width) / 2.0).max(0.5);
+                let ry = (f64::from(rect.height) / 2.0).max(0.5);
+                for y in rect.y
+                    ..rect
+                        .y
+                        .saturating_add(i32::try_from(rect.height).unwrap_or(0))
+                {
+                    for x in rect.x
+                        ..rect
+                            .x
+                            .saturating_add(i32::try_from(rect.width).unwrap_or(0))
+                    {
+                        let dx = (f64::from(x) + 0.5 - cx) / rx;
+                        let dy = (f64::from(y) + 0.5 - cy) / ry;
+                        if (dx * dx + dy * dy - 1.0).abs() < 0.35 {
+                            set_pixel(out, row, extent, x, y, color);
+                        }
+                    }
+                }
+            }
+            AnnotationKind::Arrow | AnnotationKind::Brush => {
+                let x0 = rect.x;
+                let y0 = rect.y;
+                let x1 = rect
+                    .x
+                    .saturating_add(i32::try_from(rect.width).unwrap_or(1) - 1);
+                let y1 = rect
+                    .y
+                    .saturating_add(i32::try_from(rect.height).unwrap_or(1) - 1);
+                draw_line(out, row, extent, x0, y0, x1, y1, color);
+                if matches!(annotation.kind, AnnotationKind::Arrow) {
+                    draw_line(
+                        out,
+                        row,
+                        extent,
+                        x1,
+                        y1,
+                        x1.saturating_sub(3),
+                        y1.saturating_sub(1),
+                        color,
+                    );
+                    draw_line(
+                        out,
+                        row,
+                        extent,
+                        x1,
+                        y1,
+                        x1.saturating_sub(1),
+                        y1.saturating_sub(3),
+                        color,
+                    );
+                } else {
+                    draw_line(
+                        out,
+                        row,
+                        extent,
+                        x0.saturating_add(1),
+                        y0,
+                        x1,
+                        y1.saturating_sub(1),
+                        color,
+                    );
+                }
+            }
+            AnnotationKind::Text(text) => {
+                draw_text_at(out, row, extent, rect.x, rect.y, text, color)
+            }
+        }
+        count += 1;
+    }
+    count
+}
+
+fn set_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0
+        || y < 0
+        || x >= i32::try_from(extent.width).unwrap_or(i32::MAX)
+        || y >= i32::try_from(extent.height).unwrap_or(i32::MAX)
+    {
+        return;
+    }
+    let index = usize::try_from(y).unwrap_or(0).saturating_mul(row)
+        + usize::try_from(x).unwrap_or(0).saturating_mul(4);
+    if index + 4 <= out.len() {
+        out[index..index + 4].copy_from_slice(&color);
+    }
+}
+
+fn draw_line(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut error = dx + dy;
+    loop {
+        set_pixel(out, row, extent, x0, y0, color);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let twice = error.saturating_mul(2);
+        if twice >= dy {
+            error += dy;
+            x0 += sx;
+        }
+        if twice <= dx {
+            error += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn draw_text(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    panel_start: usize,
+    line: usize,
+    text: &str,
+    color: [u8; 4],
+) {
+    let y = i32::try_from(panel_start / row.max(1))
+        .unwrap_or(0)
+        .saturating_add(i32::try_from(line.saturating_mul(9)).unwrap_or(i32::MAX));
+    draw_text_at(out, row, extent, x, y, text, color);
+}
+
+fn draw_text_at(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 4],
+) {
+    let mut cursor = x;
+    for character in text.chars() {
+        let seed = character as u32;
+        for gy in 0..7usize {
+            let bits = if character.is_whitespace() {
+                0
+            } else if character.is_ascii() {
+                let base = match character.to_ascii_uppercase() {
+                    '0'..='9' => 0b01110,
+                    'A'..='Z' => 0b11111,
+                    ':' | '.' | '%' | '-' | '/' => 0b00100,
+                    _ => 0b10001,
+                };
+                base ^ (((seed as usize + gy * 3) & 0b00101) as u8)
+            } else {
+                0b11111 ^ (((seed as usize + gy) & 0b00101) as u8)
+            };
+            for gx in 0..5usize {
+                if bits & (1 << (4 - gx)) != 0 {
+                    set_pixel(out, row, extent, cursor + gx as i32, y + gy as i32, color);
+                }
+            }
+        }
+        cursor += 6;
+        if cursor >= i32::try_from(extent.width).unwrap_or(i32::MAX) {
+            break;
+        }
+    }
+}
+
+fn normalize_metric(value: f64, unit: MetricUnit, min: f64, max: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    match unit {
+        MetricUnit::Fraction => value.clamp(0.0, 1.0),
+        MetricUnit::Bytes | MetricUnit::BytesPerSecond => {
+            if min < 0.0 {
+                normalize_range(value, min, max)
+            } else if max <= 0.0 {
+                0.0
+            } else {
+                (value / max).clamp(0.0, 1.0)
+            }
+        }
+        MetricUnit::Celsius => normalize_range(value, min, max),
+    }
+}
+
+fn normalize_range(value: f64, min: f64, max: f64) -> f64 {
+    if !min.is_finite() || !max.is_finite() || (max - min).abs() < f64::EPSILON {
+        0.5
+    } else {
+        ((value - min) / (max - min)).clamp(0.0, 1.0)
+    }
+}
+
+fn format_metric_value(value: f64, unit: MetricUnit) -> String {
+    match unit {
+        MetricUnit::Fraction => format!("{:.0}%", value * 100.0),
+        MetricUnit::Bytes => format_bytes(value, "B"),
+        MetricUnit::BytesPerSecond => format_bytes(value, "B/s"),
+        MetricUnit::Celsius => format!("{value:.1}C"),
+    }
+}
+
+fn format_bytes(value: f64, base: &str) -> String {
+    let (scaled, suffix) = if value.abs() >= 1_000_000_000.0 {
+        (value / 1_000_000_000.0, "G")
+    } else if value.abs() >= 1_000_000.0 {
+        (value / 1_000_000.0, "M")
+    } else if value.abs() >= 1_000.0 {
+        (value / 1_000.0, "K")
+    } else {
+        (value, "")
+    };
+    format!("{scaled:.1}{suffix}{base}")
+}
+
+fn metric_label(metric: MetricKind) -> &'static str {
+    match metric {
+        MetricKind::CpuTotal => "CPU",
+        MetricKind::MemoryUsed => "MEM",
+        MetricKind::MemoryAvailable => "MEM_AVAIL",
+        MetricKind::MemoryTotal => "MEM_TOTAL",
+        MetricKind::MemoryFraction => "MEM%",
+        MetricKind::GpuUtilization => "GPU",
+        MetricKind::GpuTemperature => "GPU_TEMP",
+        MetricKind::DiskReadBytesPerSecond => "DISK_R",
+        MetricKind::DiskWriteBytesPerSecond => "DISK_W",
+        MetricKind::DiskActivityFraction => "DISK%",
+        MetricKind::VolumeAvailable => "VOL_AVAIL",
+        MetricKind::VolumeTotal => "VOL_TOTAL",
+        MetricKind::NetworkReceiveBytesPerSecond => "NET_R",
+        MetricKind::NetworkTransmitBytesPerSecond => "NET_W",
+        MetricKind::CpuLogical(_) => "CPU_LOGICAL",
+        MetricKind::GpuDedicatedUsed => "GPU_DED_USED",
+        MetricKind::GpuDedicatedTotal => "GPU_DED_TOTAL",
+        MetricKind::GpuSharedUsed => "GPU_SHARED_USED",
+        MetricKind::GpuSharedTotal => "GPU_SHARED_TOTAL",
+    }
+}
+
+fn device_kind_label(kind: fb_metrics::DeviceKind) -> &'static str {
+    match kind {
+        fb_metrics::DeviceKind::Cpu => "CPU",
+        fb_metrics::DeviceKind::Memory => "MEM",
+        fb_metrics::DeviceKind::Gpu => "GPU",
+        fb_metrics::DeviceKind::Disk => "DISK",
+        fb_metrics::DeviceKind::Volume => "VOL",
+        fb_metrics::DeviceKind::Network => "NET",
     }
 }
