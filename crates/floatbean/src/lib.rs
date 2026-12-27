@@ -171,7 +171,9 @@ struct MemoryCaptureOverlays {
 impl Default for MemoryCaptureOverlays {
     fn default() -> Self {
         Self {
-            surfaces: vec![SurfaceId::new(1), SurfaceId::new(2)],
+            // Stable fallback ids cover the desktop shell, island, and editor overlays. A native
+            // host should replace this registry through `with_overlay_controller`.
+            surfaces: vec![SurfaceId::new(1), SurfaceId::new(2), SurfaceId::new(3)],
             hidden: std::collections::BTreeSet::new(),
         }
     }
