@@ -350,41 +350,16 @@ impl PreferencesStore {
     }
     pub fn load(&self) -> Result<LoadResult, SettingsError> {
         if !self.path.exists() {
-            return Ok(LoadResult {
-                preferences: Preferences::default(),
-                reset_fields: Vec::new(),
-                migrated: false,
-            });
+            return self.load_backup_or_default();
         }
         let text = fs::read_to_string(&self.path)?;
+        if !structurally_valid_document(&text) {
+            return self.load_backup_or_default();
+        }
         let schema =
             match json_u32(&text, "schemaVersion").or_else(|| json_u32(&text, "schema_version")) {
                 Some(schema) => schema,
-                None => {
-                    let backup = self.path.with_extension("bak");
-                    if backup.exists() {
-                        let backup_text = fs::read_to_string(backup)?;
-                        let schema = json_u32(&backup_text, "schemaVersion").ok_or_else(|| {
-                            SettingsError::Invalid("missing schemaVersion in backup".into())
-                        })?;
-                        if schema > CURRENT_SETTINGS_SCHEMA {
-                            return Err(SettingsError::UnsupportedSchema(schema));
-                        }
-                        let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
-                        preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
-                        reset_fields.push("preferences".into());
-                        return Ok(LoadResult {
-                            preferences,
-                            reset_fields,
-                            migrated: schema < CURRENT_SETTINGS_SCHEMA,
-                        });
-                    }
-                    return Ok(LoadResult {
-                        preferences: Preferences::default(),
-                        reset_fields: vec!["preferences".into()],
-                        migrated: false,
-                    });
-                }
+                None => return self.load_backup_or_default(),
             };
         if schema > CURRENT_SETTINGS_SCHEMA {
             return Err(SettingsError::UnsupportedSchema(schema));
@@ -401,6 +376,38 @@ impl PreferencesStore {
             preferences: p,
             reset_fields: reset,
             migrated,
+        })
+    }
+
+    fn load_backup_or_default(&self) -> Result<LoadResult, SettingsError> {
+        let backup = self.path.with_extension("bak");
+        if backup.exists() {
+            let backup_text = fs::read_to_string(&backup)?;
+            if structurally_valid_document(&backup_text) {
+                if let Some(schema) = json_u32(&backup_text, "schemaVersion")
+                    .or_else(|| json_u32(&backup_text, "schema_version"))
+                {
+                    if schema > CURRENT_SETTINGS_SCHEMA {
+                        return Err(SettingsError::UnsupportedSchema(schema));
+                    }
+                    let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
+                    preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
+                    if preferences.validate().is_err() {
+                        preferences = Preferences::default();
+                    }
+                    reset_fields.push("preferences".into());
+                    return Ok(LoadResult {
+                        preferences,
+                        reset_fields,
+                        migrated: schema < CURRENT_SETTINGS_SCHEMA,
+                    });
+                }
+            }
+        }
+        Ok(LoadResult {
+            preferences: Preferences::default(),
+            reset_fields: vec!["preferences".into()],
+            migrated: false,
         })
     }
     pub fn save(&self, preferences: &Preferences) -> Result<(), SettingsError> {
@@ -509,6 +516,45 @@ fn resource_string(v: OfflineResourceState) -> &'static str {
         OfflineResourceState::Downloading => "downloading",
         OfflineResourceState::Unavailable => "unavailable",
     }
+}
+
+fn structurally_valid_document(text: &str) -> bool {
+    let value = text.trim();
+    if !value.starts_with('{') || !value.ends_with('}') {
+        return false;
+    }
+    let mut stack = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in value.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(c),
+            '}' => {
+                if stack.pop() != Some('{') {
+                    return false;
+                }
+            }
+            ']' => {
+                if stack.pop() != Some('[') {
+                    return false;
+                }
+            }
+            c if c.is_control() && !c.is_ascii_whitespace() => return false,
+            _ => {}
+        }
+    }
+    !in_string && stack.is_empty()
 }
 
 fn json_raw(text: &str, key: &str) -> Option<String> {
@@ -799,8 +845,30 @@ impl DiagnosticLog {
     }
 }
 fn safe_token(v: &str) -> String {
-    v.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
-        .collect()
+    let value = v.trim();
+    if value.is_empty()
+        || value.len() > 64
+        || value
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        || (value.contains('.')
+            && !value
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())))
+        || looks_like_ipv4(value)
+    {
+        return "redacted".into();
+    }
+    value.to_owned()
+}
+
+fn looks_like_ipv4(value: &str) -> bool {
+    let parts = value.split('.').collect::<Vec<_>>();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.chars().all(|c| c.is_ascii_digit())
+                && part.parse::<u16>().is_ok_and(|number| number <= 255)
+        })
 }
