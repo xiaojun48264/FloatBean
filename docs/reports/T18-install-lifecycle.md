@@ -10,3 +10,5 @@
 | 卸载保留设置 | 通过 | `committed_upgrade_changes_version_and_uninstall_can_preserve_settings` |
 | Windows 安装器文件替换 | 受阻 | 当前环境未提供签名安装器和交互式 Windows 安装会话 |
 
+
+> 说明　离线 bundle 脚本中的 `signature` 只表示待注入的签名声明。当前仓库没有证书或 Windows Authenticode 会话，因此验证报告明确标记 `signature_status=declared-signature-unverified`，不能作为真实签名安装器证据。

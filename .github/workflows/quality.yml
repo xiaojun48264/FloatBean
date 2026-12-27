@@ -58,6 +58,19 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1 -ReportDirectory ./artifacts/build-gate
 
+      - name: Offline bundle contract
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-OfflineBundle.ps1
+
+      - name: Runtime and stability harness contracts
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Test-RuntimeHarness.ps1
+
+      - name: Aggregate release evidence
+        if: always()
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
+
       - name: Production Q6 build gate
         shell: pwsh
         run: |

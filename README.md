@@ -61,6 +61,10 @@ pwsh -NoProfile -File ./Test-BuildGate.ps1
 
 `Measure-Build.ps1` 会把冷构建、热构建、改动重编和工具链元数据写入独立目录。`Compare-Build.ps1` 先在首轮同时超过 20% 和 100 ms 时发出复测警告，只有连续两轮都超过双阈值并使用 `-FailOnSlowdown` 才返回非零状态。失败时仍保留 JSON 报告。
 
+离线安装包合同由 `scripts/New-OfflineBundle.ps1` 和 `scripts/Verify-OfflineBundle.ps1` 提供。它们复制资源、写入版本/协议/大小/SHA-256 清单并拒绝缺失、篡改、重复或额外文件。`signature` 字段是待注入的签名声明，验证结果保持 `signature_status=declared-signature-unverified`，因为本仓库没有证书签名会话。真实 Windows 安装器签名仍需单独提供。
+
+运行时性能使用 `scripts/Measure-RuntimePerformance.ps1`，输出启动 P95、失败数、私有工作集、工作集和句柄峰值以及原始样本。`scripts/Run-StabilityLoop.ps1` 支持指定迭代，省略时运行默认 8 小时循环。两者只保留运行主机的观测，不能把本地样本当作发布机实测。`scripts/Collect-ReleaseEvidence.ps1` 将 T18 至 T23 Markdown 表格汇总为机器可读 JSON，遇到阻断时默认返回非零码，`-AllowBlocked` 只用于保留待补证据的 CI 报告。
+
 构建样本使用同一份锁文件和工具链元数据，并记录受影响包、编译、链接、排队、测试和缓存恢复阶段。`Get-AffectedPackages.ps1` 可按变更路径计算反向依赖闭包。`Test-Architecture.ps1` 支持 `Core`、`UI`、`Windows`、`Language` 和 `Full` 范围。未显式传入 `-Workers` 时按构建机处理器数量选择并行度，样本元数据会固定实际值。
 
 ```powershell
