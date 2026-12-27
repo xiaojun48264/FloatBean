@@ -355,6 +355,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 } else {
                     handle.show();
                 }
+                handle.update(|state, _| {
+                    state.mark_visible();
+                    state.shell.open_editor();
+                });
             }
             TrayEvent::Menu(id) => match id.as_str() {
                 "toggle-island" => enqueue_tray_action(&handle, ShellAction::ToggleIsland),
@@ -367,7 +371,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 }
                 "show" => {
                     handle.show();
-                    handle.update(|state, _| state.mark_visible());
+                    handle.update(|state, _| {
+                        state.mark_visible();
+                        state.shell.open_editor();
+                    });
                 }
                 "exit" => handle.update(|_, tx| tx.quit()),
                 _ => {}
