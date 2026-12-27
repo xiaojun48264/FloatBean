@@ -88,7 +88,7 @@ Rust · Rune　|　架构评审稿 v1.0　|　2026 年 12 月 26 日
 | `fb-core` | 无 | 标识、命令、事件、状态转换、质量值和业务端口。纯 Rust，测试注入时间。 |
 | `fb-metrics` | `fb-core` | 设备代次、差分基线、60 秒历史、快照与统计。 |
 | `fb-image` | `fb-core` | 物理坐标、裁切、遮挡、合成和 PNG 编码。 |
-| `fb-win` | `fb-core`，Windows 目标额外使用 `windows` | Windows 设备、取景、UI Automation 选区读取、文件与剪贴板适配。`windows` 仅存在于 Windows 目标，不能进入核心、界面或语言包。 |
+| `fb-win` | `fb-core`、`fb-image`，Windows 目标额外使用 `windows` | Windows 设备、DXGI 取景、UI Automation 选区读取、文件与剪贴板适配。`fb-image` 提供公共帧与裁切契约。`windows` 仅存在于 Windows 目标，不能进入核心、图像、界面或语言包。 |
 | `fb-ui` | `fb-core` | Rune 视图、窗口句柄、焦点、动画和辅助功能。 |
 | `fb-wire` | 无 | 语言协议头、长度校验、版本协商、消息编码和解析。 |
 | `floatbean` | `fb-core`、`fb-metrics`、`fb-image`、`fb-win`、`fb-ui`、`fb-wire`、`fb-language` | 组合服务、运行事件循环、启动工作进程、调度导出与资源清理。默认离线桥接复用 `fb-language` 的任务协调器，生产子进程仍通过 `fb-wire` 边界接入。 |
@@ -99,6 +99,8 @@ Rust · Rune　|　架构评审稿 v1.0　|　2026 年 12 月 26 日
 `fb-core` 定义 `MonitorSource`、`CaptureSource` 与 `OutputSink` 契约。`fb-win` 实现系统能力。主入口把实现交给需要它的服务。契约接收查询值或已授权的资源句柄，返回结果或可判定的失败原因。领域对象只携带值和资源编号。图像缓冲使用只读借用或转移所有权。
 
 `fb-wire` 不依赖 `fb-core`。主进程在边界显式映射字段，不能直接序列化整个会话。改翻译模型只影响语言包。改外观只应重编 `fb-ui` 及链接它的桌面入口。
+
+`fb-win` 可以依赖 `fb-image` 的 `FrameSource`、物理坐标和帧错误类型，DXGI 资源读取仍留在 Windows 适配层。该依赖不能反向进入 `fb-image`，也不能把 `windows` 绑定传播到其他包。
 
 > 架构规则由 CI 对 `cargo metadata` 的依赖图做可达性检查。核心包不得传递依赖 Rune、Windows 绑定或推理库。语言包不得依赖 UI、监控或取景。
 

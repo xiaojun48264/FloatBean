@@ -12,6 +12,7 @@
 | --- | --- | --- |
 | 改计时、采样、协议或票据 | `-Scope Core` | 查依赖图，运行 17 项规则测试并核对必测名称。没有 Rune 编译。 |
 | 改 UI、锁文件或计划合并 | `-Scope Full` | 额外检查全工作区所有目标，实际链接样本，并运行 3 项 Rune 测试。 |
+| 改 Windows DXGI 取景或 `fb-win` → `fb-image` 依赖 | `-Scope Full -Offline` 与下方最小测试 | 检查直接依赖白名单、`windows` 的 `cfg(windows)` 隔离，并验证 `WindowsCapture` 与 `FrameSource` 公共接口。 |
 | 检查生产耗时判定逻辑 | `scripts/Test-BuildGate.ps1` | 覆盖格式 2、受影响包、Language 场景、阶段原因和 Q6 双阈值。无需 Rust 工具链。 |
 | 复查生产编译耗时 | `scripts/Measure-Build.ps1` 和 `scripts/Compare-Build.ps1` | 生成并比较格式 2 记录，含冷构建、无改动重跑、改规则、改 UI、Language 和受影响包。使用离线锁定依赖。 |
 | 复现独立验证工作区 | 本目录内的 `Test-Architecture.ps1` 与 `Test-BuildComparison.ps1` | 仅覆盖本目录的历史原型与随附格式 1 记录，不作为生产门禁。 |
@@ -35,6 +36,16 @@ Set-Location -LiteralPath ./docs/architecture/verification
 pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Core
 pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Full -Workers 3
 pwsh -NoProfile -File ./Test-BuildComparison.ps1
+```
+
+### DXGI 取景依赖的最小检查
+
+该改动的测试 seam 是 `fb-win::WindowsCapture` 的能力与错误分类，以及 `fb-image::FrameSource` / `CaptureCoordinator` 的公共帧边界。测试不访问私有实现。先运行架构门禁，再运行两个包的取景测试。非 Windows 主机应确认能力明确为不可用，不能伪造帧。Windows 主机的驱动或权限失败应保持分类错误。
+
+```powershell
+pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Full -Offline
+cargo test --locked --offline -p fb-win --test capture
+cargo test --locked --offline -p fb-image --test capture
 ```
 
 CI 应单独执行各条命令，任一命令退出码非零即结束当前检查。锁定的 [Rune UI 提交](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)与 [Cargo.lock](Cargo.lock) 一起使用。核心包没有第三方依赖，但工作区的元数据检查仍需要本机有完整依赖源码。已缓存后所有验证脚本都通过 `--offline --locked` 调用 Cargo。

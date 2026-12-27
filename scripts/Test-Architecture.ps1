@@ -105,7 +105,7 @@ try {
         'fb-image' = @('fb-core')
         # Windows UI Automation is isolated behind a target-specific dependency. It is only
         # present for Windows builds and cannot enter the core, UI, or language packages.
-        'fb-win' = @('fb-core','windows')
+        'fb-win' = @('fb-core','fb-image','windows')
         'fb-ui' = @('fb-core','rune')
         'fb-wire' = @()
         'floatbean' = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire','fb-language')
@@ -130,6 +130,11 @@ try {
     }
     Add-ArchitectureCheck 'language-boundary' (@($direct['fb-language'] | Where-Object { $_ -in @('fb-ui','fb-metrics','fb-image','fb-win') }).Count -eq 0) '语言进程不得依赖 UI、监控或取景'
     Add-ArchitectureCheck 'wire-boundary' (@($direct['fb-wire'] | Where-Object { $_ -ne $null }).Count -eq 0) 'fb-wire 必须保持独立协议边界'
+    $fbWinPackage = @($packages | Where-Object name -eq 'fb-win')[0]
+    $windowsDependencies = @($fbWinPackage.dependencies | Where-Object name -eq 'windows')
+    Add-ArchitectureCheck 'windows-binding-target-isolation' ($windowsDependencies.Count -eq 1 -and $windowsDependencies[0].target -eq 'cfg(windows)') 'windows 绑定只能作为 fb-win 的 cfg(windows) 目标依赖'
+    $nonWindowsBindings = @($packages | Where-Object { $_.name -in @('fb-core','fb-metrics','fb-image','fb-ui','fb-wire','fb-language') } | ForEach-Object { $_.dependencies | Where-Object name -match '^(windows|windows-sys|winapi)$' })
+    Add-ArchitectureCheck 'windows-binding-boundary' ($nonWindowsBindings.Count -eq 0) 'Windows 绑定不得进入核心、图像、界面、协议或语言包'
 
     $scopePackages = switch ($Scope) {
         'Core' { @('fb-core','fb-metrics','fb-image','fb-win','fb-wire') }
