@@ -6,3 +6,4 @@ publish.workspace = true
 
 [dependencies]
 fb-core.workspace = true
+fb-metrics.workspace = true

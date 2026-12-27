@@ -87,6 +87,18 @@ pub struct MaskedCrop {
 }
 
 impl MaskedCrop {
+    pub(crate) fn from_parts(
+        extent: crate::PixelExtent,
+        rgba8: Vec<u8>,
+        source_revision: Revision,
+    ) -> Self {
+        Self {
+            extent,
+            rgba8,
+            source_revision,
+        }
+    }
+
     pub const fn extent(&self) -> crate::PixelExtent {
         self.extent
     }

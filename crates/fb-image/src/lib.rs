@@ -41,3 +41,6 @@ mod tests {
         assert_eq!(PixelExtent::new(u32::MAX, u32::MAX).checked_area(), None);
     }
 }
+
+mod compose;
+pub use compose::*;
