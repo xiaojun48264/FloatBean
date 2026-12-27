@@ -1,8 +1,9 @@
 //! Public startup contract for the desktop process.
 
 use fb_core::{
-    CoreIdentity, SelectionAction, SelectionAutomation, SelectionCompletion, SelectionLanguage,
-    SelectionTranslationCoordinator, SelectionTranslationRequest, Ticket,
+    CoreIdentity, SelectionAction, SelectionAutomation, SelectionCompletion, SelectionFallback,
+    SelectionFallbackReason, SelectionLanguage, SelectionTranslationCoordinator,
+    SelectionTranslationRequest, Ticket,
 };
 use fb_language::{
     Language as ProcessLanguage, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskRequest,
@@ -91,6 +92,10 @@ impl<A: SelectionAutomation> SelectionRuntime<A> {
         self.controller.complete(ticket, text)
     }
 
+    fn invalidate(&mut self, ticket: Ticket) {
+        self.controller.coordinator_mut().invalidate(ticket);
+    }
+
     pub fn pending_requests(&self) -> &[SelectionTranslationRequest] {
         self.controller.dispatcher().pending()
     }
@@ -106,6 +111,7 @@ impl<A: SelectionAutomation> SelectionRuntime<A> {
 
 pub struct RuntimeLanguageBridge {
     coordinator: LanguageTaskCoordinator<OfflineLanguageTaskProcess>,
+    resource_version: String,
 }
 
 impl Default for RuntimeLanguageBridge {
@@ -113,6 +119,7 @@ impl Default for RuntimeLanguageBridge {
         Self {
             coordinator: LanguageTaskCoordinator::new(OfflineLanguageTaskProcess::default(), 1)
                 .with_resource_version("1.0.0"),
+            resource_version: "1.0.0".to_owned(),
         }
     }
 }
@@ -126,7 +133,7 @@ impl RuntimeLanguageBridge {
             request.ticket.session,
             request.ticket.revision,
             request.ticket.job,
-            "1.0.0",
+            self.resource_version.clone(),
         )
         .for_language(target, request.ticket.revision);
         self.coordinator.submit(LanguageTaskRequest::new(
@@ -136,6 +143,13 @@ impl RuntimeLanguageBridge {
             target,
         ))?;
         Ok(())
+    }
+
+    pub fn set_resource_version(&mut self, version: impl Into<String>) {
+        let version = version.into();
+        self.resource_version = version.clone();
+        self.coordinator = LanguageTaskCoordinator::new(OfflineLanguageTaskProcess::default(), 1)
+            .with_resource_version(version);
     }
 
     fn poll(&mut self) -> Vec<(Ticket, LanguageTaskResult)> {
@@ -179,8 +193,22 @@ impl Runtime {
         ticket: Ticket,
     ) -> Option<SelectionAction> {
         let result = self.selection.handle_shortcut(action, ticket);
+        let mut submit_failure = None;
         for request in self.selection.take_pending_requests() {
-            let _ = self.language.submit(request);
+            if self.language.submit(request.clone()).is_err() {
+                submit_failure = Some(request.ticket);
+                break;
+            }
+        }
+        if let Some(ticket) = submit_failure {
+            self.selection.invalidate(ticket);
+            return Some(SelectionAction::Fallback {
+                ticket,
+                reason: SelectionFallbackReason::Unavailable,
+                fallback: SelectionFallback::ManualPasteOrRegion,
+                activity: "翻译任务不可用，请手动输入或框选",
+                preserve_clipboard: true,
+            });
         }
         result
     }
@@ -254,5 +282,35 @@ mod tests {
         assert!(
             matches!(completion.as_slice(), [SelectionCompletion::Accepted { ticket: actual, text, .. }] if *actual == ticket && text == "你好")
         );
+    }
+
+    #[test]
+    fn chinese_selection_uses_english_target_and_completes_offline() {
+        let mut runtime = Runtime {
+            identity: CoreIdentity::current(),
+            protocol_version: fb_wire::PROTOCOL_VERSION,
+            selection: SelectionRuntime::new(WindowsSelectionAutomation::with_adapter(
+                fb_win::MemorySelectionAutomation::with_response(AutomationSelection::readable(
+                    FocusId::new(2),
+                    "你好",
+                )),
+            )),
+            language: RuntimeLanguageBridge::default(),
+        };
+        let ticket = Ticket::new(1, 8, 1, 2);
+        let action = runtime
+            .handle_shortcut(ShortcutAction::TranslateSelection, ticket)
+            .unwrap();
+        assert!(matches!(
+            action,
+            SelectionAction::Translate {
+                target: SelectionLanguage::English,
+                ..
+            }
+        ));
+        assert!(matches!(
+            runtime.poll_language().as_slice(),
+            [SelectionCompletion::Accepted { text, .. }] if text == "Hello"
+        ));
     }
 }

@@ -248,7 +248,7 @@ impl<A: SelectionAutomation> SelectionTranslationCoordinator<A> {
         match result {
             Ok(text) => {
                 let source = detect_selection_language(&text).unwrap_or(SelectionLanguage::Auto);
-                let target = if target == SelectionLanguage::Auto {
+                let target = if target == SelectionLanguage::Auto || target == source {
                     source.opposite().unwrap_or(SelectionLanguage::Auto)
                 } else {
                     target
