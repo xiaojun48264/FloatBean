@@ -64,6 +64,15 @@ pub enum ClipboardError {
 pub trait StickerSink {
     type Id;
     fn create_sticker(&mut self, png: &[u8]) -> Result<Self::Id, SubmitError>;
+
+    /// Roll back a sticker that was created for a submission which became
+    /// stale before the caller received its commit receipt.  Platform sinks
+    /// should close the window and release its slot.  The default keeps the
+    /// trait source-compatible for sinks whose create operation is already
+    /// transactional.
+    fn discard_sticker(&mut self, _id: Self::Id) -> Result<(), SubmitError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,11 +120,21 @@ impl SubmissionProtocol {
     }
 
     pub fn set_current_revision(&mut self, revision: Revision) {
+        if self.current_revision != revision {
+            self.revoke_authorization();
+        }
         self.current_revision = revision;
     }
 
     /// The UI revokes this preview immediately, even if the encoder is still busy.
     pub fn authorize_preview(&mut self, valid: Arc<AtomicBool>) {
+        if self
+            .authorization
+            .as_ref()
+            .is_some_and(|current| !Arc::ptr_eq(current, &valid))
+        {
+            self.revoke_authorization();
+        }
         self.authorization = Some(valid);
     }
 
@@ -126,6 +145,7 @@ impl SubmissionProtocol {
 
     pub fn cancel(&mut self) {
         self.cancelled = true;
+        self.revoke_authorization();
     }
 
     pub fn begin(&self, crop: &MaskedCrop) -> Result<SubmissionToken, SubmitError> {
@@ -200,16 +220,37 @@ impl SubmissionProtocol {
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        let mut publish_started = false;
         let result = (|| {
             file.write_all(&png)?;
             file.sync_all()?;
             drop(file);
             self.ensure_token(token)?;
+            publish_started = true;
             publish(&temp, &destination)?;
+            if !destination.is_file() {
+                return Err(SubmitError::Io(
+                    "publisher did not commit destination".to_owned(),
+                ));
+            }
             Ok(destination)
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&temp);
+            if !publish_started {
+                let _ = fs::remove_file(&temp);
+            } else {
+                // A publisher may have removed or renamed the file before
+                // returning an error.  Only remove a remaining file when its
+                // contents still match the bytes owned by this transaction.
+                // This avoids deleting a replacement created by another
+                // export after a failed publish.
+                remove_owned_temp(&temp, &png);
+            }
+        } else {
+            // Well-behaved publishers consume the temporary path.  Clean up
+            // an adapter that leaves it behind while preserving a replacement
+            // whose contents no longer match this transaction.
+            remove_owned_temp(&temp, &png);
         }
         result
     }
@@ -247,7 +288,10 @@ impl SubmissionProtocol {
         let png = self.encode(crop, token)?;
         self.ensure_token(token)?;
         let id = stickers.create_sticker(&png)?;
-        self.ensure_token(token)?;
+        if let Err(error) = self.ensure_token(token) {
+            let _ = stickers.discard_sticker(id);
+            return Err(error);
+        }
         self.sticker_count = self.sticker_count.saturating_add(1);
         Ok(id)
     }
@@ -285,6 +329,24 @@ impl SubmissionProtocol {
     fn ensure_token(&self, token: SubmissionToken) -> Result<(), SubmitError> {
         self.ensure_active(token.revision)
     }
+
+    fn revoke_authorization(&mut self) {
+        if let Some(valid) = self.authorization.take() {
+            valid.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn remove_owned_temp(path: &Path, expected: &[u8]) {
+    if fs::metadata(path).map_or(true, |metadata| metadata.len() != expected.len() as u64) {
+        return;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes == expected {
+        let _ = fs::remove_file(path);
+    }
 }
 
 pub fn encode_png(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
@@ -299,6 +361,9 @@ pub fn encode_png(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
 
 fn encode_pixels(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
     let extent = crop.extent();
+    if extent.width == 0 || extent.height == 0 {
+        return Err(SubmitError::InvalidPixels);
+    }
     let Some(area) = extent.checked_area() else {
         return Err(SubmitError::TooLarge);
     };
@@ -398,4 +463,15 @@ fn unique_path(requested: &Path) -> Result<PathBuf, SubmitError> {
         }
     }
     Err(SubmitError::Io("no unique output path".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_dimension_pixels_are_rejected_before_png_encoding() {
+        let crop = MaskedCrop::from_parts(PixelExtent::new(0, 4), Vec::new(), Revision::new(1));
+        assert_eq!(encode_png(&crop), Err(SubmitError::InvalidPixels));
+    }
 }

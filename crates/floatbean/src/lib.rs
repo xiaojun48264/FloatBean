@@ -1960,7 +1960,10 @@ fn runtime_worker(
                 || runtime.capture.editor().is_some_and(|e| {
                     !e.has_edits()
                         && runtime.capture.text_input.is_empty()
-                        && e.revision() == runtime.capture.last_receipt().unwrap().revision
+                        && runtime
+                            .capture
+                            .last_receipt()
+                            .is_some_and(|receipt| e.revision() == receipt.revision)
                 })
             {
                 runtime.capture.cancel_editor();
