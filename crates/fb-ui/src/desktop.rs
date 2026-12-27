@@ -298,10 +298,18 @@ fn enqueue_tray_action<H: DesktopCommandHandler>(
     handle: &AppHandle<DesktopAppState<H>>,
     action: ShellAction,
 ) {
-    handle.show();
+    let capture_trigger = matches!(
+        action,
+        ShellAction::CaptureRegion | ShellAction::CaptureTranslation
+    );
+    if !capture_trigger {
+        handle.show();
+    }
     handle.update(move |state, tx| {
-        state.mark_visible();
-        state.shell.open_editor();
+        if !capture_trigger {
+            state.mark_visible();
+            state.shell.open_editor();
+        }
         state.enqueue(action);
         tx.request_poll();
     });
