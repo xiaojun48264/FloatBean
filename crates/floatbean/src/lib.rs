@@ -242,11 +242,50 @@ impl FrameSource for MemoryCaptureFrames {
 }
 
 #[derive(Debug)]
+enum RuntimeCaptureFrames {
+    Memory(MemoryCaptureFrames),
+    #[cfg(windows)]
+    Windows(fb_win::WindowsCapture),
+}
+
+impl Default for RuntimeCaptureFrames {
+    fn default() -> Self {
+        Self::Memory(MemoryCaptureFrames)
+    }
+}
+
+impl FrameSource for RuntimeCaptureFrames {
+    fn acquire(
+        &mut self,
+        capture: CaptureId,
+        target: fb_image::PhysicalTarget,
+        started_at: MonoTime,
+        topology_generation: u64,
+    ) -> Result<DesktopFrame, CaptureError> {
+        match self {
+            Self::Memory(frames) => frames.acquire(
+                capture,
+                target,
+                started_at,
+                topology_generation,
+            ),
+            #[cfg(windows)]
+            Self::Windows(frames) => frames.acquire(
+                capture,
+                target,
+                started_at,
+                topology_generation,
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct CaptureRuntime {
     clock: RuntimeClock,
     topology: DisplayTopology,
     overlays: MemoryCaptureOverlays,
-    frames: MemoryCaptureFrames,
+    frames: RuntimeCaptureFrames,
     next_capture: u64,
     last_receipt: Option<RuntimeCaptureReceipt>,
     last_editor: Option<EditorSession>,
@@ -331,7 +370,7 @@ impl Default for CaptureRuntime {
                 vec![DisplayOutput::new(1, RectPx::new(0, 0, 640, 480), 100)],
             ),
             overlays: MemoryCaptureOverlays::default(),
-            frames: MemoryCaptureFrames,
+            frames: RuntimeCaptureFrames::default(),
             next_capture: 1,
             last_receipt: None,
             last_editor: None,
@@ -347,6 +386,18 @@ impl Default for CaptureRuntime {
 }
 
 impl CaptureRuntime {
+    /// Construct a runtime backed by the Windows Desktop Duplication source. Construction is
+    /// explicit so unsupported drivers never masquerade as a successful capture. The ordinary
+    /// default remains the deterministic in-memory adapter used by offline tests.
+    #[cfg(windows)]
+    pub fn with_windows_capture() -> Result<Self, fb_win::CaptureInitError> {
+        let native = fb_win::WindowsCapture::new()?;
+        let mut runtime = Self::default();
+        runtime.topology = native.topology(1);
+        runtime.frames = RuntimeCaptureFrames::Windows(native);
+        Ok(runtime)
+    }
+
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
         self.last_receipt.as_ref()
     }
@@ -543,7 +594,13 @@ impl CaptureRuntime {
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
         let snapshot = Snapshot::at(self.clock.now(), "memory-display".to_owned(), Vec::new());
-        let intent = CaptureIntent::new(capture_id, 1, RectPx::new(32, 24, 160, 96), snapshot);
+        let output = self.topology.outputs.first().map_or(1, |output| output.id);
+        let intent = CaptureIntent::new(
+            capture_id,
+            output,
+            RectPx::new(32, 24, 160, 96),
+            snapshot,
+        );
         let secure = {
             let mut coordinator =
                 CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
