@@ -98,6 +98,39 @@ fn collision_never_removes_another_exports_temporary_file() {
 }
 
 #[test]
+fn failed_publish_does_not_remove_a_replacement_temporary_file() {
+    let directory = tempfile_dir();
+    let path = directory.join("shot.png");
+    let replacement = b"replacement owned by another export".to_vec();
+    let replacement_for_publish = replacement.clone();
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    let error = protocol
+        .save_with(&crop(), &path, |temp, _| {
+            std::fs::remove_file(temp)?;
+            std::fs::write(temp, &replacement_for_publish)?;
+            Err(std::io::Error::other("publish failed"))
+        })
+        .unwrap_err();
+    assert!(matches!(error, SubmitError::Io(_)));
+    assert_eq!(
+        std::fs::read(path.with_extension("png.floatbean-tmp")).unwrap(),
+        replacement
+    );
+}
+
+#[test]
+fn publisher_must_leave_a_committed_destination_before_success() {
+    let directory = tempfile_dir();
+    let path = directory.join("shot.png");
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    assert!(matches!(
+        protocol.save_with(&crop(), &path, |_, _| Ok(())),
+        Err(SubmitError::Io(_))
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
 fn exact_save_does_not_silently_rename_or_overwrite() {
     let directory = tempfile_dir();
     let path = directory.join("shot.png");
@@ -197,6 +230,26 @@ impl StickerCloser for Stickers {
     }
 }
 
+struct RevokingStickers {
+    created: usize,
+    discarded: Vec<usize>,
+    revoke: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl StickerSink for RevokingStickers {
+    type Id = usize;
+    fn create_sticker(&mut self, _png: &[u8]) -> Result<Self::Id, SubmitError> {
+        let id = self.created;
+        self.created += 1;
+        self.revoke
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(id)
+    }
+    fn discard_sticker(&mut self, id: Self::Id) -> Result<(), SubmitError> {
+        self.discarded.push(id);
+        Ok(())
+    }
+}
+
 #[test]
 fn sticker_creation_stops_at_five_without_overwriting() {
     let mut protocol = SubmissionProtocol::new(Revision::new(8));
@@ -219,6 +272,44 @@ fn closing_a_sticker_releases_one_slot() {
     assert_eq!(protocol.sticker_count(), 1);
     protocol.close_sticker(&mut stickers, id).unwrap();
     assert_eq!(protocol.sticker_count(), 0);
+}
+
+#[test]
+fn stale_sticker_receipt_rolls_back_the_external_copy() {
+    let valid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    protocol.authorize_preview(valid.clone());
+    let mut stickers = RevokingStickers {
+        created: 0,
+        discarded: Vec::new(),
+        revoke: valid,
+    };
+    assert_eq!(
+        protocol.create_sticker(&crop(), &mut stickers),
+        Err(SubmitError::Cancelled)
+    );
+    assert_eq!(stickers.created, 1);
+    assert_eq!(stickers.discarded, vec![0]);
+    assert_eq!(protocol.sticker_count(), 0);
+}
+
+#[test]
+fn cancel_revokes_the_shared_preview_authorization() {
+    let valid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    protocol.authorize_preview(valid.clone());
+    protocol.cancel();
+    assert!(!valid.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn reauthorizing_the_same_live_preview_does_not_cancel_it() {
+    let valid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut protocol = SubmissionProtocol::new(Revision::new(8));
+    protocol.authorize_preview(valid.clone());
+    protocol.authorize_preview(valid.clone());
+    let mut clipboard = Clipboard::default();
+    assert_eq!(protocol.copy_to_clipboard(&crop(), &mut clipboard), Ok(()));
 }
 
 #[test]
