@@ -48,6 +48,16 @@ fn resource_material_computes_sha256_from_bytes() {
 }
 
 #[test]
+fn package_manifest_public_verifier_checks_signature_and_bytes() {
+    let (manifest, resources) = package("1.0.0");
+    manifest.verify(&resources, "signed").unwrap();
+    assert_eq!(
+        manifest.verify(&resources, "wrong"),
+        Err(InstallError::SignatureMismatch)
+    );
+}
+
+#[test]
 fn interrupted_upgrade_rolls_back_without_losing_active_settings() {
     let (active, resources) = package("1.0.0");
     let (candidate, candidate_resources) = package("1.1.0");
