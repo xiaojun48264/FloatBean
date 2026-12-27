@@ -112,13 +112,13 @@ impl Default for NativeUiAutomation {
                     }
                 })
                 .expect("UI Automation worker thread must start");
-            return Self {
+            Self {
                 snapshot: None,
                 worker: Some(UiAutomationWorker {
                     requests,
                     _thread: thread,
                 }),
-            };
+            }
         }
         #[cfg(not(windows))]
         {
@@ -142,9 +142,9 @@ impl UiAutomationAdapter for NativeUiAutomation {
                 .requests
                 .send(response_tx)
                 .map_err(|_| SelectionQueryError::Unavailable)?;
-            return response_rx
+            response_rx
                 .recv_timeout(Duration::from_millis(500))
-                .map_err(|_| SelectionQueryError::TimedOut)?;
+                .map_err(|_| SelectionQueryError::TimedOut)?
         }
         #[cfg(not(windows))]
         {

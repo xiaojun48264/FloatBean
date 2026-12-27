@@ -141,7 +141,7 @@ fn placement_mode_persists_with_stable_contract() {
     assert_eq!(store.load(), IslandPlacementMode::EveryDisplay);
     assert_eq!(store.serialized(), "every-display");
     assert_eq!(
-        IslandPlacementMode::parse(&store.serialized()).unwrap(),
+        IslandPlacementMode::parse(store.serialized()).unwrap(),
         IslandPlacementMode::EveryDisplay
     );
 }

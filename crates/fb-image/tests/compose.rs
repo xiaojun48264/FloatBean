@@ -270,8 +270,10 @@ fn committed_annotations_are_flattened_into_composite_pixels() {
     assert!(
         image
             .rgba8()
-            .chunks_exact(4)
-            .zip(base.rgba8().chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(base.rgba8().as_chunks::<4>().0.iter())
             .any(|(actual, original)| actual != original)
     );
 }
@@ -291,14 +293,6 @@ fn flattened_panel_contains_status_text_and_snapshot_metadata_pixels() {
     let image = request.render().unwrap();
     assert_eq!(image.trigger_time().unwrap().as_millis(), 2_000);
     let panel = &image.rgba8()[16..];
-    assert!(
-        panel
-            .chunks_exact(4)
-            .any(|pixel| pixel == [210, 220, 235, 255])
-    );
-    assert!(
-        panel
-            .chunks_exact(4)
-            .any(|pixel| pixel == [130, 220, 160, 255])
-    );
+    assert!(panel.as_chunks::<4>().0.contains(&[210, 220, 235, 255]));
+    assert!(panel.as_chunks::<4>().0.contains(&[130, 220, 160, 255]));
 }

@@ -108,19 +108,15 @@ pub enum OutputFormat {
     Png,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OfflineResourceState {
+    #[default]
     Unknown,
     Ready,
     Missing,
     Corrupt,
     Downloading,
     Unavailable,
-}
-impl Default for OfflineResourceState {
-    fn default() -> Self {
-        Self::Unknown
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,7 +354,7 @@ impl PreferencesStore {
         let (mut p, mut reset) = parse_preferences(&text);
         let migrated = schema < CURRENT_SETTINGS_SCHEMA;
         p.schema_version = CURRENT_SETTINGS_SCHEMA;
-        if let Err(_) = p.validate() {
+        if p.validate().is_err() {
             // field-level parser already defaults malformed values; this protects cross-field corruption.
             p = Preferences::default();
             reset.push("preferences".into());
@@ -374,25 +370,24 @@ impl PreferencesStore {
         let backup = self.path.with_extension("bak");
         if backup.exists() {
             let backup_text = fs::read_to_string(&backup)?;
-            if structurally_valid_document(&backup_text) {
-                if let Some(schema) = json_u32(&backup_text, "schemaVersion")
+            if structurally_valid_document(&backup_text)
+                && let Some(schema) = json_u32(&backup_text, "schemaVersion")
                     .or_else(|| json_u32(&backup_text, "schema_version"))
-                {
-                    if schema > CURRENT_SETTINGS_SCHEMA {
-                        return Err(SettingsError::UnsupportedSchema(schema));
-                    }
-                    let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
-                    preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
-                    if preferences.validate().is_err() {
-                        preferences = Preferences::default();
-                    }
-                    reset_fields.push("preferences".into());
-                    return Ok(LoadResult {
-                        preferences,
-                        reset_fields,
-                        migrated: schema < CURRENT_SETTINGS_SCHEMA,
-                    });
+            {
+                if schema > CURRENT_SETTINGS_SCHEMA {
+                    return Err(SettingsError::UnsupportedSchema(schema));
                 }
+                let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
+                preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
+                if preferences.validate().is_err() {
+                    preferences = Preferences::default();
+                }
+                reset_fields.push("preferences".into());
+                return Ok(LoadResult {
+                    preferences,
+                    reset_fields,
+                    migrated: schema < CURRENT_SETTINGS_SCHEMA,
+                });
             }
         }
         Ok(LoadResult {
@@ -822,6 +817,9 @@ impl DiagnosticLog {
     }
     pub fn len(&self) -> usize {
         self.records.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
     }
     pub fn records(&self) -> &[DiagnosticRecord] {
         &self.records

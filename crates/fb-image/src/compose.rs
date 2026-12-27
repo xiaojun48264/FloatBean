@@ -448,7 +448,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         let panel_start = usize::try_from(base_extent.height)
             .map_err(|_| ComposeError::InvalidBase)?
             .saturating_mul(out_row);
-        for px in out[panel_start..].chunks_exact_mut(4) {
+        for px in out[panel_start..].as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[24, 28, 36, 255]);
         }
         let mut line = 0usize;
@@ -835,6 +835,8 @@ fn set_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, co
     }
 }
 
+// These raster helpers keep all geometry and target-buffer parameters explicit at the call site.
+#[allow(clippy::too_many_arguments)]
 fn draw_line(
     out: &mut [u8],
     row: usize,
@@ -867,6 +869,8 @@ fn draw_line(
     }
 }
 
+// These raster helpers keep all geometry and target-buffer parameters explicit at the call site.
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     out: &mut [u8],
     row: usize,

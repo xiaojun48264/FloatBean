@@ -374,19 +374,19 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         &mut self,
         ticket: LanguageTicket,
     ) -> Result<CancelDisposition, LanguageTaskFailure> {
-        if let Some(running) = self.running.as_mut() {
-            if running.request.ticket == ticket {
-                if running.cancel_requested {
-                    return Ok(CancelDisposition::AwaitingAck);
-                }
-                running.cancel_requested = true;
-                let disposition = self.process.cancel(ticket.clone())?;
-                if disposition == CancelDisposition::Acknowledged {
-                    self.release_running(ticket.clone());
-                }
-                self.events.push(TaskEvent::Cancelled { ticket });
-                return Ok(disposition);
+        if let Some(running) = self.running.as_mut()
+            && running.request.ticket == ticket
+        {
+            if running.cancel_requested {
+                return Ok(CancelDisposition::AwaitingAck);
             }
+            running.cancel_requested = true;
+            let disposition = self.process.cancel(ticket.clone())?;
+            if disposition == CancelDisposition::Acknowledged {
+                self.release_running(ticket.clone());
+            }
+            self.events.push(TaskEvent::Cancelled { ticket });
+            return Ok(disposition);
         }
         if let Some(index) = self
             .waiting

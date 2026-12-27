@@ -301,7 +301,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     padded[bytes.len()] = 0x80;
     padded[padded_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
     let mut hash = INITIAL;
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
         for (index, word) in words[..16].iter_mut().enumerate() {
             let start = index * 4;
@@ -640,10 +640,10 @@ impl<T: Translator> TranslationService<T> {
         if request.text.trim().is_empty() {
             return Err(TranslationFailure::EmptyInput);
         }
-        if let Some(expected) = self.expected_input_version {
-            if expected != request.input_version {
-                return Err(TranslationFailure::InputVersionMismatch);
-            }
+        if let Some(expected) = self.expected_input_version
+            && expected != request.input_version
+        {
+            return Err(TranslationFailure::InputVersionMismatch);
         }
         if request.source == Language::Auto {
             let source =

@@ -66,18 +66,12 @@ fn disk_rates_use_actual_elapsed_time_and_cross_disk_volume_is_listed_once() {
     let clock = TestClock::new(0);
     let mut collector = MetricsCollector::new(clock.clone());
     let volume = VolumeCounterSnapshot::new(7, 1_000, 700);
-    collector.sample_disk(
-        disk(0),
-        DiskCounterSnapshot::new(0, 0, 0, 0, vec![volume.clone()]),
-    );
-    collector.sample_disk(
-        disk(1),
-        DiskCounterSnapshot::new(0, 0, 0, 0, vec![volume.clone()]),
-    );
+    collector.sample_disk(disk(0), DiskCounterSnapshot::new(0, 0, 0, 0, vec![volume]));
+    collector.sample_disk(disk(1), DiskCounterSnapshot::new(0, 0, 0, 0, vec![volume]));
     clock.advance(2_000);
     let reading = collector.sample_disk(
         disk(0),
-        DiskCounterSnapshot::new(24_000_000, 6_000_000, 500, 2_000, vec![volume.clone()]),
+        DiskCounterSnapshot::new(24_000_000, 6_000_000, 500, 2_000, vec![volume]),
     );
     collector.sample_disk(
         disk(1),

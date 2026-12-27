@@ -252,10 +252,10 @@ impl EditorSession {
         if rect.width == 0 || rect.height == 0 {
             return Err(EditError::ZeroAreaSelection);
         }
-        if let AnnotationKind::Text(text) = &kind {
-            if text.trim().is_empty() {
-                return Err(EditError::EmptyText);
-            }
+        if let AnnotationKind::Text(text) = &kind
+            && text.trim().is_empty()
+        {
+            return Err(EditError::EmptyText);
         }
         if !rect_within_extent(rect, self.extent) {
             return Err(EditError::OutOfBounds);

@@ -250,15 +250,14 @@ impl InstallLifecycle {
     }
 
     pub fn uninstall(&mut self, clear_settings: bool) -> Option<Vec<u8>> {
-        let settings = match std::mem::replace(&mut self.state, InstallState::Absent) {
+        match std::mem::replace(&mut self.state, InstallState::Absent) {
             InstallState::Installed { settings, .. } | InstallState::Staged { settings, .. }
                 if !clear_settings =>
             {
                 Some(settings)
             }
             _ => None,
-        };
-        settings
+        }
     }
 
     pub fn active_manifest(&self) -> Option<&PackageManifest> {
@@ -367,7 +366,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     padded[bytes.len()] = 0x80;
     padded[padded_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
     let mut hash = INITIAL;
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
         for (index, word) in words[..16].iter_mut().enumerate() {
             let start = index * 4;

@@ -403,9 +403,10 @@ where
             Err(CaptureError::TopologyChanged)
         } else if frame.captured_at <= started_at {
             Err(CaptureError::FrameRejected(FrameRejection::Stale))
-        } else if !frame.has_expected_size() {
-            Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
-        } else if frame.width != target.rect_px.width || frame.height != target.rect_px.height {
+        } else if !frame.has_expected_size()
+            || frame.width != target.rect_px.width
+            || frame.height != target.rect_px.height
+        {
             Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
         } else if self.clock.now().saturating_duration_since(started_at) > 1_000 {
             Err(CaptureError::TimedOut)

@@ -264,10 +264,10 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
     pub fn register_defaults(&mut self) {
         let defaults = ShortcutBindings::default();
         for action in ShortcutAction::ALL {
-            if self.shortcut(action).is_none() {
-                if let Some(shortcut) = defaults.get(action) {
-                    self.try_register(action, shortcut);
-                }
+            if self.shortcut(action).is_none()
+                && let Some(shortcut) = defaults.get(action)
+            {
+                self.try_register(action, shortcut);
             }
         }
     }
@@ -320,12 +320,12 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
             token,
         });
         self.registration_errors[action as usize] = None;
-        if let Some(old) = old {
-            if let Err(error) = self.registry.unregister(old.token) {
-                self.retired_registrations.push(old);
-                self.registration_errors[action as usize] = Some(error.clone());
-                return Err(error);
-            }
+        if let Some(old) = old
+            && let Err(error) = self.registry.unregister(old.token)
+        {
+            self.retired_registrations.push(old);
+            self.registration_errors[action as usize] = Some(error.clone());
+            return Err(error);
         }
         Ok(())
     }

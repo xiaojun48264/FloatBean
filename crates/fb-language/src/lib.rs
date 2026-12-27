@@ -372,13 +372,13 @@ impl<P: OcrProcess> OcrCoordinator<P> {
     }
 
     pub fn invalidate(&mut self, revision: u64) {
-        if let Some(active) = self.current.as_ref() {
-            if active.ticket.revision < revision {
-                let ticket = active.ticket;
-                let _ = self.process.cancel(ticket);
-                self.current = None;
-                self.record(ticket, OcrFailure::Cancelled);
-            }
+        if let Some(active) = self.current.as_ref()
+            && active.ticket.revision < revision
+        {
+            let ticket = active.ticket;
+            let _ = self.process.cancel(ticket);
+            self.current = None;
+            self.record(ticket, OcrFailure::Cancelled);
         }
         self.queue
             .retain(|request| request.ticket.revision >= revision);

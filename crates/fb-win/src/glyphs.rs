@@ -11,13 +11,15 @@ pub fn rasterize(text: &str, available: u32) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || units.is_empty() {
         return None;
     }
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: -20,
-        biPlanes: 1,
-        biBitCount: 32,
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -20,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut bits = std::ptr::null_mut();
@@ -69,7 +71,9 @@ pub fn rasterize(text: &str, available: u32) -> Option<(u32, u32, Vec<u8>)> {
                     width,
                     20,
                     std::slice::from_raw_parts(bits.cast::<u8>(), len)
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|p| p[1])
                         .collect(),
                 )

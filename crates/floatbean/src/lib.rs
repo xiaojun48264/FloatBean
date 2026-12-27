@@ -1,7 +1,7 @@
 //! Public startup contract for the desktop process.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -512,11 +512,12 @@ impl CaptureRuntime {
     #[cfg(windows)]
     pub fn with_windows_capture() -> Result<Self, fb_win::CaptureInitError> {
         let native = fb_win::WindowsCapture::new()?;
-        let mut runtime = Self::default();
-        runtime.topology = native.topology(1);
-        runtime.frames = RuntimeCaptureFrames::Windows(native);
-        runtime.backend_status = CaptureBackendStatus::WindowsDxgi;
-        Ok(runtime)
+        Ok(Self {
+            topology: native.topology(1),
+            frames: RuntimeCaptureFrames::Windows(native),
+            backend_status: CaptureBackendStatus::WindowsDxgi,
+            ..Self::default()
+        })
     }
 
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
@@ -909,16 +910,15 @@ impl CaptureRuntime {
             return Err(CaptureError::CaptureUnavailable);
         }
         #[cfg(windows)]
-        if let RuntimeCaptureFrames::Windows(source) = &self.frames {
-            if source
+        if let RuntimeCaptureFrames::Windows(source) = &self.frames
+            && source
                 .frame_source()
                 .map_or(true, |s| s.validate_topology().is_err())
-            {
-                let refreshed =
-                    fb_win::WindowsCapture::new().map_err(|_| CaptureError::DisplayUnavailable)?;
-                self.topology = refreshed.topology(self.topology.generation.saturating_add(1));
-                self.frames = RuntimeCaptureFrames::Windows(refreshed);
-            }
+        {
+            let refreshed =
+                fb_win::WindowsCapture::new().map_err(|_| CaptureError::DisplayUnavailable)?;
+            self.topology = refreshed.topology(self.topology.generation.saturating_add(1));
+            self.frames = RuntimeCaptureFrames::Windows(refreshed);
         }
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
@@ -1474,11 +1474,10 @@ pub fn startup() -> Runtime {
         {
             match CaptureRuntime::with_windows_capture() {
                 Ok(runtime) => runtime,
-                Err(error) => {
-                    let mut runtime = CaptureRuntime::default();
-                    runtime.backend_status = CaptureBackendStatus::WindowsFallback(error);
-                    runtime
-                }
+                Err(error) => CaptureRuntime {
+                    backend_status: CaptureBackendStatus::WindowsFallback(error),
+                    ..CaptureRuntime::default()
+                },
             }
         }
         #[cfg(any(not(windows), test))]
@@ -1497,11 +1496,13 @@ pub fn startup() -> Runtime {
 }
 
 /// Run the current process contract.
+// The process entrypoint intentionally erases platform-specific UI errors at this boundary.
+#[allow(clippy::result_unit_err)]
 pub fn run(runtime: Runtime) -> Result<(), ()> {
     #[cfg(test)]
     {
         let _ = runtime;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(test))]
@@ -1917,16 +1918,11 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn poll(&mut self) -> Option<String> {
-        loop {
-            match self.results.try_recv() {
-                Ok(status) => {
-                    if self.buffered_results.len() >= MAX_RESULT_STATUSES {
-                        self.buffered_results.pop_front();
-                    }
-                    self.buffered_results.push_back(status);
-                }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        while let Ok(status) = self.results.try_recv() {
+            if self.buffered_results.len() >= MAX_RESULT_STATUSES {
+                self.buffered_results.pop_front();
             }
+            self.buffered_results.push_back(status);
         }
         self.buffered_results.pop_front()
     }
@@ -2760,9 +2756,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn unavailable_windows_capture_does_not_generate_a_test_frame() {
-        let mut runtime = CaptureRuntime::default();
-        runtime.backend_status =
-            CaptureBackendStatus::WindowsFallback(fb_win::CaptureInitError::DeviceUnavailable);
+        let mut runtime = CaptureRuntime {
+            backend_status: CaptureBackendStatus::WindowsFallback(
+                fb_win::CaptureInitError::DeviceUnavailable,
+            ),
+            ..CaptureRuntime::default()
+        };
         assert!(runtime.capture(Revision::new(1)).is_err());
         assert!(runtime.editor().is_none());
     }
@@ -3223,11 +3222,11 @@ mod tests {
         );
         for _ in 0..100 {
             let _ = handler.poll();
-            if let Some(snapshot) = handler.editor_snapshot() {
-                if snapshot.revision() != first_revision {
-                    assert!(snapshot.screenshot_available());
-                    return;
-                }
+            if let Some(snapshot) = handler.editor_snapshot()
+                && snapshot.revision() != first_revision
+            {
+                assert!(snapshot.screenshot_available());
+                return;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
