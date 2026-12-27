@@ -47,6 +47,7 @@ pub struct EditorSnapshot {
     selection: RectPx,
     tool: EditorTool,
     text_input: String,
+    preview_pixel: Option<[u8; 4]>,
     screenshot_available: bool,
     translation: Option<String>,
     stale_revision: Option<Revision>,
@@ -63,6 +64,7 @@ impl EditorSnapshot {
             selection: RectPx::new(0, 0, width, height),
             tool: EditorTool::Select,
             text_input: String::new(),
+            preview_pixel: None,
             screenshot_available: false,
             translation: None,
             stale_revision: None,
@@ -89,6 +91,10 @@ impl EditorSnapshot {
 
     pub fn text_input(&self) -> &str {
         &self.text_input
+    }
+
+    pub fn preview_pixel(&self) -> Option<[u8; 4]> {
+        self.preview_pixel
     }
 
     pub const fn screenshot_available(&self) -> bool {
@@ -119,6 +125,10 @@ impl EditorSnapshot {
         let text = text.into();
         self.text_input = text.clone();
         self.queue(EditorCommand::SetText(text));
+    }
+
+    pub fn set_preview_pixel(&mut self, pixel: Option<[u8; 4]>) {
+        self.preview_pixel = pixel;
     }
 
     pub fn set_revision(&mut self, revision: Revision) {
@@ -427,6 +437,18 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                 "文字输入已就绪"
             })
             .key("editor-text-input"),
+        )
+        .child(
+            text(state.preview_pixel().map_or_else(
+                || "像素预览：等待捕获帧".to_owned(),
+                |pixel| {
+                    format!(
+                        "像素预览 RGBA({}, {}, {}, {})",
+                        pixel[0], pixel[1], pixel[2], pixel[3]
+                    )
+                },
+            ))
+            .key("editor-pixel-preview"),
         )
         .child(
             text(state.translation().map_or_else(

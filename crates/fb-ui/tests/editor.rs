@@ -78,3 +78,18 @@ fn editor_snapshot_keeps_text_input_state_for_text_annotations() {
         vec![EditorCommand::SetText("hello".into())]
     );
 }
+
+#[test]
+fn editor_snapshot_exposes_owned_pixel_preview() {
+    let mut state = EditorSnapshot::new(32, 16, Revision::new(1));
+    state.set_preview_pixel(Some([1, 2, 3, 255]));
+    assert_eq!(state.preview_pixel(), Some([1, 2, 3, 255]));
+    let mut runtime = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    runtime.frame(0.0);
+    assert!(runtime.find("editor-pixel-preview").is_some());
+}

@@ -1306,6 +1306,13 @@ fn publish_editor_snapshot(runtime: &Runtime, target: &Arc<Mutex<Option<EditorSn
     snapshot.set_screenshot_available(true);
     snapshot.set_status("编辑中");
     snapshot.set_text_input(runtime.capture.text_input());
+    snapshot.set_preview_pixel(
+        runtime
+            .capture
+            .last_composite()
+            .and_then(|composite| composite.rgba8().get(..4))
+            .and_then(|pixel| pixel.try_into().ok()),
+    );
     if let Some(actual) = runtime.capture.stale_translation_revision() {
         snapshot.mark_stale(actual);
     }
