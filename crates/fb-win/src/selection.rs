@@ -4,6 +4,11 @@
 //! value snapshot and applies privacy and focus rules without clipboard access.
 
 use std::collections::VecDeque;
+#[cfg(windows)]
+use std::sync::mpsc::{self, Sender};
+#[cfg(windows)]
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use fb_core::{AutomationSelection, SelectionAutomation, SelectionQueryError};
 
@@ -64,11 +69,20 @@ impl SelectionAutomation for MemorySelectionAutomation {
     }
 }
 
-/// Placeholder for the COM-backed adapter. Linking the native implementation happens behind
-/// this seam, while tests and alternate hosts can inject a real adapter with `with_adapter`.
-#[derive(Debug, Default)]
+/// UI Automation adapter. On Windows it owns a long-lived COM worker. Other hosts can inject a
+/// platform adapter or a deterministic snapshot with `with_adapter`.
+#[derive(Debug)]
 pub struct NativeUiAutomation {
     snapshot: Option<AutomationSelection>,
+    #[cfg(windows)]
+    worker: Option<UiAutomationWorker>,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct UiAutomationWorker {
+    requests: Sender<Sender<Result<AutomationSelection, SelectionQueryError>>>,
+    _thread: JoinHandle<()>,
 }
 
 impl NativeUiAutomation {
@@ -77,13 +91,148 @@ impl NativeUiAutomation {
     pub fn with_snapshot(snapshot: AutomationSelection) -> Self {
         Self {
             snapshot: Some(snapshot),
+            #[cfg(windows)]
+            worker: None,
+        }
+    }
+}
+
+impl Default for NativeUiAutomation {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            let (requests, request_rx) =
+                mpsc::channel::<Sender<Result<AutomationSelection, SelectionQueryError>>>();
+            let thread = std::thread::Builder::new()
+                .name("floatbean-uia".to_owned())
+                .spawn(move || {
+                    while let Ok(response_tx) = request_rx.recv() {
+                        let result = query_windows_selection(Duration::from_millis(500));
+                        let _ = response_tx.send(result);
+                    }
+                })
+                .expect("UI Automation worker thread must start");
+            return Self {
+                snapshot: None,
+                worker: Some(UiAutomationWorker {
+                    requests,
+                    _thread: thread,
+                }),
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            Self { snapshot: None }
         }
     }
 }
 
 impl UiAutomationAdapter for NativeUiAutomation {
     fn query_selection(&mut self) -> Result<AutomationSelection, SelectionQueryError> {
-        self.snapshot.take().ok_or(SelectionQueryError::Unavailable)
+        if let Some(snapshot) = self.snapshot.take() {
+            return Ok(snapshot);
+        }
+        #[cfg(windows)]
+        {
+            let Some(worker) = self.worker.as_ref() else {
+                return Err(SelectionQueryError::Unavailable);
+            };
+            let (response_tx, response_rx) = mpsc::channel();
+            worker
+                .requests
+                .send(response_tx)
+                .map_err(|_| SelectionQueryError::Unavailable)?;
+            return response_rx
+                .recv_timeout(Duration::from_millis(500))
+                .map_err(|_| SelectionQueryError::TimedOut)?;
+        }
+        #[cfg(not(windows))]
+        {
+            Err(SelectionQueryError::Unavailable)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_selection(timeout: Duration) -> Result<AutomationSelection, SelectionQueryError> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+        UIA_TextPatternId,
+    };
+
+    let started = Instant::now();
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|_| SelectionQueryError::Unavailable)?;
+        let result = (|| {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|_| SelectionQueryError::Unavailable)?;
+            let before = automation
+                .GetFocusedElement()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            let before_handle = before
+                .CurrentNativeWindowHandle()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            let focused = fb_core::FocusId::new(before_handle.0 as u64);
+            if before
+                .CurrentIsPassword()
+                .map_err(|_| SelectionQueryError::AccessDenied)?
+                .into()
+            {
+                return Ok(AutomationSelection::password(focused));
+            }
+            let pattern: IUIAutomationTextPattern =
+                before
+                    .GetCurrentPatternAs(UIA_TextPatternId)
+                    .map_err(|_| SelectionQueryError::Unavailable)?;
+            let ranges = pattern
+                .GetSelection()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            let count = ranges
+                .Length()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            if count == 0 {
+                return Ok(AutomationSelection::readable(focused, ""));
+            }
+            let mut text = String::new();
+            for index in 0..count {
+                let range = ranges
+                    .GetElement(index)
+                    .map_err(|_| SelectionQueryError::AccessDenied)?;
+                text.push_str(
+                    &range
+                        .GetText(-1)
+                        .map_err(|_| SelectionQueryError::AccessDenied)?
+                        .to_string(),
+                );
+            }
+            if started.elapsed() > timeout {
+                return Err(SelectionQueryError::TimedOut);
+            }
+            let after: IUIAutomationElement = automation
+                .GetFocusedElement()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            let after_handle = after
+                .CurrentNativeWindowHandle()
+                .map_err(|_| SelectionQueryError::AccessDenied)?;
+            let focus_after = fb_core::FocusId::new(after_handle.0 as u64);
+            Ok(AutomationSelection {
+                focused,
+                focus_after_query: focus_after,
+                readable: true,
+                password: false,
+                text,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+        })();
+        CoUninitialize();
+        result
     }
 }
 
