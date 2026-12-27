@@ -112,6 +112,23 @@ pub fn island_overlay_view(state: &IslandOverlayState, _: &mut Cx<IslandOverlayS
                 text(format!("{} {}", state.gpu_label, state.gpu_value)).color(Color::WHITE),
             ),
         )
+        .child(
+            text(if state.activity.is_empty() {
+                ""
+            } else {
+                state.activity.as_str()
+            })
+            .key("island-activity"),
+        )
+        .child(
+            text(
+                state
+                    .progress
+                    .map_or_else(|| "".to_owned(), |progress| format!("进度 {progress}%")),
+            )
+            .key("island-progress"),
+        )
+        .child(text(state.completion.as_deref().unwrap_or("")).key("island-completion"))
 }
 
 /// Rune-backed implementation of the `IslandSurface` contract.
@@ -178,14 +195,24 @@ impl IslandSurface for RuneIslandSurface {
             self.placement = placement;
         }
         self.apply_placement(self.placement);
-        self.handle.update(|state, _| state.expanded = false);
+        self.handle.update(|state, _| {
+            state.expanded = false;
+            state.activity.clear();
+            state.progress = None;
+            state.completion = None;
+        });
         self.handle.show();
         self.visible = true;
     }
 
     fn hide(&mut self) {
         self.handle.hide();
-        self.handle.update(|state, _| state.expanded = false);
+        self.handle.update(|state, _| {
+            state.expanded = false;
+            state.activity.clear();
+            state.progress = None;
+            state.completion = None;
+        });
         self.visible = false;
     }
 
@@ -350,5 +377,8 @@ mod tests {
         assert!(runtime.find("island-surface").is_some());
         assert!(runtime.find("island-cpu").is_some());
         assert!(runtime.find("island-gpu").is_some());
+        assert!(runtime.find("island-activity").is_some());
+        assert!(runtime.find("island-progress").is_some());
+        assert!(runtime.find("island-completion").is_some());
     }
 }
