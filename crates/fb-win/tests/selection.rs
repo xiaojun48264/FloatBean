@@ -1,5 +1,5 @@
 use fb_core::{AutomationSelection, FocusId, SelectionAutomation, SelectionQueryError};
-use fb_win::{MemorySelectionAutomation, WindowsSelectionAutomation};
+use fb_win::{MemorySelectionAutomation, NativeUiAutomation, WindowsSelectionAutomation};
 
 #[test]
 fn memory_ui_automation_replacement_replays_one_query_without_clipboard_side_effects() {
@@ -15,6 +15,26 @@ fn memory_ui_automation_replacement_replays_one_query_without_clipboard_side_eff
 
 #[test]
 fn native_adapter_is_explicitly_unavailable_until_com_is_wired() {
-    let mut automation = WindowsSelectionAutomation;
+    let mut automation = WindowsSelectionAutomation::with_adapter(NativeUiAutomation::default());
     assert_eq!(automation.query(), Err(SelectionQueryError::Unavailable));
+}
+
+#[test]
+fn platform_snapshot_constructor_reads_a_real_selection_value() {
+    let mut automation = WindowsSelectionAutomation::from_snapshot(AutomationSelection::readable(
+        FocusId::new(12),
+        "platform value",
+    ));
+    assert_eq!(automation.query().unwrap().text, "platform value");
+}
+
+#[test]
+fn windows_boundary_delegates_readable_and_protected_snapshots() {
+    let mut adapter = MemorySelectionAutomation::new();
+    adapter.push_selection(AutomationSelection::readable(FocusId::new(8), "readable"));
+    adapter.push_selection(AutomationSelection::password(FocusId::new(8)));
+    let mut automation = WindowsSelectionAutomation::with_adapter(adapter);
+
+    assert_eq!(automation.query().unwrap().text, "readable");
+    assert!(automation.query().unwrap().password);
 }

@@ -1,5 +1,22 @@
-use fb_core::{SelectionAction, SelectionCompletion, SelectionFallbackReason, Ticket};
-use fb_ui::{SelectionActivityPhase, SelectionActivityPresenter};
+use fb_core::{
+    AutomationSelection, FocusId, SelectionAction, SelectionAutomation, SelectionCompletion,
+    SelectionFallbackReason, SelectionLanguage, SelectionTranslationCoordinator, Ticket,
+};
+use fb_ui::{
+    MemorySelectionTranslationDispatcher, SelectionActivityPhase, SelectionActivityPresenter,
+    SelectionShortcutController,
+};
+
+#[derive(Debug)]
+struct FakeAutomation(Option<AutomationSelection>);
+
+impl SelectionAutomation for FakeAutomation {
+    fn query(&mut self) -> Result<AutomationSelection, fb_core::SelectionQueryError> {
+        self.0
+            .take()
+            .ok_or(fb_core::SelectionQueryError::Unavailable)
+    }
+}
 
 #[test]
 fn activity_presenter_exposes_translation_and_manual_fallback_prompts() {
@@ -40,4 +57,29 @@ fn activity_presenter_marks_stale_result_without_showing_it_as_complete() {
 
     assert_eq!(activity.phase, SelectionActivityPhase::Stale);
     assert_eq!(activity.message, "已忽略过期翻译结果");
+}
+
+#[test]
+fn translate_selection_shortcut_dispatches_owned_request() {
+    let automation = FakeAutomation(Some(AutomationSelection::readable(
+        FocusId::new(7),
+        "Hello",
+    )));
+    let coordinator = SelectionTranslationCoordinator::new(automation, 500);
+    let mut controller = SelectionShortcutController::new(
+        coordinator,
+        MemorySelectionTranslationDispatcher::default(),
+        SelectionLanguage::Chinese,
+    );
+    let ticket = Ticket::new(3, 4, 5, 6);
+
+    assert!(matches!(
+        controller.on_shortcut(fb_ui::ShortcutAction::TranslateSelection, ticket),
+        Some(SelectionAction::Translate { ticket: actual, .. }) if actual == ticket
+    ));
+    let request = &controller.dispatcher().requests()[0];
+    assert_eq!(request.ticket, ticket);
+    assert_eq!(request.source, SelectionLanguage::English);
+    assert_eq!(request.target, SelectionLanguage::Chinese);
+    assert_eq!(request.text, "Hello");
 }

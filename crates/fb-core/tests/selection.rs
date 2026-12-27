@@ -180,3 +180,48 @@ fn chinese_selection_uses_requested_english_target() {
         }
     ));
 }
+
+#[test]
+fn fallback_supersedes_an_in_flight_ticket() {
+    let automation = QueueAutomation {
+        results: vec![
+            Ok(AutomationSelection::readable(FocusId::new(1), "first")),
+            Ok(AutomationSelection::password(FocusId::new(2))),
+        ],
+    };
+    let mut coordinator = SelectionTranslationCoordinator::new(automation, 500);
+    let first = Ticket::new(1, 2, 3, 4);
+    let second = Ticket::new(1, 2, 4, 5);
+
+    assert!(matches!(
+        coordinator.trigger(first, SelectionLanguage::Chinese),
+        SelectionAction::Translate { ticket, .. } if ticket == first
+    ));
+    assert!(matches!(
+        coordinator.trigger(second, SelectionLanguage::Chinese),
+        SelectionAction::Fallback {
+            ticket,
+            reason: fb_core::SelectionFallbackReason::PasswordProtected,
+            ..
+        } if ticket == second
+    ));
+    assert_eq!(
+        coordinator.complete(first, "late"),
+        SelectionCompletion::Stale {
+            ticket: first,
+            activity: "已忽略过期翻译结果",
+        }
+    );
+    assert_eq!(coordinator.active_ticket(), None);
+}
+
+#[derive(Debug)]
+struct QueueAutomation {
+    results: Vec<Result<AutomationSelection, fb_core::SelectionQueryError>>,
+}
+
+impl SelectionAutomation for QueueAutomation {
+    fn query(&mut self) -> Result<AutomationSelection, fb_core::SelectionQueryError> {
+        self.results.remove(0)
+    }
+}

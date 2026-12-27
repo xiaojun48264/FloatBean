@@ -237,6 +237,9 @@ impl<A: SelectionAutomation> SelectionTranslationCoordinator<A> {
     }
 
     pub fn trigger(&mut self, ticket: Ticket, target: SelectionLanguage) -> SelectionAction {
+        // A new trigger owns the session immediately. A failed read still supersedes a
+        // previous in-flight request so a late completion cannot publish after fallback.
+        self.active = None;
         let result = self
             .automation
             .query()
