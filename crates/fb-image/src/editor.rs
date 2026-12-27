@@ -105,7 +105,8 @@ struct EditState {
 }
 
 /// Platform-independent editor state. Pixel ownership is released on cancel and the
-/// masked crop is the only compact buffer exposed to OCR or export adapters.
+/// constructor immediately reduces the source to the selected crop. The masked crop is
+/// the only buffer exposed to OCR or export adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorSession {
     extent: crate::PixelExtent,
@@ -141,6 +142,26 @@ impl EditorSession {
         if !rect_within_extent(crop, extent) {
             return Err(EditError::OutOfBounds);
         }
+        let crop_width = usize::try_from(crop.width).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let crop_height =
+            usize::try_from(crop.height).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let source_width =
+            usize::try_from(extent.width).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let crop_x = usize::try_from(crop.x).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let crop_y = usize::try_from(crop.y).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let mut cropped_pixels =
+            vec![0u8; crop_width.saturating_mul(crop_height).saturating_mul(4)];
+        for y in 0..crop_height {
+            let source_start = (crop_y + y)
+                .saturating_mul(source_width)
+                .saturating_add(crop_x)
+                .saturating_mul(4);
+            let target_start = y.saturating_mul(crop_width).saturating_mul(4);
+            let target_end = target_start.saturating_add(crop_width.saturating_mul(4));
+            cropped_pixels[target_start..target_end].copy_from_slice(
+                &pixels[source_start..source_start + crop_width.saturating_mul(4)],
+            );
+        }
         let state = EditState {
             annotations: Vec::new(),
             occlusions: Vec::new(),
@@ -148,7 +169,7 @@ impl EditorSession {
         Ok(Self {
             extent,
             crop,
-            pixels: Some(pixels),
+            pixels: Some(cropped_pixels),
             annotations: Vec::new(),
             occlusions: Vec::new(),
             history: vec![state],
@@ -176,10 +197,6 @@ impl EditorSession {
     pub fn invalidation_reason(&self) -> Option<InvalidationReason> {
         self.invalidation
     }
-    pub fn raw_pixels(&self) -> Option<&[u8]> {
-        self.pixels.as_deref()
-    }
-
     pub fn add_annotation(&mut self, kind: AnnotationKind, rect: RectPx) -> Result<u64, EditError> {
         self.ensure_active()?;
         if rect.width == 0 || rect.height == 0 {
@@ -286,10 +303,7 @@ impl EditorSession {
             for x in 0..width {
                 let source_x = usize::try_from(self.crop.x).unwrap_or(0).saturating_add(x);
                 let source_y = usize::try_from(self.crop.y).unwrap_or(0).saturating_add(y);
-                let source_index = source_y
-                    .saturating_mul(usize::try_from(self.extent.width).unwrap_or(0))
-                    .saturating_add(source_x)
-                    .saturating_mul(4);
+                let source_index = y.saturating_mul(width).saturating_add(x).saturating_mul(4);
                 let output_index = y.saturating_mul(width).saturating_add(x).saturating_mul(4);
                 output[output_index..output_index + 4]
                     .copy_from_slice(&pixels[source_index..source_index + 4]);

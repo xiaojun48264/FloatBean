@@ -80,5 +80,20 @@ fn zero_area_and_cancel_clear_editable_pixels() {
     let mut editor = session();
     editor.cancel(InvalidationReason::UserCancelled);
     assert!(matches!(editor.masked_crop(), Err(EditError::Cancelled)));
-    assert!(editor.raw_pixels().is_none());
+}
+
+#[test]
+fn editor_reduces_source_to_selected_crop() {
+    let editor = EditorSession::new(
+        PixelExtent::new(2, 2),
+        vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+        ],
+        RectPx::new(1, 1, 1, 1),
+        Revision::new(4),
+    )
+    .unwrap();
+    let masked = editor.masked_crop().unwrap();
+    assert_eq!(masked.extent(), PixelExtent::new(1, 1));
+    assert_eq!(masked.rgba8(), &[100, 110, 120, 255]);
 }
