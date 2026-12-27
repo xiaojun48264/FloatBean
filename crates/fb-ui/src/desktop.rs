@@ -19,8 +19,8 @@ use std::time::Duration;
 use fb_core::{DisplayInfo, IslandPlacement, MemoryPlacementStore, PlacementResolver, RectPx};
 
 use crate::{
-    EscapeOutcome, IslandOverlayState, RuneIslandSurface, ShellAction, ShellState, ShortcutAction,
-    island_overlay_view,
+    EscapeOutcome, IslandOverlayState, IslandSurface, RuneIslandSurface, ShellAction, ShellState,
+    ShortcutAction, island_overlay_view,
 };
 
 const MAX_PENDING_ACTIONS: usize = 2;
@@ -150,6 +150,13 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         while let Some(action) = self.pending.pop_front() {
             let dispatch = self.handler.dispatch_with_effect(action);
             self.status = dispatch.status;
+            if let Some(island) = self.island.as_mut() {
+                if self.status.contains("正在") {
+                    island.set_activity(&self.status, None);
+                } else {
+                    island.complete_activity(&self.status);
+                }
+            }
             if dispatch.committed && action == ShellAction::ToggleIsland {
                 if let Some(island) = self.island.as_mut() {
                     island.toggle();
@@ -159,6 +166,13 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         while let Some(status) = self.handler.poll() {
             self.status = status;
+            if let Some(island) = self.island.as_mut() {
+                if self.status.contains("正在") {
+                    island.set_activity(&self.status, None);
+                } else {
+                    island.complete_activity(&self.status);
+                }
+            }
             changed = true;
         }
         changed
@@ -358,6 +372,11 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     // supplied by the host build, while this fallback manager still records conflicts and the
     // persisted binding set used to construct Rune callbacks.
     let policy_manager = crate::HotkeyManager::new(crate::MemoryShortcutRegistry::new());
+    for action in ShortcutAction::ALL {
+        if let Some(error) = policy_manager.registration_error(action) {
+            eprintln!("floatbean: shortcut policy rejected {action:?}: {error}");
+        }
+    }
     let bindings = policy_manager.bindings();
     let toggle_island = bindings
         .get(ShortcutAction::ToggleIsland)
