@@ -134,6 +134,96 @@ pub fn validate_payload_prefix(
     Ok(())
 }
 
+/// Borrowed view of a validated OCR payload. The first eight bytes contain little-endian
+/// width and height, followed by tightly packed RGBA8 pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrPayload<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: &'a [u8],
+}
+
+pub fn encode_ocr_payload(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, PayloadError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(PayloadError::InvalidDimensions)?;
+    if rgba8.len() != expected {
+        return Err(PayloadError::LengthMismatch);
+    }
+    let mut payload = Vec::with_capacity(8 + rgba8.len());
+    payload.extend_from_slice(&width.to_le_bytes());
+    payload.extend_from_slice(&height.to_le_bytes());
+    payload.extend_from_slice(rgba8);
+    validate_payload(MessageType::Ocr, &payload)?;
+    Ok(payload)
+}
+
+pub fn decode_ocr_payload(payload: &[u8]) -> Result<OcrPayload<'_>, PayloadError> {
+    validate_payload(MessageType::Ocr, payload)?;
+    let width = u32::from_le_bytes(payload[0..4].try_into().expect("validated prefix"));
+    let height = u32::from_le_bytes(payload[4..8].try_into().expect("validated prefix"));
+    Ok(OcrPayload {
+        width,
+        height,
+        rgba8: &payload[8..],
+    })
+}
+
+/// Compact handshake body used by both process ends. Bit 0 advertises OCR support and bit 1
+/// advertises translation support. Unknown bits are rejected by the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakePayload {
+    pub protocol_version: u16,
+    pub epoch: u32,
+    pub supports_ocr: bool,
+    pub supports_translation: bool,
+}
+
+impl HandshakePayload {
+    pub const LEN: usize = 7;
+
+    pub const fn new(
+        protocol_version: u16,
+        epoch: u32,
+        supports_ocr: bool,
+        supports_translation: bool,
+    ) -> Self {
+        Self {
+            protocol_version,
+            epoch,
+            supports_ocr,
+            supports_translation,
+        }
+    }
+
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let mut bytes = [0u8; Self::LEN];
+        bytes[0..2].copy_from_slice(&self.protocol_version.to_le_bytes());
+        bytes[2..6].copy_from_slice(&self.epoch.to_le_bytes());
+        bytes[6] = u8::from(self.supports_ocr) | (u8::from(self.supports_translation) << 1);
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, PayloadError> {
+        if bytes.len() < Self::LEN {
+            return Err(PayloadError::TooShort);
+        }
+        if bytes.len() != Self::LEN {
+            return Err(PayloadError::LengthMismatch);
+        }
+        let flags = bytes[6];
+        if flags & !0b11 != 0 {
+            return Err(PayloadError::InvalidLanguage);
+        }
+        Ok(Self {
+            protocol_version: u16::from_le_bytes([bytes[0], bytes[1]]),
+            epoch: u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]),
+            supports_ocr: flags & 1 != 0,
+            supports_translation: flags & 2 != 0,
+        })
+    }
+}
 /// Validate a complete message-specific body without allocating any data.
 pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(), PayloadError> {
     validate_payload_prefix(message_type, payload, payload.len())?;
@@ -439,6 +529,32 @@ mod tests {
         assert_eq!(
             FrameHeader::decode(&encoded, 0),
             Err(FrameError::ReservedFlags)
+        );
+    }
+}
+
+#[cfg(test)]
+mod ocr_codec_tests {
+    use super::*;
+
+    #[test]
+    fn ocr_codec_rejects_short_and_bad_length_frames() {
+        assert_eq!(decode_ocr_payload(&[1, 0]), Err(PayloadError::TooShort));
+        let mut payload = encode_ocr_payload(1, 1, &[0; 4]).unwrap();
+        payload.pop();
+        assert_eq!(
+            decode_ocr_payload(&payload),
+            Err(PayloadError::LengthMismatch)
+        );
+    }
+
+    #[test]
+    fn handshake_codec_round_trips_capabilities() {
+        let expected = HandshakePayload::new(PROTOCOL_VERSION, 9, true, false);
+        assert_eq!(HandshakePayload::decode(&expected.encode()), Ok(expected));
+        assert_eq!(
+            HandshakePayload::decode(&[0; 6]),
+            Err(PayloadError::TooShort)
         );
     }
 }
