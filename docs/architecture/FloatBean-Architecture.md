@@ -88,7 +88,7 @@ Rust · Rune　|　架构评审稿 v1.0　|　2026 年 12 月 26 日
 | `fb-core` | 无 | 标识、命令、事件、状态转换、质量值和业务端口。纯 Rust，测试注入时间。 |
 | `fb-metrics` | `fb-core` | 设备代次、差分基线、60 秒历史、快照与统计。 |
 | `fb-image` | `fb-core` | 物理坐标、裁切、遮挡、合成和 PNG 编码。 |
-| `fb-win` | `fb-core` | Windows 设备、取景、选区读取、文件与剪贴板适配。 |
+| `fb-win` | `fb-core`，Windows 目标额外使用 `windows` | Windows 设备、取景、UI Automation 选区读取、文件与剪贴板适配。`windows` 仅存在于 Windows 目标，不能进入核心、界面或语言包。 |
 | `fb-ui` | `fb-core` | Rune 视图、窗口句柄、焦点、动画和辅助功能。 |
 | `fb-wire` | 无 | 语言协议头、长度校验、版本协商、消息编码和解析。 |
 | `floatbean` | 以上六个库 | 组合服务、运行事件循环、启动工作进程、调度导出与资源清理。 |
