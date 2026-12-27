@@ -150,14 +150,23 @@ pub struct OfflineLanguageTaskProcess {
 
 impl Default for OfflineLanguageTaskProcess {
     fn default() -> Self {
-        Self {
-            service: TranslationService::offline_default(),
-            responses: VecDeque::new(),
-        }
+        Self::with_resource_version("1.0.0")
     }
 }
 
 impl OfflineLanguageTaskProcess {
+    pub fn with_resource_version(version: impl Into<String>) -> Self {
+        Self {
+            service: TranslationService::offline_with_version(version),
+            responses: VecDeque::new(),
+        }
+    }
+
+    pub fn set_resource_version(&mut self, version: impl Into<String>) {
+        self.service = TranslationService::offline_with_version(version);
+        self.responses.clear();
+    }
+
     pub fn take_response(&mut self) -> Option<LanguageTaskResponse> {
         self.responses.pop_front()
     }
@@ -442,6 +451,8 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         if !owns_slot
             || response.ticket.epoch != self.epoch
             || cancel_requested
+            || (!self.resource_version.is_empty()
+                && response.resource_version != self.resource_version)
             || response.resource_version != response.ticket.resource_version
         {
             if owns_slot {
@@ -466,6 +477,21 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
 
     pub fn restart(&mut self) -> ProcessRestart {
         self.restart_with_resource_version(self.resource_version.clone())
+    }
+
+    /// Replace the active resource set while retaining the caller's epoch. This is used when the
+    /// desktop runtime swaps packaged language resources but its UI ticket source has not
+    /// restarted. In-flight work is retained for an explicit retry with the new version.
+    pub fn reconfigure_resource_version(&mut self, resource_version: impl Into<String>) {
+        self.resource_version = resource_version.into();
+        if let Some(entry) = self.running.take() {
+            self.retryable
+                .insert(entry.request.ticket.clone(), entry.request);
+        }
+        for entry in self.waiting.drain(..) {
+            self.retryable
+                .insert(entry.request.ticket.clone(), entry.request);
+        }
     }
 
     pub fn restart_with_resource_version(

@@ -620,6 +620,14 @@ impl TranslationService<DeterministicTranslator> {
         }
         service
     }
+
+    pub fn offline_with_version(version: impl Into<String>) -> Self {
+        let mut service = Self::offline_default();
+        let version = version.into();
+        service.chinese.version = version.clone();
+        service.english.version = version;
+        service
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

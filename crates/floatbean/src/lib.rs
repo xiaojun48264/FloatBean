@@ -96,6 +96,12 @@ impl<A: SelectionAutomation> SelectionRuntime<A> {
         self.controller.coordinator_mut().invalidate(ticket);
     }
 
+    fn invalidate_active(&mut self) {
+        if let Some(ticket) = self.controller.coordinator().active_ticket() {
+            self.controller.coordinator_mut().invalidate(ticket);
+        }
+    }
+
     pub fn pending_requests(&self) -> &[SelectionTranslationRequest] {
         self.controller.dispatcher().pending()
     }
@@ -148,8 +154,10 @@ impl RuntimeLanguageBridge {
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
         let version = version.into();
         self.resource_version = version.clone();
-        self.coordinator = LanguageTaskCoordinator::new(OfflineLanguageTaskProcess::default(), 1)
-            .with_resource_version(version);
+        self.coordinator
+            .process_mut()
+            .set_resource_version(version.clone());
+        self.coordinator.reconfigure_resource_version(version);
     }
 
     fn poll(&mut self) -> Vec<(Ticket, LanguageTaskResult)> {
@@ -222,6 +230,11 @@ impl Runtime {
                 _ => self.selection.complete(ticket, String::new()),
             })
             .collect()
+    }
+
+    pub fn set_resource_version(&mut self, version: impl Into<String>) {
+        self.selection.invalidate_active();
+        self.language.set_resource_version(version);
     }
 }
 
@@ -311,6 +324,30 @@ mod tests {
         assert!(matches!(
             runtime.poll_language().as_slice(),
             [SelectionCompletion::Accepted { text, .. }] if text == "Hello"
+        ));
+    }
+
+    #[test]
+    fn resource_version_update_restarts_bridge_without_dropping_translation_path() {
+        let mut runtime = Runtime {
+            identity: CoreIdentity::current(),
+            protocol_version: fb_wire::PROTOCOL_VERSION,
+            selection: SelectionRuntime::new(WindowsSelectionAutomation::with_adapter(
+                fb_win::MemorySelectionAutomation::with_response(AutomationSelection::readable(
+                    FocusId::new(3),
+                    "Hello",
+                )),
+            )),
+            language: RuntimeLanguageBridge::default(),
+        };
+        runtime.set_resource_version("2.0.0");
+        let ticket = Ticket::new(1, 9, 1, 3);
+        runtime
+            .handle_shortcut(ShortcutAction::TranslateSelection, ticket)
+            .expect("selection should dispatch after resource update");
+        assert!(matches!(
+            runtime.poll_language().as_slice(),
+            [SelectionCompletion::Accepted { text, .. }] if text == "你好"
         ));
     }
 }
