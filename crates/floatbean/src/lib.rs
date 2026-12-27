@@ -15,7 +15,7 @@ use fb_core::{
 use fb_image::{
     AnnotationKind, CaptureCoordinator, CaptureError, CaptureIntent, Composite, CompositeRequest,
     DesktopFrame, DisplayOutput, DisplayTopology, EditorSession, FrameSource, FrameStatus,
-    HideReceipt, MaskColor, OverlayController, PhysicalTarget, PixelExtent, SurfaceId,
+    HideReceipt, MaskColor, OverlayController, PhysicalTarget, PixelExtent, StatusEntry, SurfaceId,
 };
 use fb_language::{
     Language as ProcessLanguage, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskRequest,
@@ -575,7 +575,18 @@ impl CaptureRuntime {
         let crop = editor
             .masked_crop()
             .map_err(|_| fb_image::EditError::Cancelled)?;
+        let display_label = self
+            .last_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.local_label().to_owned())
+            .unwrap_or_else(|| "display".to_owned());
         let composite = CompositeRequest::new(crop, next_revision)
+            .map_err(|_| fb_image::EditError::Cancelled)?
+            .with_status(
+                StatusEntry::new("显示器", display_label)
+                    .map_err(|_| fb_image::EditError::Cancelled)?,
+            )
+            .with_island_summary("截图已捕获")
             .map_err(|_| fb_image::EditError::Cancelled)?
             .render()
             .map_err(|_| fb_image::EditError::Cancelled)?;
@@ -780,6 +791,12 @@ impl CaptureRuntime {
                 .masked_crop()
                 .map_err(|_| CaptureError::CaptureUnavailable)?;
             let composite = CompositeRequest::new(crop, revision)
+                .map_err(|_| CaptureError::CaptureUnavailable)?
+                .with_status(
+                    StatusEntry::new("显示器", snapshot.local_label().to_owned())
+                        .map_err(|_| CaptureError::CaptureUnavailable)?,
+                )
+                .with_island_summary("截图已捕获")
                 .map_err(|_| CaptureError::CaptureUnavailable)?
                 .render()
                 .map_err(|_| CaptureError::CaptureUnavailable)?;
@@ -1021,7 +1038,14 @@ impl Runtime {
             .and_then(|editor| editor.masked_crop().ok());
         if let Some(crop) = crop {
             if let Ok(request) = CompositeRequest::new(crop, revision) {
-                if let Ok(request) = request.with_translation(text.to_owned()) {
+                let request = request
+                    .with_status(
+                        StatusEntry::new("显示器", "截图结果")
+                            .expect("static composition status is within limits"),
+                    )
+                    .with_island_summary("截图翻译")
+                    .and_then(|request| request.with_translation(text.to_owned()));
+                if let Ok(request) = request {
                     if let Ok(composite) = request.render() {
                         self.capture.last_composite = Some(composite);
                     }
@@ -1450,20 +1474,12 @@ mod tests {
             .expect("memory capture should satisfy the image contracts");
         assert_eq!(receipt.extent, PixelExtent::new(160, 96));
         assert_eq!(capture.last_receipt(), Some(&receipt));
-        assert_eq!(
-            capture
-                .last_composite()
-                .expect("composite is retained")
-                .extent(),
-            receipt.extent
-        );
-        assert_eq!(
-            capture
-                .last_composite()
-                .expect("composite is retained")
-                .revision(),
-            Revision::new(7)
-        );
+        let composite = capture.last_composite().expect("composite is retained");
+        assert_eq!(composite.extent().width, receipt.extent.width);
+        assert!(composite.extent().height > receipt.extent.height);
+        assert_eq!(composite.status_count(), 1);
+        assert!(composite.has_island_summary());
+        assert_eq!(composite.revision(), Revision::new(7));
     }
 
     #[test]
