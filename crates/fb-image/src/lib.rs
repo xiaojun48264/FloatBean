@@ -4,6 +4,8 @@ use fb_core::api_version;
 
 mod capture;
 pub use capture::*;
+mod editor;
+pub use editor::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelExtent {
