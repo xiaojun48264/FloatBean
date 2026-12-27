@@ -2,7 +2,7 @@
 
 [架构正文](../FloatBean-Architecture.md) · [交互版](../FloatBean-Architecture.html) · [产品验收原文](../../FloatBean.md) · [回归矩阵](regression-matrix.csv)
 
-本目录是独立 Cargo 工作区。原型只用于验证依赖方向、编译与链接成本、状态规则和 Rune 内存交互。代码不进入桌面事件循环。运行测试无需截图、真实模型、管理员权限或系统热键注册。
+本目录是独立 Cargo 工作区。原型只用于验证依赖方向、编译与链接成本、状态规则和 Rune 内存交互。代码不进入桌面事件循环。运行测试无需截图、真实模型、管理员权限或系统热键注册。本目录中的 `Measure-Build.ps1`、`Compare-Build.ps1` 和 `Test-BuildComparison.ps1` 只服务于这个独立工作区及其历史记录。当前生产工程的格式 2 测量与 Q6 门禁统一使用项目根目录的 `scripts/` 脚本。
 
 **本轮结果**　17 项核心测试与 3 项 Rune 测试通过。6 组构建实验记录 247 次 Cargo 调用，包括 1 次发布构建。客户端真机验收、模型效果、常驻开销和 8 小时稳定性仍待实现后验证。
 
@@ -12,20 +12,26 @@
 | --- | --- | --- |
 | 改计时、采样、协议或票据 | `-Scope Core` | 查依赖图，运行 17 项规则测试并核对必测名称。没有 Rune 编译。 |
 | 改 UI、锁文件或计划合并 | `-Scope Full` | 额外检查全工作区所有目标，实际链接样本，并运行 3 项 Rune 测试。 |
-| 检查耗时判定逻辑 | `Test-BuildComparison.ps1` | 用随附记录构造 16 种异常，确认不会误报正常。无需 Rust 工具链。 |
-| 复查编译耗时 | `Measure-Build.ps1` 和 `Compare-Build.ps1` | 含冷构建、无改动重跑、改规则和改 UI。使用离线锁定依赖。 |
+| 检查生产耗时判定逻辑 | `scripts/Test-BuildGate.ps1` | 覆盖格式 2、受影响包、Language 场景、阶段原因和 Q6 双阈值。无需 Rust 工具链。 |
+| 复查生产编译耗时 | `scripts/Measure-Build.ps1` 和 `scripts/Compare-Build.ps1` | 生成并比较格式 2 记录，含冷构建、无改动重跑、改规则、改 UI、Language 和受影响包。使用离线锁定依赖。 |
+| 复现独立验证工作区 | 本目录内的 `Test-Architecture.ps1` 与 `Test-BuildComparison.ps1` | 仅覆盖本目录的历史原型与随附格式 1 记录，不作为生产门禁。 |
 | 记录正式产品验收 | [regression-matrix.csv](regression-matrix.csv) | I01 至 Q01 共 26 条，含输入、通过证据、现有测试范围及待填栏。 |
 
-在 PowerShell 7.2 或以上版本中进入本说明所在目录。复现本轮数据采用 Rust 与 Cargo 1.99.1、Windows 11 x64、MSVC 构建工具和 Windows SDK。先确保 `rustc -Vv` 的目标为 `x86_64-pc-windows-msvc`。
+在 PowerShell 7.2 或以上版本中从项目根目录运行生产脚本。复现本轮数据采用 Rust 与 Cargo 1.99.1、Windows 11 x64、MSVC 构建工具和 Windows SDK。先确保 `rustc -Vv` 的目标为 `x86_64-pc-windows-msvc`。
 
 ```powershell
-# 从项目根目录进入
-Set-Location -LiteralPath ./docs/architecture/verification
+# 当前生产工程的规则检查与格式 2 Q6 门禁
+Set-Location -LiteralPath .
+
+pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Core
+pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Full -Workers 3
+pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1
 
 # 仅首次或本地依赖缓存缺失时联网获取
 cargo fetch --locked
 
-# 规则检查、完整检查和对比脚本自检
+# 仅在需要复现独立验证工作区时运行这些脚本
+Set-Location -LiteralPath ./docs/architecture/verification
 pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Core
 pwsh -NoProfile -File ./Test-Architecture.ps1 -Scope Full -Workers 3
 pwsh -NoProfile -File ./Test-BuildComparison.ps1
@@ -60,10 +66,11 @@ cargo build --locked --offline -p fb-ui-check --bin fb-link-check
 ## 3　如何复测编译性能
 
 ```powershell
-# 每次创建独立源码副本与目标目录。先后执行，避免两次测量相互竞争
-pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 3 -Rounds 5 -WithRelease
-pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 8 -Rounds 5
-pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 3 -Rounds 5 -DesktopSubset
+# 从项目根目录运行。每次创建独立源码副本与目标目录，先后执行以避免两次测量相互竞争
+Set-Location -LiteralPath .
+pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope Full -Workers 3 -Rounds 5 -WithRelease -OutputDirectory ./artifacts/build/default-j3
+pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope Full -Workers 8 -Rounds 5 -OutputDirectory ./artifacts/build/default-j8
+pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope UI -Workers 3 -Rounds 5 -DesktopSubset -OutputDirectory ./artifacts/build/subset-j3
 ```
 
 每条命令会显示工作副本位置。在临时目录中单独保存 `samples.csv`、`samples.json`、`toolchain.txt`、每次命令的日志和 Cargo 计时报告。每行还记录受影响包以及编译、链接、排队、测试和缓存恢复阶段。可用 `-WorkRoot` 指向有足够空间的本地目录。不会清理当前项目缓存或改写原文件。测量结束后自行保留结果与报告，临时工作副本内的目标目录可按需清理。
@@ -82,10 +89,11 @@ pwsh -NoProfile -File ./Measure-Build.ps1 -Workers 3 -Rounds 5 -DesktopSubset
 ## 4　判断变慢与排除误判
 
 ```powershell
-# 用附件回放同一功能集和并行度的两轮样本
-pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./results/default-j3.csv -Sample ./results/repeat-j3.csv
-pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./results/default-j8.csv -Sample ./results/repeat-j8.csv
-pwsh -NoProfile -File ./Compare-Build.ps1 -Baseline ./results/subset-j3.csv -Sample ./results/subset-repeat-j3.csv
+# 用根脚本回放同一功能集和并行度的两轮格式 2 样本
+Set-Location -LiteralPath .
+pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline ./artifacts/build/default-j3/samples.csv -Sample ./artifacts/build/repeat-j3/samples.csv
+pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline ./artifacts/build/default-j8/samples.csv -Sample ./artifacts/build/repeat-j8/samples.csv
+pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline ./artifacts/build/subset-j3/samples.csv -Sample ./artifacts/build/subset-repeat-j3/samples.csv
 ```
 
 实测时将两个路径替换为**同一机器**的旧版和新版 `samples.csv`。各自保留同名 JSON。脚本校验工作区根清单、锁文件、工具链、任务数、功能集、受影响包、缓存键、试次与命令。操作者仍需核对操作系统、硬件、电源策略、构建环境变量、编译缓存和后台负载。换工具链或依赖后单独建基线，跨配置实验只做描述性比较。缺失阶段数据、工具链不一致或缓存污染会使检查失败。
