@@ -1,0 +1,163 @@
+use fb_core::{
+    DiagnosticLog, DiagnosticRecord, DurationBucket, IslandMetric, IslandPlacementMode,
+    IslandPreferences, LanguagePreference, OfflineResourceState, Preferences, PreferencesStore,
+    SettingsError,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("floatbean-{name}-{nonce}.json"))
+}
+
+#[test]
+fn defaults_cover_product_settings_and_validate_ranges() {
+    let p = Preferences::default();
+    assert_eq!(p.schema_version, 1);
+    assert_eq!(p.island.placement_mode, IslandPlacementMode::PrimaryDisplay);
+    assert_eq!(
+        p.island.primary_metrics,
+        vec![IslandMetric::Cpu, IslandMetric::Gpu]
+    );
+    assert_eq!(p.language, LanguagePreference::default());
+    assert!(p.validate().is_ok());
+}
+
+#[test]
+fn save_and_load_round_trip_preferences() {
+    let path = temp_path("roundtrip");
+    let mut p = Preferences::default();
+    p.island.placement_mode = IslandPlacementMode::EveryDisplay;
+    p.island.primary_metrics = vec![IslandMetric::Memory];
+    p.language.offline_resource = OfflineResourceState::Ready;
+    let store = PreferencesStore::at(&path);
+    store.save(&p).unwrap();
+    let loaded = store.load().unwrap().preferences;
+    assert_eq!(
+        loaded.island.placement_mode,
+        IslandPlacementMode::EveryDisplay
+    );
+    assert_eq!(
+        loaded.language.offline_resource,
+        OfflineResourceState::Ready
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn corrupt_field_resets_only_that_field_and_keeps_compatible_values() {
+    let path = temp_path("corrupt");
+    std::fs::write(&path, r#"{"schemaVersion":1,"island":{"placementMode":"every-display","hoverDelayMs":-1},"language":{"target":"zh"}}"#).unwrap();
+    let result = PreferencesStore::at(&path).load().unwrap();
+    assert_eq!(
+        result.preferences.island.placement_mode,
+        IslandPlacementMode::EveryDisplay
+    );
+    assert_eq!(
+        result.preferences.island.hover_delay_ms,
+        IslandPreferences::default().hover_delay_ms
+    );
+    assert_eq!(
+        result.preferences.language.target,
+        LanguagePreference::default().target
+    );
+    assert!(
+        result
+            .reset_fields
+            .iter()
+            .any(|f| f == "island.hover_delay_ms")
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn newer_schema_is_preserved_without_overwriting() {
+    let path = temp_path("newer");
+    let original = r#"{"schemaVersion":99,"future":true}"#;
+    std::fs::write(&path, original).unwrap();
+    let error = PreferencesStore::at(&path).load().unwrap_err();
+    assert!(matches!(error, SettingsError::UnsupportedSchema(99)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn diagnostics_are_bounded_and_export_contains_only_allowed_fields() {
+    let mut log = DiagnosticLog::new("1.2.3");
+    for id in 0..105 {
+        log.record(DiagnosticRecord::new(
+            "capture",
+            17,
+            id,
+            DurationBucket::Short,
+        ));
+    }
+    assert_eq!(log.len(), 100);
+    let preview = log.preview();
+    assert!(!preview.contains("C:\\"));
+    assert!(!preview.contains("window"));
+    assert!(preview.contains("capture,17,1.2.3,104,short"));
+}
+
+#[test]
+fn invalid_hotkey_update_keeps_existing_configuration() {
+    let path = temp_path("hotkey");
+    let store = PreferencesStore::at(&path);
+    let p = Preferences::default();
+    store.save(&p).unwrap();
+    let old = p.hotkeys.capture_region.clone();
+    let result = store.update(|candidate| {
+        candidate.hotkeys.capture_region = old.clone();
+        candidate.hotkeys.capture_translation = old.clone();
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        store.load().unwrap().preferences.hotkeys.capture_region,
+        old
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn malformed_primary_uses_compatible_backup() {
+    let path = temp_path("backup");
+    let backup = path.with_extension("bak");
+    std::fs::write(&path, "not-json").unwrap();
+    std::fs::write(
+        &backup,
+        r#"{"schemaVersion":1,"island":{"placementMode":"pointer-display"}}"#,
+    )
+    .unwrap();
+    let result = PreferencesStore::at(&path).load().unwrap();
+    assert_eq!(
+        result.preferences.island.placement_mode,
+        IslandPlacementMode::PointerDisplay
+    );
+    assert!(result.reset_fields.iter().any(|f| f == "preferences"));
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(backup);
+}
+
+#[test]
+fn legacy_schema_is_migrated_on_explicit_migrate_load() {
+    let path = temp_path("migrate");
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":0,"island":{"placementMode":"pointer-display"}}"#,
+    )
+    .unwrap();
+    let result = PreferencesStore::at(&path).load_and_migrate().unwrap();
+    assert!(result.migrated);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"schemaVersion\":1"));
+    assert_eq!(
+        result.preferences.island.placement_mode,
+        IslandPlacementMode::PointerDisplay
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}
