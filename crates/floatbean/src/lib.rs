@@ -27,6 +27,30 @@ impl RuntimeTranslationDispatcher {
     pub fn take_pending(&mut self) -> Vec<SelectionTranslationRequest> {
         std::mem::take(&mut self.requests)
     }
+
+    /// Encode queued selection requests for the existing language-process wire boundary.
+    pub fn take_wire_requests(&mut self) -> Result<Vec<(Ticket, Vec<u8>)>, fb_wire::PayloadError> {
+        let encoded = self
+            .requests
+            .iter()
+            .map(|request| {
+                let source = selection_language_code(request.source);
+                let target = selection_language_code(request.target);
+                fb_wire::encode_translate_payload(source, target, &request.text)
+                    .map(|payload| (request.ticket, payload))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.requests.clear();
+        Ok(encoded)
+    }
+}
+
+const fn selection_language_code(language: SelectionLanguage) -> u8 {
+    match language {
+        SelectionLanguage::Auto => 0,
+        SelectionLanguage::Chinese => 1,
+        SelectionLanguage::English => 2,
+    }
 }
 
 impl fb_ui::SelectionTranslationDispatcher for RuntimeTranslationDispatcher {
@@ -69,6 +93,10 @@ impl<A: SelectionAutomation> SelectionRuntime<A> {
 
     pub fn take_pending_requests(&mut self) -> Vec<SelectionTranslationRequest> {
         self.controller.dispatcher_mut().take_pending()
+    }
+
+    pub fn take_wire_requests(&mut self) -> Result<Vec<(Ticket, Vec<u8>)>, fb_wire::PayloadError> {
+        self.controller.dispatcher_mut().take_wire_requests()
     }
 }
 
@@ -137,5 +165,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(runtime.selection_mut().pending_requests().len(), 1);
+        let wire = runtime.selection_mut().take_wire_requests().unwrap();
+        assert_eq!(wire[0].0, ticket);
+        assert_eq!(
+            fb_wire::decode_translate_payload(&wire[0].1).unwrap().text,
+            "Hello"
+        );
     }
 }
