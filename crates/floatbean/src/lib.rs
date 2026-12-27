@@ -507,6 +507,9 @@ impl CaptureRuntime {
     }
 
     pub fn capture(&mut self, revision: Revision) -> Result<RuntimeCaptureReceipt, CaptureError> {
+        if self.capture_active() {
+            self.cancel_editor();
+        }
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
         let snapshot = Snapshot::at(self.clock.now(), "memory-display".to_owned(), Vec::new());
@@ -986,6 +989,17 @@ mod tests {
                 .revision(),
             Revision::new(7)
         );
+    }
+
+    #[test]
+    fn capture_runtime_keeps_editor_session_until_cancel_or_submit() {
+        let mut capture = CaptureRuntime::default();
+        capture.capture(Revision::new(7)).unwrap();
+        assert!(capture.capture_active());
+        assert!(capture.editor().is_some());
+        capture.cancel_editor();
+        assert!(!capture.capture_active());
+        assert!(capture.editor().is_none());
     }
 
     #[test]

@@ -623,6 +623,30 @@ impl MemoryInstanceBroker {
             .copied()
             .unwrap_or(0)
     }
+
+    /// Send an activation request to the already-owned instance.  This is the testable seam used
+    /// by native single-instance adapters when their platform API supports message forwarding.
+    pub fn send_activate(&self, app_id: &str) -> bool {
+        let mut state = self.state.lock().expect("instance broker lock poisoned");
+        if state.owners.contains(app_id) {
+            *state.wakes.entry(app_id.to_owned()).or_default() += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_activation(&self, app_id: &str) -> bool {
+        let mut state = self.state.lock().expect("instance broker lock poisoned");
+        let Some(count) = state.wakes.get_mut(app_id) else {
+            return false;
+        };
+        if *count == 0 {
+            return false;
+        }
+        *count -= 1;
+        true
+    }
 }
 
 pub trait CleanupAdapter {
