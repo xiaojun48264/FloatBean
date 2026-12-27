@@ -29,7 +29,6 @@ name = "fb-image"
 version = "0.1.0"
 dependencies = [
  "fb-core",
- "fb-metrics",
 ]
 
 [[package]]
