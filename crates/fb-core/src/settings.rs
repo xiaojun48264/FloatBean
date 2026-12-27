@@ -801,8 +801,9 @@ pub struct DiagnosticLog {
 pub type Diagnostics = DiagnosticLog;
 impl DiagnosticLog {
     pub fn new(version: impl Into<String>) -> Self {
+        let version = version.into();
         Self {
-            version: version.into(),
+            version: safe_token(&version),
             records: Vec::new(),
         }
     }
