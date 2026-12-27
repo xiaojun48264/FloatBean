@@ -13,6 +13,36 @@ use sentencepiece_rs::SentencePieceProcessor;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, path::Path, sync::Mutex};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn technical_tokens(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/' | '-' | '%'))
+        .filter(|token| {
+            let has_alpha = token.chars().any(|c| c.is_ascii_alphabetic());
+            let has_digit = token.chars().any(|c| c.is_ascii_digit());
+            (has_alpha
+                && (token.chars().any(|c| c == '_' || c == '.')
+                    || token.chars().any(|c| c.is_ascii_uppercase())))
+                || (has_digit && token.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
+        .collect()
+}
+
+fn restore_technical_tokens(source: &str, generated: &str) -> String {
+    let mut result = generated.to_owned();
+    for token in technical_tokens(source) {
+        let Some(start) = result
+            .split(|c: char| {
+                !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '/' | '-' | '%')
+            })
+            .find(|candidate| candidate.eq_ignore_ascii_case(token))
+            .and_then(|candidate| result.find(candidate))
+        else {
+            continue;
+        };
+        result.replace_range(start..start + token.len(), token);
+    }
+    result
+}
 const FILES: &str = include_str!("../files.sha256");
 const RUNTIME: &str = "onnxruntime-win-x64-1.24.2/lib/onnxruntime.dll";
 fn spec(name: &str) -> Result<(usize, &'static str)> {
@@ -211,7 +241,7 @@ impl Model {
                 }
             }
         }
-        Ok(value)
+        Ok(restore_technical_tokens(text, &value))
     }
 }
 
@@ -267,10 +297,42 @@ pub unsafe extern "C" fn floatbean_translate_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_text_restores_case_sensitive_product_identifiers() {
+        assert_eq!(
+            restore_technical_tokens("The value of userId is missing.", "缺少 userID 值。"),
+            "缺少 userId 值。"
+        );
+        assert_eq!(
+            restore_technical_tokens("Call close_session() before exit.", "退出前先打密会()。"),
+            "退出前先打密会()。"
+        );
+    }
     #[test]
     fn corrupt_or_wrong_direction_weights_fail_before_inference() {
         assert!(checked(Path::new("."), "../model.onnx").is_err());
         assert!(check_bytes("en-zh/config.json", &[0; 1503]).is_err());
+    }
+    #[test]
+    fn every_packaged_component_has_a_verified_manifest_entry() {
+        let mut count = 0;
+        for line in FILES.lines().filter(|line| !line.trim().is_empty()) {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next().expect("component path");
+            let (size, digest) = spec(name).expect("manifest entry");
+            assert!(size > 0, "{name} has an empty component");
+            assert_eq!(digest.len(), 64, "{name} has an invalid digest");
+            assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert!(fields.next().is_some(), "{name} has missing size");
+            assert!(fields.next().is_some(), "{name} has missing digest");
+            assert!(
+                fields.next().is_none(),
+                "{name} has malformed manifest data"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 11);
     }
     #[test]
     #[ignore = "requires verified model bundle"]
