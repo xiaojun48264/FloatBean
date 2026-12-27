@@ -45,3 +45,6 @@ pub use settings::*;
 
 mod selection;
 pub use selection::*;
+
+mod install;
+pub use install::*;
