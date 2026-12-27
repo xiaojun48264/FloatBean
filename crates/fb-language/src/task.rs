@@ -112,6 +112,7 @@ pub enum LanguageTaskFailure {
     QueueFull,
     EpochMismatch,
     Duplicate,
+    TicketMismatch,
     UnknownTicket,
     CancelTimeout,
     ProcessUnavailable,
@@ -124,6 +125,7 @@ impl fmt::Display for LanguageTaskFailure {
             Self::QueueFull => "queue_full",
             Self::EpochMismatch => "epoch_mismatch",
             Self::Duplicate => "duplicate",
+            Self::TicketMismatch => "ticket_mismatch",
             Self::UnknownTicket => "unknown_ticket",
             Self::CancelTimeout => "cancel_timeout",
             Self::ProcessUnavailable => "process_unavailable",
@@ -254,6 +256,10 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
             self.retryable.insert(request.ticket.clone(), request);
             return Err(LanguageTaskFailure::EpochMismatch);
         }
+        if request.ticket.target != request.target {
+            self.retryable.insert(request.ticket.clone(), request);
+            return Err(LanguageTaskFailure::TicketMismatch);
+        }
         if !self.resource_version.is_empty()
             && request.ticket.resource_version != self.resource_version
         {
@@ -268,7 +274,15 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         // A newer revision from the same session replaces the old intent. The running process
         // keeps its slot until cancel acknowledgement or timeout, while queued work is removed
         // immediately.
-        self.cancel_older_source(request.ticket.session, request.ticket.revision)?;
+        if let Err(error) =
+            self.cancel_older_source(request.ticket.session, request.ticket.revision)
+        {
+            // Preserve the newer intent when the process cannot accept the cancellation. The
+            // running ticket remains owned by the process boundary and may be retired by a later
+            // acknowledgement or timeout, while an explicit retry can still recover this request.
+            self.retryable.insert(request.ticket.clone(), request);
+            return Err(error);
+        }
 
         if self.running.is_none() {
             match self.process.submit(&request) {
@@ -487,21 +501,8 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         session: u64,
         revision: u64,
     ) -> Result<(), LanguageTaskFailure> {
-        if let Some(running) = self.running.as_mut()
-            && running.request.ticket.session == session
-            && running.request.ticket.revision < revision
-            && !running.cancel_requested
-        {
-            running.cancel_requested = true;
-            let ticket = running.request.ticket.clone();
-            let disposition = self.process.cancel(ticket.clone())?;
-            self.events.push(TaskEvent::Cancelled {
-                ticket: ticket.clone(),
-            });
-            if disposition == CancelDisposition::Acknowledged {
-                self.release_running(ticket);
-            }
-        }
+        // Remove stale queued work before releasing a running slot. `release_running` dispatches
+        // immediately, so purging afterwards could accidentally start an older revision.
         let mut removed = Vec::new();
         self.waiting.retain(|entry| {
             let same_source =
@@ -513,6 +514,36 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
         });
         for ticket in removed {
             self.events.push(TaskEvent::Cancelled { ticket });
+        }
+
+        let mut cancel_ticket = None;
+        if let Some(running) = self.running.as_mut()
+            && running.request.ticket.session == session
+            && running.request.ticket.revision < revision
+            && !running.cancel_requested
+        {
+            running.cancel_requested = true;
+            cancel_ticket = Some(running.request.ticket.clone());
+        }
+
+        if let Some(ticket) = cancel_ticket {
+            let disposition = match self.process.cancel(ticket.clone()) {
+                Ok(disposition) => disposition,
+                Err(error) => {
+                    if let Some(running) = self.running.as_mut()
+                        && running.request.ticket == ticket
+                    {
+                        running.cancel_requested = false;
+                    }
+                    return Err(error);
+                }
+            };
+            self.events.push(TaskEvent::Cancelled {
+                ticket: ticket.clone(),
+            });
+            if disposition == CancelDisposition::Acknowledged {
+                self.release_running(ticket);
+            }
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ use fb_language::{
 struct FakeProcess {
     submitted: Vec<LanguageTaskRequest>,
     cancelled: Vec<fb_language::LanguageTicket>,
+    fail_cancel: bool,
 }
 impl LanguageTaskProcess for FakeProcess {
     fn submit(&mut self, request: &LanguageTaskRequest) -> Result<(), LanguageTaskFailure> {
@@ -18,6 +19,9 @@ impl LanguageTaskProcess for FakeProcess {
         ticket: fb_language::LanguageTicket,
     ) -> Result<CancelDisposition, LanguageTaskFailure> {
         self.cancelled.push(ticket);
+        if self.fail_cancel {
+            return Err(LanguageTaskFailure::ProcessUnavailable);
+        }
         Ok(CancelDisposition::AwaitingAck)
     }
 }
@@ -150,4 +154,59 @@ fn accepted_result_dispatches_the_next_waiting_task() {
             .discarded
     );
     assert_eq!(manager.current_ticket(), Some(next.ticket()));
+}
+
+#[test]
+fn same_source_update_purges_queued_old_revision_before_dispatch() {
+    let mut manager = LanguageTaskCoordinator::new(FakeProcess::default(), 1);
+    let running = request(1, 1, 7);
+    let old_waiting = request(2, 1, 7);
+    let other = request(3, 1, 8);
+    let update = request(4, 2, 7);
+    manager.submit(running.clone()).unwrap();
+    manager.submit(old_waiting).unwrap();
+    manager.submit(other.clone()).unwrap();
+    manager.submit(update.clone()).unwrap();
+    assert_eq!(manager.waiting_len(), 2);
+    manager.cancel_ack(running.ticket()).unwrap();
+    assert_eq!(manager.current_ticket(), Some(other.ticket()));
+    assert_eq!(manager.retryable(update.ticket()), None);
+}
+
+#[test]
+fn submit_rejects_request_target_that_disagrees_with_ticket() {
+    let mut manager = LanguageTaskCoordinator::new(FakeProcess::default(), 1);
+    let ticket = fb_language::LanguageTicket::new(1, 7, 1, 1, "resource-v1")
+        .for_language(fb_language::Language::English, 1);
+    let request = LanguageTaskRequest::new(
+        ticket.clone(),
+        "Hello",
+        fb_language::Language::Chinese,
+        fb_language::Language::Chinese,
+    );
+    assert_eq!(
+        manager.submit(request.clone()),
+        Err(LanguageTaskFailure::TicketMismatch)
+    );
+    assert_eq!(manager.retryable(ticket), Some(&request));
+}
+
+#[test]
+fn failed_cancel_preserves_new_intent_and_restores_cancel_state() {
+    let mut manager = LanguageTaskCoordinator::new(
+        FakeProcess {
+            fail_cancel: true,
+            ..FakeProcess::default()
+        },
+        1,
+    );
+    let old = request(1, 1, 7);
+    let update = request(2, 2, 7);
+    manager.submit(old.clone()).unwrap();
+    assert_eq!(
+        manager.submit(update.clone()),
+        Err(LanguageTaskFailure::ProcessUnavailable)
+    );
+    assert!(!manager.is_cancel_requested(old.ticket()));
+    assert_eq!(manager.retryable(update.ticket()), Some(&update));
 }
