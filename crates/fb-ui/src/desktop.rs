@@ -274,7 +274,6 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         .to_string();
     let app = App::new(spec)
         .with_state(DesktopAppState::new(handler))
-        .windowless()
         .keep_running()
         .global_shortcut(toggle_island.as_str(), on_toggle::<H>)
         .global_shortcut(capture_region.as_str(), on_capture::<H>)
