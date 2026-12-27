@@ -586,11 +586,23 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
         return Err(ProcessError::Protocol("ocr_not_supported"));
     }
     let epoch = handshake.epoch;
-    let translation_supported = translation_service
+    let (translation_supported_chinese, translation_supported_english) = translation_service
         .as_ref()
-        .is_some_and(|service| service.translation_available());
-    let response =
-        HandshakePayload::new(PROTOCOL_VERSION, epoch, true, translation_supported).encode();
+        .map(|service| {
+            (
+                service.direction_available(Language::Chinese),
+                service.direction_available(Language::English),
+            )
+        })
+        .unwrap_or((false, false));
+    let response = HandshakePayload::with_translation_directions(
+        PROTOCOL_VERSION,
+        epoch,
+        true,
+        translation_supported_chinese,
+        translation_supported_english,
+    )
+    .encode();
     write_frame(
         &mut writer,
         MessageType::Handshake,
@@ -783,5 +795,6 @@ pub mod translation;
 pub use translation::{
     DeterministicTranslator, Language, QualityCase, QualityReport, ResourceManifest,
     TranslationFailure, TranslationRequest, TranslationResponse, TranslationService,
-    TranslationTicket, Translator, detect_language, evaluate_quality,
+    TranslationTicket, Translator, detect_language, evaluate_quality, evaluate_translator_quality,
+    fixed_quality_cases,
 };

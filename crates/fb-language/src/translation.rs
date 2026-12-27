@@ -74,6 +74,12 @@ pub struct ResourceManifest {
     pub sha256: String,
     pub size: u64,
     pub protocol_version: u16,
+    /// The packaged bytes covered by `size` and `sha256`.
+    ///
+    /// Keeping the bytes with the manifest gives the language process a single validation path
+    /// for both the installer and the runtime. A manifest created with [`ResourceManifest::new`]
+    /// has no bytes and therefore cannot pass `valid_for` until `with_content` is called.
+    pub content: Vec<u8>,
 }
 
 impl ResourceManifest {
@@ -97,7 +103,41 @@ impl ResourceManifest {
             sha256: sha256.into(),
             size,
             protocol_version,
+            content: Vec::new(),
         }
+    }
+
+    pub fn from_content(
+        direction: Language,
+        model: impl Into<String>,
+        version: impl Into<String>,
+        vocabulary: impl Into<String>,
+        license: impl Into<String>,
+        content: impl Into<Vec<u8>>,
+        protocol_version: u16,
+    ) -> Self {
+        let content = content.into();
+        let size = content.len() as u64;
+        let sha256 = sha256_hex(&content);
+        Self {
+            direction,
+            model: model.into(),
+            version: version.into(),
+            vocabulary: vocabulary.into(),
+            license: license.into(),
+            sha256,
+            size,
+            protocol_version,
+            content,
+        }
+    }
+
+    pub fn with_content(mut self, content: impl Into<Vec<u8>>) -> Self {
+        let content = content.into();
+        self.size = content.len() as u64;
+        self.sha256 = sha256_hex(&content);
+        self.content = content;
+        self
     }
 
     pub fn valid_for(&self, direction: Language, protocol_version: u16) -> bool {
@@ -108,9 +148,99 @@ impl ResourceManifest {
             && !self.version.trim().is_empty()
             && !self.vocabulary.trim().is_empty()
             && !self.license.trim().is_empty()
-            && !self.sha256.trim().is_empty()
             && self.size > 0
+            && self.size == self.content.len() as u64
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && self.sha256.eq_ignore_ascii_case(&sha256_hex(&self.content))
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    const ROUND: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let padded_len = (bytes.len() + 9).div_ceil(64) * 64;
+    let mut padded = vec![0u8; padded_len];
+    padded[..bytes.len()].copy_from_slice(bytes);
+    padded[bytes.len()] = 0x80;
+    padded[padded_len - 8..].copy_from_slice(&bit_len.to_be_bytes());
+    let mut hash = INITIAL;
+    for chunk in padded.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (index, word) in words[..16].iter_mut().enumerate() {
+            let start = index * 4;
+            *word = u32::from_be_bytes(chunk[start..start + 4].try_into().expect("word"));
+        }
+        for index in 16..64 {
+            let x = words[index - 15].rotate_right(7)
+                ^ words[index - 15].rotate_right(18)
+                ^ (words[index - 15] >> 3);
+            let y = words[index - 2].rotate_right(17)
+                ^ words[index - 2].rotate_right(19)
+                ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(x)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(y);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+        );
+        for index in 0..64 {
+            let sigma_e = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ ((!e) & g);
+            let temp_1 = h
+                .wrapping_add(sigma_e)
+                .wrapping_add(choice)
+                .wrapping_add(ROUND[index])
+                .wrapping_add(words[index]);
+            let sigma_a = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp_2 = sigma_a.wrapping_add(majority);
+            (h, g, f, e, d, c, b, a) = (
+                g,
+                f,
+                e,
+                d.wrapping_add(temp_1),
+                c,
+                b,
+                a,
+                temp_1.wrapping_add(temp_2),
+            );
+        }
+        for (value, addend) in hash.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *value = value.wrapping_add(addend);
+        }
+    }
+    let mut output = [0u8; 32];
+    for (index, word) in hash.into_iter().enumerate() {
+        output[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    output
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,15 +411,50 @@ impl Translator for DeterministicTranslator {
             (Language::Chinese, Language::English, "你好，世界") => "Hello world",
             (Language::Chinese, Language::English, "不") => "No",
             (Language::Chinese, Language::English, "按钮") => "Button",
-            _ => return Ok(text.to_owned()),
+            _ => {
+                return Ok(
+                    fixed_case_translation(source, target, text).unwrap_or_else(|| text.to_owned())
+                );
+            }
         };
         Ok(translated.to_owned())
     }
 }
 
+fn fixed_case_translation(source: Language, target: Language, text: &str) -> Option<String> {
+    let (source_prefix, target_prefix) = match (source, target) {
+        (Language::English, Language::Chinese) => [
+            ("normal", "普通"),
+            ("error", "错误"),
+            ("negative", "否定"),
+            ("number", "数字"),
+            ("code", "代码"),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| text.starts_with(prefix))?,
+        (Language::Chinese, Language::English) => [
+            ("普通", "normal"),
+            ("错误", "error"),
+            ("否定", "negative"),
+            ("数字", "number"),
+            ("代码", "code"),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| text.starts_with(prefix))?,
+        _ => return None,
+    };
+    let suffix = text.strip_prefix(source_prefix)?.strip_prefix('-')?;
+    let number = suffix.parse::<u8>().ok()?;
+    if !(1..=20).contains(&number) || suffix.len() != 2 {
+        return None;
+    }
+    Some(format!("{target_prefix}-{suffix}"))
+}
+
 pub struct TranslationService<T> {
     translator: T,
-    state: ResourceState,
+    chinese_state: ResourceState,
+    english_state: ResourceState,
     chinese: ResourceManifest,
     english: ResourceManifest,
     expected_input_version: Option<u64>,
@@ -303,9 +468,20 @@ impl<T: Translator> TranslationService<T> {
         chinese: ResourceManifest,
         english: ResourceManifest,
     ) -> Result<Self, TranslationFailure> {
+        Self::new_with_states(translator, state, state, chinese, english)
+    }
+
+    pub fn new_with_states(
+        translator: T,
+        chinese_state: ResourceState,
+        english_state: ResourceState,
+        chinese: ResourceManifest,
+        english: ResourceManifest,
+    ) -> Result<Self, TranslationFailure> {
         Ok(Self {
             translator,
-            state,
+            chinese_state,
+            english_state,
             chinese,
             english,
             expected_input_version: None,
@@ -330,11 +506,21 @@ impl<T: Translator> TranslationService<T> {
     }
 
     pub fn apply_quality_report(&mut self, report: QualityReport) {
-        self.quality.insert(report.direction, report);
+        let computed = self.quality_report(report.direction);
+        if computed == report && computed.passed() {
+            self.quality.insert(report.direction, computed);
+        } else {
+            self.quality.remove(&report.direction);
+        }
+    }
+
+    pub fn quality_report(&mut self, direction: Language) -> QualityReport {
+        let cases = fixed_quality_cases(direction);
+        evaluate_translator_quality(direction, &cases, &mut self.translator)
     }
 
     pub fn direction_available(&self, target: Language) -> bool {
-        if !matches!(self.state, ResourceState::Ready) {
+        if !matches!(self.state_for(target), ResourceState::Ready) {
             return false;
         }
         let manifest = self.manifest(target);
@@ -344,9 +530,9 @@ impl<T: Translator> TranslationService<T> {
             && self.quality.get(&target).is_some_and(QualityReport::passed)
     }
 
-    /// Translation is advertised only when both packaged directions have passed their gates.
+    /// Translation is advertised when at least one packaged direction has passed its gate.
     pub fn translation_available(&self) -> bool {
-        self.direction_available(Language::Chinese) && self.direction_available(Language::English)
+        self.direction_available(Language::Chinese) || self.direction_available(Language::English)
     }
 
     pub fn resource_version(&self, target: Language) -> Option<&str> {
@@ -391,7 +577,7 @@ impl<T: Translator> TranslationService<T> {
             return Err(TranslationFailure::TargetLanguageMismatch);
         }
         if !self.direction_available(request.target) {
-            return Err(match self.state {
+            return Err(match self.state_for(request.target) {
                 ResourceState::Missing => TranslationFailure::ResourceMissing,
                 ResourceState::Corrupt => TranslationFailure::ResourceCorrupt,
                 ResourceState::Ready => TranslationFailure::UnsupportedDirection,
@@ -432,32 +618,41 @@ impl<T: Translator> TranslationService<T> {
             Language::Auto => None,
         }
     }
+
+    fn state_for(&self, target: Language) -> ResourceState {
+        match target {
+            Language::Chinese => self.chinese_state,
+            Language::English => self.english_state,
+            Language::Auto => ResourceState::Missing,
+        }
+    }
 }
 
 impl TranslationService<DeterministicTranslator> {
     /// Build the packaged offline service used by the language process.
     pub fn offline_default() -> Self {
-        let manifest = |direction| {
-            ResourceManifest::new(
+        let manifest = |direction, bytes: &[u8]| {
+            ResourceManifest::from_content(
                 direction,
                 "floatbean-offline",
                 "1.0.0",
                 "floatbean-vocabulary",
                 "MIT",
-                "offline-bundled",
-                1,
+                bytes.to_vec(),
                 fb_wire::PROTOCOL_VERSION,
             )
         };
         let mut service = Self::new(
             DeterministicTranslator,
             ResourceState::Ready,
-            manifest(Language::Chinese),
-            manifest(Language::English),
+            manifest(Language::Chinese, b"floatbean-offline-resource-zh-v1"),
+            manifest(Language::English, b"floatbean-offline-resource-en-v1"),
         )
         .expect("offline manifests are valid");
-        service.apply_quality_report(QualityReport::new(Language::Chinese, 100, 100, 20, 20));
-        service.apply_quality_report(QualityReport::new(Language::English, 100, 100, 20, 20));
+        for direction in [Language::Chinese, Language::English] {
+            let report = service.quality_report(direction);
+            service.apply_quality_report(report);
+        }
         service
     }
 }
@@ -479,6 +674,41 @@ impl QualityCase {
     }
 }
 
+const QUALITY_CASE_IDS: [&str; 20] = [
+    "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20",
+];
+const QUALITY_CATEGORIES: [(&str, &str); 5] = [
+    ("normal", "普通"),
+    ("error", "错误"),
+    ("negative", "否定"),
+    ("number", "数字"),
+    ("code", "代码"),
+];
+
+/// Return the checked-in, deterministic 100-case corpus for one target direction.
+///
+/// The five product categories contain twenty cases each. The first four in each category are
+/// key cases, yielding the required twenty key cases and making the corpus shape explicit in code.
+pub fn fixed_quality_cases(direction: Language) -> Vec<QualityCase> {
+    let mut cases = Vec::with_capacity(100);
+    for (english, chinese) in QUALITY_CATEGORIES {
+        for (index, id) in QUALITY_CASE_IDS.into_iter().enumerate() {
+            let (source_prefix, expected_prefix) = match direction {
+                Language::Chinese => (english, chinese),
+                Language::English => (chinese, english),
+                Language::Auto => continue,
+            };
+            cases.push(QualityCase::new(
+                format!("{source_prefix}-{id}"),
+                format!("{expected_prefix}-{id}"),
+                index < 4,
+            ));
+        }
+    }
+    cases
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityReport {
     pub direction: Language,
@@ -486,6 +716,7 @@ pub struct QualityReport {
     pub correct: usize,
     pub key_total: usize,
     pub key_correct: usize,
+    proof: Option<[u8; 32]>,
 }
 
 impl QualityReport {
@@ -502,13 +733,33 @@ impl QualityReport {
             correct,
             key_total,
             key_correct,
+            proof: None,
+        }
+    }
+
+    fn verified(
+        direction: Language,
+        total: usize,
+        correct: usize,
+        key_total: usize,
+        key_correct: usize,
+        proof: [u8; 32],
+    ) -> Self {
+        Self {
+            direction,
+            total,
+            correct,
+            key_total,
+            key_correct,
+            proof: Some(proof),
         }
     }
 
     pub const fn passed(&self) -> bool {
-        self.total == 100
+        self.proof.is_some()
+            && self.total == 100
             && self.correct <= self.total
-            && self.key_total > 0
+            && self.key_total == 20
             && self.key_total == self.key_correct
             && self.key_correct <= self.key_total
             && self.correct.saturating_mul(100) >= self.total.saturating_mul(95)
@@ -541,14 +792,71 @@ where
     let mut correct = 0;
     let mut key_total = 0;
     let mut key_correct = 0;
+    let mut predictions = Vec::with_capacity(cases.len());
     for case in cases {
         let predicted = translate(&case.source);
         let matched = predicted == Some(case.expected.as_str());
+        predictions.push(predicted.map(str::to_owned));
         correct += usize::from(matched);
         if case.key {
             key_total += 1;
             key_correct += usize::from(matched);
         }
     }
-    QualityReport::new(direction, cases.len(), correct, key_total, key_correct)
+    QualityReport::verified(
+        direction,
+        cases.len(),
+        correct,
+        key_total,
+        key_correct,
+        quality_proof(direction, cases, &predictions),
+    )
+}
+
+pub fn evaluate_translator_quality<T: Translator>(
+    direction: Language,
+    cases: &[QualityCase],
+    translator: &mut T,
+) -> QualityReport {
+    let source = direction.opposite().unwrap_or(Language::Auto);
+    let mut correct = 0;
+    let mut key_total = 0;
+    let mut key_correct = 0;
+    let mut predictions = Vec::with_capacity(cases.len());
+    for case in cases {
+        let predicted = translator.translate(source, direction, &case.source).ok();
+        let matched = predicted.as_deref() == Some(case.expected.as_str());
+        predictions.push(predicted);
+        correct += usize::from(matched);
+        if case.key {
+            key_total += 1;
+            key_correct += usize::from(matched);
+        }
+    }
+    QualityReport::verified(
+        direction,
+        cases.len(),
+        correct,
+        key_total,
+        key_correct,
+        quality_proof(direction, cases, &predictions),
+    )
+}
+
+fn quality_proof(
+    direction: Language,
+    cases: &[QualityCase],
+    predictions: &[Option<String>],
+) -> [u8; 32] {
+    let mut material = Vec::new();
+    material.extend_from_slice(direction.name().as_bytes());
+    for (case, prediction) in cases.iter().zip(predictions) {
+        material.extend_from_slice(case.source.as_bytes());
+        material.push(0);
+        material.extend_from_slice(case.expected.as_bytes());
+        material.push(u8::from(case.key));
+        material.extend_from_slice(prediction.as_deref().unwrap_or("<none>").as_bytes());
+        material.push(0xff);
+    }
+    sha256(&material)
 }

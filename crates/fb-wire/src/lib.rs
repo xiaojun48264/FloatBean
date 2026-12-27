@@ -189,6 +189,7 @@ pub struct HandshakePayload {
     pub epoch: u32,
     pub supports_ocr: bool,
     pub supports_translation: bool,
+    translation_directions: u8,
 }
 
 impl HandshakePayload {
@@ -205,6 +206,32 @@ impl HandshakePayload {
             epoch,
             supports_ocr,
             supports_translation,
+            translation_directions: if supports_translation { 0b11 } else { 0 },
+        }
+    }
+
+    pub const fn with_translation_directions(
+        protocol_version: u16,
+        epoch: u32,
+        supports_ocr: bool,
+        chinese: bool,
+        english: bool,
+    ) -> Self {
+        let directions = (if chinese { 1 } else { 0 }) | (if english { 2 } else { 0 });
+        Self {
+            protocol_version,
+            epoch,
+            supports_ocr,
+            supports_translation: directions != 0,
+            translation_directions: directions,
+        }
+    }
+
+    pub const fn supports_translation_direction(self, language: u8) -> bool {
+        match language {
+            1 => self.translation_directions & 1 != 0,
+            2 => self.translation_directions & 2 != 0,
+            _ => false,
         }
     }
 
@@ -212,7 +239,9 @@ impl HandshakePayload {
         let mut bytes = [0u8; Self::LEN];
         bytes[0..2].copy_from_slice(&self.protocol_version.to_le_bytes());
         bytes[2..6].copy_from_slice(&self.epoch.to_le_bytes());
-        bytes[6] = u8::from(self.supports_ocr) | (u8::from(self.supports_translation) << 1);
+        bytes[6] = u8::from(self.supports_ocr)
+            | (u8::from(self.supports_translation) << 1)
+            | (self.translation_directions << 2);
         bytes
     }
 
@@ -224,14 +253,21 @@ impl HandshakePayload {
             return Err(PayloadError::LengthMismatch);
         }
         let flags = bytes[6];
-        if flags & !0b11 != 0 {
+        if flags & !0b1111 != 0 {
             return Err(PayloadError::InvalidLanguage);
         }
+        let directions = (flags >> 2) & 0b11;
+        let directions = if directions == 0 && flags & 2 != 0 {
+            0b11
+        } else {
+            directions
+        };
         Ok(Self {
             protocol_version: u16::from_le_bytes([bytes[0], bytes[1]]),
             epoch: u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]),
             supports_ocr: flags & 1 != 0,
-            supports_translation: flags & 2 != 0,
+            supports_translation: flags & 2 != 0 || directions != 0,
+            translation_directions: directions,
         })
     }
 }
@@ -763,6 +799,16 @@ mod ocr_codec_tests {
             HandshakePayload::decode(&[0; 6]),
             Err(PayloadError::TooShort)
         );
+    }
+
+    #[test]
+    fn handshake_codec_preserves_directional_translation_capabilities() {
+        let expected =
+            HandshakePayload::with_translation_directions(PROTOCOL_VERSION, 9, true, true, false);
+        let decoded = HandshakePayload::decode(&expected.encode()).unwrap();
+        assert!(decoded.supports_translation);
+        assert!(decoded.supports_translation_direction(1));
+        assert!(!decoded.supports_translation_direction(2));
     }
 }
 
