@@ -2,8 +2,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use fb_wire::{
-    FrameHeader, HEADER_LEN, HandshakePayload, MessageType, PROTOCOL_VERSION, encode_ocr_payload,
-    encode_translate_payload,
+    FrameHeader, HEADER_LEN, HandshakePayload, MessageType, PROTOCOL_VERSION,
+    decode_translate_result_payload, encode_ocr_payload, encode_translate_request_payload,
 };
 
 fn frame(
@@ -117,7 +117,7 @@ fn process_returns_an_empty_result_for_a_blank_crop() {
 fn process_translates_english_to_chinese_and_returns_route_fields() {
     let epoch = 7;
     let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, true).encode();
-    let translate = encode_translate_payload(2, 1, "Hello").unwrap();
+    let translate = encode_translate_request_payload(2, 1, 42, Some("1.0.0"), "Hello").unwrap();
     let input = [
         frame(MessageType::Handshake, epoch, 0, 0, 0, &handshake),
         frame(MessageType::Translate, epoch, 4, 5, 6, &translate),
@@ -131,5 +131,9 @@ fn process_translates_english_to_chinese_and_returns_route_fields() {
     assert_eq!(frames[1].0.session, 4);
     assert_eq!(frames[1].0.revision, 5);
     assert_eq!(frames[1].0.job, 6);
-    assert_eq!(String::from_utf8(frames[1].1.clone()).unwrap(), "你好");
+    let result = decode_translate_result_payload(&frames[1].1).unwrap();
+    assert_eq!(result.target, 1);
+    assert_eq!(result.input_version, 42);
+    assert_eq!(result.resource_version, "1.0.0");
+    assert_eq!(result.text, "你好");
 }
