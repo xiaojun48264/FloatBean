@@ -8,6 +8,7 @@ use rune::{
     App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
     Tx, col, text,
 };
+use std::fmt::Display;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -36,6 +37,8 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     status: String,
     ticks: u64,
     shell: ShellState,
+    visible: bool,
+    show_callback: Option<DesktopWake>,
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
@@ -46,6 +49,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
+            visible: true,
+            show_callback: None,
         }
     }
 
@@ -74,6 +79,39 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.status = status.into();
     }
 
+    /// Install the native show operation while keeping visibility state testable without Rune.
+    pub fn set_show_callback(&mut self, callback: DesktopWake) {
+        self.show_callback = Some(callback);
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Mark the app visible after an external AppHandle::show call.
+    pub fn mark_visible(&mut self) {
+        self.visible = true;
+    }
+
+    /// Hide the app and clear keyboard focus before returning Esc to the foreground app.
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.shell.blur();
+    }
+
+    /// Restore the app from a tray or shortcut command and request native visibility.
+    pub fn restore(&mut self) {
+        self.visible = true;
+        self.shell.open_editor();
+        if let Some(callback) = self.show_callback.as_ref() {
+            callback();
+        }
+    }
+
+    pub fn report_shortcut_error(&mut self, error: impl Display) {
+        self.status = format!("快捷键不可用，请从托盘执行：{error}");
+    }
+
     fn drain_commands(&mut self) -> bool {
         let mut changed = false;
         while let Some(action) = self.pending.pop_front() {
@@ -99,7 +137,7 @@ fn desktop_view<H: DesktopCommandHandler>(
             .h(34.0)
             .hit()
             .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                s.shell.open_editor();
+                s.restore();
                 s.enqueue(action);
                 tx.request_poll();
             })
@@ -141,7 +179,7 @@ fn on_action<H: DesktopCommandHandler>(
     tx: &mut Tx,
     action: ShellAction,
 ) {
-    state.shell.open_editor();
+    state.restore();
     state.enqueue(action);
     tx.request_poll();
 }
@@ -181,6 +219,7 @@ fn desktop_on_key<H: DesktopCommandHandler>(
     }
     match state.shell.on_escape() {
         EscapeOutcome::Handled(crate::FocusLayer::Editor) => {
+            state.hide();
             tx.hide_app();
             true
         }
@@ -193,7 +232,9 @@ fn enqueue_tray_action<H: DesktopCommandHandler>(
     handle: &AppHandle<DesktopAppState<H>>,
     action: ShellAction,
 ) {
+    handle.show();
     handle.update(move |state, tx| {
+        state.mark_visible();
         state.shell.open_editor();
         state.enqueue(action);
         tx.request_poll();
@@ -281,8 +322,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         .global_shortcut(translate_selection.as_str(), on_translate_selection::<H>);
     let handle = app.handle();
     let wake_handle = handle.clone();
+    let show_handle = handle.clone();
     handle.update(move |state, _| {
         state.set_waker(Arc::new(move || wake_handle.wake()));
+        state.set_show_callback(Arc::new(move || show_handle.show()));
     });
     let shortcut_monitor_stop = Arc::new(AtomicBool::new(false));
     let shortcut_monitor = {
@@ -293,9 +336,8 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     for error in monitor_handle.take_shortcut_errors() {
-                        let status = format!("快捷键不可用，请从托盘执行：{error}");
                         monitor_handle.update(move |state, tx| {
-                            state.set_status(status);
+                            state.report_shortcut_error(error);
                             tx.request_poll();
                         });
                     }
@@ -323,7 +365,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 "capture-translation" => {
                     enqueue_tray_action(&handle, ShellAction::CaptureTranslation)
                 }
-                "show" => handle.show(),
+                "show" => {
+                    handle.show();
+                    handle.update(|state, _| state.mark_visible());
+                }
                 "exit" => handle.update(|_, tx| tx.quit()),
                 _ => {}
             },
@@ -402,5 +447,33 @@ mod tests {
         assert!(state.enqueue(ShellAction::CaptureRegion));
         assert!(!state.enqueue(ShellAction::CaptureTranslation));
         assert_eq!(state.status(), "操作繁忙，请稍后再试");
+    }
+
+    #[test]
+    fn tray_restore_reveals_and_focuses_the_shell() {
+        let shown = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shown_counter = std::sync::Arc::clone(&shown);
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.set_show_callback(std::sync::Arc::new(move || {
+            shown_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        state.hide();
+        assert!(!state.is_visible());
+        state.restore();
+
+        assert!(state.is_visible());
+        assert!(state.shell.has_focus());
+        assert_eq!(shown.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn shortcut_failure_is_visible_and_preserves_tray_fallback_message() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.report_shortcut_error("Alt+Shift+T is already occupied");
+        assert_eq!(
+            state.status(),
+            "快捷键不可用，请从托盘执行：Alt+Shift+T is already occupied"
+        );
     }
 }
