@@ -274,6 +274,44 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
     }
 }
 
+/// Borrowed view of a validated translation payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranslatePayload<'a> {
+    pub source: u8,
+    pub target: u8,
+    pub text: &'a str,
+}
+
+pub fn encode_translate_payload(
+    source: u8,
+    target: u8,
+    text: &str,
+) -> Result<Vec<u8>, PayloadError> {
+    if source > 2 || !(1..=2).contains(&target) {
+        return Err(PayloadError::InvalidLanguage);
+    }
+    if text.is_empty() {
+        return Err(PayloadError::Empty);
+    }
+    if text.len() > MAX_TEXT_PAYLOAD.saturating_sub(2) {
+        return Err(PayloadError::TooLarge);
+    }
+    let mut payload = Vec::with_capacity(2 + text.len());
+    payload.push(source);
+    payload.push(target);
+    payload.extend_from_slice(text.as_bytes());
+    validate_payload(MessageType::Translate, &payload)?;
+    Ok(payload)
+}
+
+pub fn decode_translate_payload(payload: &[u8]) -> Result<TranslatePayload<'_>, PayloadError> {
+    validate_payload(MessageType::Translate, payload)?;
+    Ok(TranslatePayload {
+        source: payload[0],
+        target: payload[1],
+        text: std::str::from_utf8(&payload[2..]).map_err(|_| PayloadError::InvalidUtf8)?,
+    })
+}
 impl FrameHeader {
     /// Construct a valid handshake frame with zero routing identifiers.
     pub const fn new(payload_len: u32) -> Self {
@@ -575,4 +613,26 @@ mod ocr_codec_tests {
             Err(PayloadError::TooShort)
         );
     }
+}
+
+#[test]
+fn translate_payload_round_trips_language_and_text() {
+    let payload = encode_translate_payload(0, 2, "Hello").unwrap();
+    let decoded = decode_translate_payload(&payload).unwrap();
+    assert_eq!(decoded.source, 0);
+    assert_eq!(decoded.target, 2);
+    assert_eq!(decoded.text, "Hello");
+}
+
+#[test]
+fn translate_payload_rejects_empty_text_and_invalid_language() {
+    assert_eq!(encode_translate_payload(0, 2, ""), Err(PayloadError::Empty));
+    assert_eq!(
+        encode_translate_payload(3, 2, "x"),
+        Err(PayloadError::InvalidLanguage)
+    );
+    assert_eq!(
+        encode_translate_payload(0, 0, "x"),
+        Err(PayloadError::InvalidLanguage)
+    );
 }
