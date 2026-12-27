@@ -379,6 +379,9 @@ impl CaptureRuntime {
         self.restore_capture_surfaces();
         self.active_capture = None;
         self.active_hidden.clear();
+        self.last_editor = None;
+        self.last_composite = None;
+        self.submit = None;
     }
 
     fn restore_capture_surfaces(&mut self) {
