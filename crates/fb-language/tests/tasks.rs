@@ -257,3 +257,18 @@ fn offline_process_bridge_uses_injected_resource_version() {
     process.submit(&request).unwrap();
     assert_eq!(process.take_response().unwrap().resource_version, "2.0.0");
 }
+
+#[test]
+fn offline_process_bridge_ignores_empty_resource_version_updates() {
+    let mut process = OfflineLanguageTaskProcess::with_resource_version("2.0.0");
+    process.set_resource_version(" ");
+    let ticket = fb_language::LanguageTicket::new(1, 7, 1, 1, "2.0.0");
+    let request = LanguageTaskRequest::new(
+        ticket,
+        "Hello",
+        fb_language::Language::English,
+        fb_language::Language::Chinese,
+    );
+    process.submit(&request).unwrap();
+    assert_eq!(process.take_response().unwrap().resource_version, "2.0.0");
+}

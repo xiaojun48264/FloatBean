@@ -153,6 +153,9 @@ impl RuntimeLanguageBridge {
 
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
         let version = version.into();
+        if version.trim().is_empty() {
+            return;
+        }
         self.resource_version = version.clone();
         self.coordinator
             .process_mut()
@@ -233,6 +236,10 @@ impl Runtime {
     }
 
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
+        let version = version.into();
+        if version.trim().is_empty() {
+            return;
+        }
         self.selection.invalidate_active();
         self.language.set_resource_version(version);
     }

@@ -108,7 +108,7 @@ try {
         'fb-win' = @('fb-core','windows')
         'fb-ui' = @('fb-core','rune')
         'fb-wire' = @()
-        'floatbean' = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire')
+        'floatbean' = @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','fb-wire','fb-language')
         'fb-language' = @('fb-wire')
     }
     foreach ($name in $expected) {

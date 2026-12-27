@@ -163,6 +163,10 @@ impl OfflineLanguageTaskProcess {
     }
 
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
+        let version = version.into();
+        if version.trim().is_empty() {
+            return;
+        }
         self.service = TranslationService::offline_with_version(version);
         self.responses.clear();
     }
@@ -483,7 +487,11 @@ impl<P: LanguageTaskProcess> LanguageTaskCoordinator<P> {
     /// desktop runtime swaps packaged language resources but its UI ticket source has not
     /// restarted. In-flight work is retained for an explicit retry with the new version.
     pub fn reconfigure_resource_version(&mut self, resource_version: impl Into<String>) {
-        self.resource_version = resource_version.into();
+        let resource_version = resource_version.into();
+        if resource_version.trim().is_empty() {
+            return;
+        }
+        self.resource_version = resource_version;
         if let Some(entry) = self.running.take() {
             self.retryable
                 .insert(entry.request.ticket.clone(), entry.request);
