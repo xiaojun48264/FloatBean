@@ -302,9 +302,17 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
                         .is_some_and(|registered| registered.shortcut == replacement)
             })
         {
-            return Err(HotkeyError::Conflict(replacement));
+            let error = HotkeyError::Conflict(replacement);
+            self.registration_errors[action as usize] = Some(error.clone());
+            return Err(error);
         }
-        let token = self.registry.register(replacement, action)?;
+        let token = match self.registry.register(replacement, action) {
+            Ok(token) => token,
+            Err(error) => {
+                self.registration_errors[action as usize] = Some(error.clone());
+                return Err(error);
+            }
+        };
         let old = self.registrations[action as usize].take();
         self.bindings.set(action, Some(replacement));
         self.registrations[action as usize] = Some(RegisteredShortcut {
@@ -315,6 +323,7 @@ impl<R: ShortcutRegistrar> HotkeyManager<R> {
         if let Some(old) = old {
             if let Err(error) = self.registry.unregister(old.token) {
                 self.retired_registrations.push(old);
+                self.registration_errors[action as usize] = Some(error.clone());
                 return Err(error);
             }
         }
@@ -463,6 +472,11 @@ impl ShellState {
     }
     pub fn has_focus(&self) -> bool {
         self.focused
+    }
+    /// Drop keyboard focus and all active editor layers when a surface is hidden.
+    pub fn blur(&mut self) {
+        self.focused = false;
+        self.layers.clear();
     }
     pub fn is_hovering(&self) -> bool {
         self.hovering
