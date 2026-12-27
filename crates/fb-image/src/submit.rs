@@ -1,0 +1,342 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use fb_core::Revision;
+
+use crate::{MaskedCrop, PixelExtent};
+
+pub const MAX_STICKERS: usize = 5;
+pub const CLIPBOARD_MAX_RETRIES: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmissionToken {
+    revision: Revision,
+}
+
+impl SubmissionToken {
+    pub const fn revision(self) -> Revision {
+        self.revision
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitError {
+    InvalidPixels,
+    TooLarge,
+    StaleRevision {
+        expected: Revision,
+        actual: Revision,
+    },
+    Cancelled,
+    Io(String),
+    ClipboardBusy,
+    ClipboardFailed,
+    StickerLimit,
+}
+
+impl From<io::Error> for SubmitError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PngImage {
+    pub extent: PixelExtent,
+    pub byte_len: usize,
+}
+
+pub trait ClipboardSink {
+    fn set_png(&mut self, png: &[u8]) -> Result<(), ClipboardError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardError {
+    Busy,
+    Failed,
+}
+
+pub trait StickerSink {
+    type Id;
+    fn create_sticker(&mut self, png: &[u8]) -> Result<Self::Id, SubmitError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickerCloseError {
+    Failed,
+}
+
+pub trait StickerCloser {
+    type Id;
+    fn close_sticker(&mut self, id: Self::Id) -> Result<(), StickerCloseError>;
+}
+
+/// The common commit protocol for PNG files, clipboard, and stickers. Every
+/// externally visible step checks the revision before it proceeds.
+#[derive(Debug, Clone)]
+pub struct SubmissionProtocol {
+    current_revision: Revision,
+    sticker_count: usize,
+    clipboard_retries: u8,
+    cancelled: bool,
+}
+
+impl SubmissionProtocol {
+    pub const fn new(current_revision: Revision) -> Self {
+        Self {
+            current_revision,
+            sticker_count: 0,
+            clipboard_retries: 0,
+            cancelled: false,
+        }
+    }
+
+    pub const fn current_revision(&self) -> Revision {
+        self.current_revision
+    }
+
+    pub const fn sticker_count(&self) -> usize {
+        self.sticker_count
+    }
+
+    pub const fn clipboard_retries(&self) -> u8 {
+        self.clipboard_retries
+    }
+
+    pub fn set_current_revision(&mut self, revision: Revision) {
+        self.current_revision = revision;
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    pub fn begin(&self, crop: &MaskedCrop) -> Result<SubmissionToken, SubmitError> {
+        self.ensure_active(crop.source_revision())?;
+        Ok(SubmissionToken {
+            revision: crop.source_revision(),
+        })
+    }
+
+    pub fn encode(
+        &self,
+        crop: &MaskedCrop,
+        token: SubmissionToken,
+    ) -> Result<Vec<u8>, SubmitError> {
+        self.ensure_token(token)?;
+        if crop.source_revision() != token.revision {
+            return Err(SubmitError::StaleRevision {
+                expected: token.revision,
+                actual: crop.source_revision(),
+            });
+        }
+        encode_png(crop)
+    }
+
+    pub fn export_file(
+        &mut self,
+        crop: &MaskedCrop,
+        requested: impl AsRef<Path>,
+    ) -> Result<PathBuf, SubmitError> {
+        let token = self.begin(crop)?;
+        let png = self.encode(crop, token)?;
+        self.ensure_token(token)?;
+        let destination = unique_path(requested.as_ref())?;
+        let temp = destination.with_extension(format!(
+            "{}floatbean-tmp",
+            destination
+                .extension()
+                .and_then(|value| value.to_str())
+                .map_or(String::new(), |value| format!("{value}."))
+        ));
+        let result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(&png)?;
+            file.sync_all()?;
+            self.ensure_token(token)?;
+            fs::rename(&temp, &destination)?;
+            Ok(destination)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    pub fn copy_to_clipboard<C: ClipboardSink>(
+        &mut self,
+        crop: &MaskedCrop,
+        clipboard: &mut C,
+    ) -> Result<(), SubmitError> {
+        let token = self.begin(crop)?;
+        let png = self.encode(crop, token)?;
+        self.clipboard_retries = 0;
+        loop {
+            self.ensure_token(token)?;
+            match clipboard.set_png(&png) {
+                Ok(()) => {
+                    self.ensure_token(token)?;
+                    return Ok(());
+                }
+                Err(ClipboardError::Busy) if self.clipboard_retries < CLIPBOARD_MAX_RETRIES => {
+                    self.clipboard_retries = self.clipboard_retries.saturating_add(1);
+                }
+                Err(ClipboardError::Busy) => return Err(SubmitError::ClipboardBusy),
+                Err(ClipboardError::Failed) => return Err(SubmitError::ClipboardFailed),
+            }
+        }
+    }
+
+    pub fn create_sticker<S: StickerSink>(
+        &mut self,
+        crop: &MaskedCrop,
+        stickers: &mut S,
+    ) -> Result<S::Id, SubmitError> {
+        if self.sticker_count >= MAX_STICKERS {
+            return Err(SubmitError::StickerLimit);
+        }
+        let token = self.begin(crop)?;
+        let png = self.encode(crop, token)?;
+        self.ensure_token(token)?;
+        let id = stickers.create_sticker(&png)?;
+        self.ensure_token(token)?;
+        self.sticker_count = self.sticker_count.saturating_add(1);
+        Ok(id)
+    }
+
+    pub fn close_sticker<S: StickerCloser>(
+        &mut self,
+        stickers: &mut S,
+        id: S::Id,
+    ) -> Result<(), SubmitError> {
+        stickers
+            .close_sticker(id)
+            .map_err(|_| SubmitError::Io("sticker close failed".to_string()))?;
+        self.sticker_count = self.sticker_count.saturating_sub(1);
+        Ok(())
+    }
+
+    fn ensure_active(&self, expected: Revision) -> Result<(), SubmitError> {
+        if self.cancelled {
+            return Err(SubmitError::Cancelled);
+        }
+        if self.current_revision != expected {
+            return Err(SubmitError::StaleRevision {
+                expected,
+                actual: self.current_revision,
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_token(&self, token: SubmissionToken) -> Result<(), SubmitError> {
+        self.ensure_active(token.revision)
+    }
+}
+
+pub fn encode_png(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
+    let extent = crop.extent();
+    let Some(area) = extent.checked_area() else {
+        return Err(SubmitError::TooLarge);
+    };
+    let expected = area.checked_mul(4).ok_or(SubmitError::TooLarge)?;
+    let rgba = crop.rgba8();
+    if rgba.len() != expected {
+        return Err(SubmitError::InvalidPixels);
+    }
+    let row_bytes = usize::try_from(extent.width)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .ok_or(SubmitError::TooLarge)?;
+    let mut raw = Vec::with_capacity((row_bytes + 1).saturating_mul(extent.height as usize));
+    for row in rgba.chunks_exact(row_bytes) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = Vec::with_capacity(raw.len().saturating_add(16));
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let remaining = raw.len() - offset;
+        let chunk = remaining.min(65_535);
+        let final_block = offset + chunk == raw.len();
+        zlib.push(u8::from(final_block));
+        zlib.extend_from_slice(&(chunk as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(chunk as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk]);
+        offset += chunk;
+    }
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 255, 255]);
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&extent.width.to_be_bytes());
+    ihdr.extend_from_slice(&extent.height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &zlib);
+    write_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn write_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    output.extend_from_slice(kind);
+    output.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(kind.len() + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    output.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn unique_path(requested: &Path) -> Result<PathBuf, SubmitError> {
+    if !requested.exists() {
+        return Ok(requested.to_path_buf());
+    }
+    let stem = requested
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("screenshot");
+    let extension = requested
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("png");
+    for index in 1..=9999 {
+        let candidate = requested.with_file_name(format!("{stem} ({index}).{extension}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(SubmitError::Io("no unique output path".to_string()))
+}

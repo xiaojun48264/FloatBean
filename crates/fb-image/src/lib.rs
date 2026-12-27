@@ -6,6 +6,8 @@ mod capture;
 pub use capture::*;
 mod editor;
 pub use editor::*;
+mod submit;
+pub use submit::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelExtent {
