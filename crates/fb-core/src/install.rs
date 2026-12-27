@@ -53,6 +53,19 @@ impl PackageManifest {
             signature: signature.into(),
         }
     }
+
+    /// Verifies the manifest, its declared resources and the expected trusted signature.
+    ///
+    /// The signature is an input to the platform installer trust boundary. This pure crate
+    /// compares the declaration with the configured trust value and does not perform certificate
+    /// or Authenticode verification.
+    pub fn verify(
+        &self,
+        resources: &[ResourceMaterial],
+        trusted_signature: &str,
+    ) -> Result<(), InstallError> {
+        validate_manifest(self, resources, trusted_signature)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

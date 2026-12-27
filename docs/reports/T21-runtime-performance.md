@@ -9,3 +9,5 @@
 | 8 小时取景和关闭循环 | 受阻 | 当前会话未运行 8 小时实机循环 |
 | 超预算复测结论 | 受阻 | 无实测样本，禁止推导结论 |
 
+
+脚本入口　`scripts/Measure-RuntimePerformance.ps1` 生成启动 P95、失败数、私有工作集、工作集和句柄峰值的原始 CSV/JSON。`scripts/Run-StabilityLoop.ps1` 支持限定迭代和默认 8 小时循环，失败样本保留。脚本只记录运行所在主机的观测，不能替代指定 Windows 发布机实测。
