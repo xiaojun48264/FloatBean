@@ -53,7 +53,7 @@ cargo test --workspace --offline --locked -- --include-ignored
 
 [独立计分脚本](../../scripts/Test-MarianEvaluation.ps1)从语料与预测重新比对，不读取引擎给出的命中标志。附加 `-RequirePass` 可作为发布检查，本版按预期返回非零。模型更新后应归档新预测、复核关键项和摘要，重新构建并检查握手。评测命令不会自动修改发布门槛或归档。
 
-本次工作区 291 项测试、独立引擎 2 项测试、架构检查 26 项通过。包含合成文字的 Windows OCR 子进程测试、模型新句、损坏资源、真实子进程拒绝未达标方向、结果卡交互和遮挡后迟到回包。格式及差异检查通过。工作区 Clippy 仍有风格警告。
+本次工作区 291 项测试、独立引擎 2 项测试、架构检查 26 项通过。包含合成文字的 Windows OCR 子进程测试、模型新句、损坏资源、真实子进程拒绝未达标方向、结果卡交互和遮挡后迟到回包。格式及差异检查通过。`cargo clippy --workspace --all-targets --offline --locked` 无 warning，工作区完整测试已通过。
 
 **后续发布条件**　优先验证更适合软件界面文本的模型，检查否定、单位、标识符和函数名保真，冻结新盲测集后复核关键错误。候选评估见[离线翻译候选模型评估](FloatBean-Translation-Candidate-Evaluation.md)。Neurora OPUS-Tatoeba 两个方向分别为 2/100（关键 0/20）和 21/100（关键 4/20），均未达到 95/100 与 20/20，不能恢复翻译入口。Hy-MT3-1.8B 虽声明 Apache-2.0，但属于 3.58 GB decoder-only HunYuan 模型，现有 Marian CPU 引擎不能直接加载，尚未完成关键语料评测。还需完成权重转换产物分发许可复核、标准安装后断网和出站流量审计、冷启动内存及真实桌面端到端验收。
 
