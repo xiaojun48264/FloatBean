@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use fb_wire::{
     FrameError, FrameHeader, HEADER_LEN, HandshakePayload, MAX_OCR_DIMENSION, MAX_OCR_RGBA_BYTES,
     MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_ocr_payload,
-    validate_payload, validate_payload_length, validate_payload_prefix,
+    decode_translate_payload, validate_payload, validate_payload_length, validate_payload_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,7 +569,8 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
         return Err(ProcessError::Protocol("ocr_not_supported"));
     }
     let epoch = handshake.epoch;
-    let response = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
+    let mut translator = DeterministicTranslator;
+    let response = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, true).encode();
     write_frame(
         &mut writer,
         MessageType::Handshake,
@@ -591,6 +592,38 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
                 let crop = MaskedCrop::new(payload.width, payload.height, payload.rgba8.to_vec())
                     .map_err(|_| ProcessError::Protocol("invalid_ocr_crop"))?;
                 match recognizer.recognize(&crop) {
+                    Ok(text) if text.len() <= MAX_TEXT_PAYLOAD => write_frame(
+                        &mut writer,
+                        MessageType::Result,
+                        frame.header.epoch,
+                        frame.header.session,
+                        frame.header.revision,
+                        frame.header.job,
+                        text.as_bytes(),
+                    )?,
+                    Ok(_) => write_error(&mut writer, &frame, 3)?,
+                    Err(_) => write_error(&mut writer, &frame, 1)?,
+                }
+            }
+            MessageType::Translate => {
+                if frame.header.epoch != epoch {
+                    write_error(&mut writer, &frame, 2)?;
+                    continue;
+                }
+                let payload = decode_translate_payload(&frame.payload)?;
+                let source = match payload.source {
+                    0 => detect_language(payload.text)
+                        .ok_or(ProcessError::Protocol("source_language_unknown"))?,
+                    1 => Language::Chinese,
+                    2 => Language::English,
+                    _ => return Err(ProcessError::Protocol("invalid_source_language")),
+                };
+                let target = match payload.target {
+                    1 => Language::Chinese,
+                    2 => Language::English,
+                    _ => return Err(ProcessError::Protocol("invalid_target_language")),
+                };
+                match translator.translate(source, target, payload.text) {
                     Ok(text) if text.len() <= MAX_TEXT_PAYLOAD => write_frame(
                         &mut writer,
                         MessageType::Result,
@@ -638,3 +671,11 @@ mod tests {
         );
     }
 }
+
+pub mod translation;
+
+pub use translation::{
+    DeterministicTranslator, Language, QualityCase, QualityReport, ResourceManifest,
+    TranslationFailure, TranslationRequest, TranslationResponse, TranslationService,
+    TranslationTicket, Translator, detect_language, evaluate_quality,
+};
