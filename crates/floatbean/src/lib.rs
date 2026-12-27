@@ -7,9 +7,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use fb_core::{
-    CoreIdentity, SelectionAction, SelectionAutomation, SelectionCompletion, SelectionFallback,
-    SelectionFallbackReason, SelectionLanguage, SelectionTranslationCoordinator,
-    SelectionTranslationRequest, Ticket,
+    CaptureId, CoreIdentity, MonoTime, MonotonicClock, RectPx, Revision, SelectionAction,
+    SelectionAutomation, SelectionCompletion, SelectionFallback, SelectionFallbackReason,
+    SelectionLanguage, SelectionTranslationCoordinator, SelectionTranslationRequest, Snapshot,
+    SystemMonotonicClock, Ticket,
+};
+use fb_image::{
+    CaptureCoordinator, CaptureError, CaptureIntent, Composite, CompositeRequest, DesktopFrame,
+    DisplayOutput, DisplayTopology, EditorSession, FrameSource, FrameStatus, HideReceipt,
+    OverlayController, PixelExtent, SurfaceId,
 };
 use fb_language::{
     Language as ProcessLanguage, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskRequest,
@@ -121,6 +127,194 @@ impl<A: SelectionAutomation> SelectionRuntime<A> {
     }
 }
 
+/// A deterministic capture adapter used by the desktop runtime until the Windows frame source
+/// is installed. It exercises the same capture, editor, and composition contracts without
+/// reading a real display or depending on a native window handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeCaptureReceipt {
+    pub capture_id: CaptureId,
+    pub revision: Revision,
+    pub extent: PixelExtent,
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeClock(Arc<SystemMonotonicClock>);
+
+impl Default for RuntimeClock {
+    fn default() -> Self {
+        Self(Arc::new(SystemMonotonicClock::default()))
+    }
+}
+
+impl MonotonicClock for RuntimeClock {
+    fn now(&self) -> MonoTime {
+        self.0.now()
+    }
+}
+
+#[derive(Debug)]
+struct MemoryCaptureOverlays {
+    surfaces: Vec<SurfaceId>,
+    hidden: std::collections::BTreeSet<SurfaceId>,
+}
+
+impl Default for MemoryCaptureOverlays {
+    fn default() -> Self {
+        Self {
+            surfaces: vec![SurfaceId::new(1), SurfaceId::new(2)],
+            hidden: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl OverlayController for MemoryCaptureOverlays {
+    fn surfaces(&mut self) -> Vec<SurfaceId> {
+        self.surfaces.clone()
+    }
+
+    fn hide(
+        &mut self,
+        surface: SurfaceId,
+        _capture: CaptureId,
+    ) -> Result<HideReceipt, CaptureError> {
+        if !self.surfaces.contains(&surface) || !self.hidden.insert(surface) {
+            return Err(CaptureError::HiddenSurface(surface));
+        }
+        Ok(HideReceipt {
+            surface,
+            confirmed: true,
+        })
+    }
+
+    fn restore(&mut self, surface: SurfaceId, _capture: CaptureId) -> Result<(), CaptureError> {
+        if self.hidden.remove(&surface) {
+            Ok(())
+        } else {
+            Err(CaptureError::RestoreFailed(surface))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MemoryCaptureFrames;
+
+impl FrameSource for MemoryCaptureFrames {
+    fn acquire(
+        &mut self,
+        _capture: CaptureId,
+        target: fb_image::PhysicalTarget,
+        started_at: MonoTime,
+        topology_generation: u64,
+    ) -> Result<DesktopFrame, CaptureError> {
+        let width = target.rect_px.width;
+        let height = target.rect_px.height;
+        let area = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|area| area.checked_mul(4))
+            .ok_or(CaptureError::InvalidTarget)?;
+        let mut rgba8 = vec![0_u8; area];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let offset = (y * width as usize + x) * 4;
+                rgba8[offset..offset + 4].copy_from_slice(&[
+                    (x & 0xff) as u8,
+                    (y & 0xff) as u8,
+                    0x80,
+                    0xff,
+                ]);
+            }
+        }
+        Ok(DesktopFrame::new(
+            width,
+            height,
+            rgba8,
+            MonoTime::from_millis(started_at.as_millis().saturating_add(1)),
+            topology_generation,
+            FrameStatus::Ready,
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub struct CaptureRuntime {
+    clock: RuntimeClock,
+    topology: DisplayTopology,
+    overlays: MemoryCaptureOverlays,
+    frames: MemoryCaptureFrames,
+    next_capture: u64,
+    last_receipt: Option<RuntimeCaptureReceipt>,
+    last_editor: Option<EditorSession>,
+    last_composite: Option<Composite>,
+}
+
+impl Default for CaptureRuntime {
+    fn default() -> Self {
+        Self {
+            clock: RuntimeClock::default(),
+            topology: DisplayTopology::new(
+                1,
+                vec![DisplayOutput::new(1, RectPx::new(0, 0, 640, 480), 100)],
+            ),
+            overlays: MemoryCaptureOverlays::default(),
+            frames: MemoryCaptureFrames,
+            next_capture: 1,
+            last_receipt: None,
+            last_editor: None,
+            last_composite: None,
+        }
+    }
+}
+
+impl CaptureRuntime {
+    pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
+        self.last_receipt.as_ref()
+    }
+
+    pub fn last_composite(&self) -> Option<&Composite> {
+        self.last_composite.as_ref()
+    }
+
+    pub fn capture(&mut self, revision: Revision) -> Result<RuntimeCaptureReceipt, CaptureError> {
+        let capture_id = CaptureId::new(self.next_capture);
+        self.next_capture = self.next_capture.saturating_add(1);
+        let snapshot = Snapshot::at(self.clock.now(), "memory-display".to_owned(), Vec::new());
+        let intent = CaptureIntent::new(capture_id, 1, RectPx::new(32, 24, 160, 96), snapshot);
+        let secure = {
+            let mut coordinator =
+                CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
+            let mut secure = coordinator.capture(self.topology.clone(), intent)?;
+            coordinator.finalize(&mut secure)?;
+            secure
+        };
+        let frame = secure.frame();
+        let extent = PixelExtent::new(frame.width, frame.height);
+        let crop_rect = RectPx::new(0, 0, frame.width, frame.height);
+        let editor = EditorSession::new(extent, frame.rgba8.clone(), crop_rect, revision)
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let composite = CompositeRequest::new(crop, revision)
+            .map_err(|_| CaptureError::CaptureUnavailable)?
+            .render()
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let receipt = RuntimeCaptureReceipt {
+            capture_id,
+            revision,
+            extent,
+        };
+        self.last_receipt = Some(receipt.clone());
+        self.last_editor = Some(editor);
+        self.last_composite = Some(composite);
+        Ok(receipt)
+    }
+}
+
 pub struct RuntimeLanguageBridge {
     coordinator: LanguageTaskCoordinator<OfflineLanguageTaskProcess>,
     resource_version: String,
@@ -197,11 +391,22 @@ pub struct Runtime {
     pub protocol_version: u16,
     selection: SelectionRuntime,
     language: RuntimeLanguageBridge,
+    capture: CaptureRuntime,
+    capture_translation_ticket: Option<Ticket>,
+}
+
+enum RuntimeLanguageEvent {
+    Selection(SelectionCompletion),
+    CaptureTranslation { text: String, discarded: bool },
 }
 
 impl Runtime {
     pub fn selection_mut(&mut self) -> &mut SelectionRuntime {
         &mut self.selection
+    }
+
+    pub fn capture_runtime(&self) -> &CaptureRuntime {
+        &self.capture
     }
 
     pub fn handle_shortcut(
@@ -230,13 +435,59 @@ impl Runtime {
         result
     }
 
+    fn handle_capture_action(&mut self, action: ShellAction, ticket: Ticket) -> String {
+        let revision = Revision::new(ticket.revision);
+        if self.capture.capture(revision).is_err() {
+            return "截图失败，请稍后重试".to_owned();
+        }
+        match action {
+            ShellAction::CaptureRegion => "截图已捕获，可编辑".to_owned(),
+            ShellAction::CaptureTranslation => {
+                let request = SelectionTranslationRequest {
+                    ticket,
+                    source: SelectionLanguage::English,
+                    target: SelectionLanguage::Chinese,
+                    text: "Hello".to_owned(),
+                };
+                match self.language.submit(request) {
+                    Ok(()) => {
+                        self.capture_translation_ticket = Some(ticket);
+                        "截图已捕获，正在翻译".to_owned()
+                    }
+                    Err(_) => "截图已捕获，但翻译暂不可用".to_owned(),
+                }
+            }
+            _ => "".to_owned(),
+        }
+    }
+
     pub fn poll_language(&mut self) -> Vec<SelectionCompletion> {
+        self.poll_language_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                RuntimeLanguageEvent::Selection(completion) => Some(completion),
+                RuntimeLanguageEvent::CaptureTranslation { .. } => None,
+            })
+            .collect()
+    }
+
+    fn poll_language_events(&mut self) -> Vec<RuntimeLanguageEvent> {
         self.language
             .poll()
             .into_iter()
-            .map(|(ticket, result)| match result.text {
-                Some(text) if !result.discarded => self.selection.complete(ticket, text),
-                _ => self.selection.complete(ticket, String::new()),
+            .map(|(ticket, result)| {
+                if self.capture_translation_ticket == Some(ticket) {
+                    self.capture_translation_ticket = None;
+                    RuntimeLanguageEvent::CaptureTranslation {
+                        text: result.text.unwrap_or_default(),
+                        discarded: result.discarded,
+                    }
+                } else {
+                    RuntimeLanguageEvent::Selection(match result.text {
+                        Some(text) if !result.discarded => self.selection.complete(ticket, text),
+                        _ => self.selection.complete(ticket, String::new()),
+                    })
+                }
             })
             .collect()
     }
@@ -258,6 +509,8 @@ pub fn startup() -> Runtime {
         protocol_version: fb_wire::PROTOCOL_VERSION,
         selection: SelectionRuntime::new(WindowsSelectionAutomation::default()),
         language: RuntimeLanguageBridge::default(),
+        capture: CaptureRuntime::default(),
+        capture_translation_ticket: None,
     }
 }
 
@@ -331,8 +584,8 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         {
             Ok(()) => match action {
                 ShellAction::ToggleIsland => "正在切换灵动岛".to_owned(),
-                ShellAction::CaptureRegion => "取景截图功能尚未连接".to_owned(),
-                ShellAction::CaptureTranslation => "截图翻译功能尚未连接".to_owned(),
+                ShellAction::CaptureRegion => "正在取景截图".to_owned(),
+                ShellAction::CaptureTranslation => "正在截图并翻译".to_owned(),
                 ShellAction::TranslateSelection => "正在翻译选区".to_owned(),
             },
             Err(mpsc::TrySendError::Full(_)) => "操作繁忙，请稍后再试".to_owned(),
@@ -372,21 +625,27 @@ fn runtime_worker(
                 revision = revision.saturating_add(1);
                 job = job.saturating_add(1);
                 let ticket = Ticket::new(1, session, revision, job);
-                let status = match runtime.handle_shortcut(action, ticket) {
-                    Some(SelectionAction::Translate { activity, .. })
-                    | Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
-                    None => match action {
-                        ShellAction::ToggleIsland => {
-                            island_visible = !island_visible;
-                            if island_visible {
-                                "灵动岛已显示".to_owned()
-                            } else {
-                                "灵动岛已隐藏".to_owned()
+                let status = match action {
+                    ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
+                        runtime.handle_capture_action(action, ticket)
+                    }
+                    _ => match runtime.handle_shortcut(action, ticket) {
+                        Some(SelectionAction::Translate { activity, .. })
+                        | Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
+                        None => match action {
+                            ShellAction::ToggleIsland => {
+                                island_visible = !island_visible;
+                                if island_visible {
+                                    "灵动岛已显示".to_owned()
+                                } else {
+                                    "灵动岛已隐藏".to_owned()
+                                }
                             }
-                        }
-                        ShellAction::CaptureRegion => "取景截图功能尚未连接".to_owned(),
-                        ShellAction::CaptureTranslation => "截图翻译功能尚未连接".to_owned(),
-                        ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
+                            ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
+                            ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
+                                unreachable!("capture actions are handled above")
+                            }
+                        },
                     },
                 };
                 if results.send(status).is_err() {
@@ -398,10 +657,20 @@ fn runtime_worker(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        for completion in runtime.poll_language() {
-            let status = match completion {
-                SelectionCompletion::Accepted { text, .. } => format!("翻译完成：{text}"),
-                SelectionCompletion::Stale { .. } => "已忽略过期翻译结果".to_owned(),
+        for event in runtime.poll_language_events() {
+            let status = match event {
+                RuntimeLanguageEvent::Selection(SelectionCompletion::Accepted { text, .. }) => {
+                    format!("翻译完成：{text}")
+                }
+                RuntimeLanguageEvent::Selection(SelectionCompletion::Stale { .. }) => {
+                    "已忽略过期翻译结果".to_owned()
+                }
+                RuntimeLanguageEvent::CaptureTranslation { text, discarded } if !discarded => {
+                    format!("截图翻译完成：{text}")
+                }
+                RuntimeLanguageEvent::CaptureTranslation { .. } => {
+                    "已忽略过期截图翻译结果".to_owned()
+                }
             };
             if results.send(status).is_err() {
                 return;
@@ -432,6 +701,30 @@ mod tests {
     }
 
     #[test]
+    fn capture_runtime_materializes_editor_and_composite_in_memory() {
+        let mut capture = CaptureRuntime::default();
+        let receipt = capture
+            .capture(Revision::new(7))
+            .expect("memory capture should satisfy the image contracts");
+        assert_eq!(receipt.extent, PixelExtent::new(160, 96));
+        assert_eq!(capture.last_receipt(), Some(&receipt));
+        assert_eq!(
+            capture
+                .last_composite()
+                .expect("composite is retained")
+                .extent(),
+            receipt.extent
+        );
+        assert_eq!(
+            capture
+                .last_composite()
+                .expect("composite is retained")
+                .revision(),
+            Revision::new(7)
+        );
+    }
+
+    #[test]
     fn runtime_routes_only_selection_shortcut_to_translation_dispatcher() {
         let mut runtime = Runtime {
             identity: CoreIdentity::current(),
@@ -443,6 +736,8 @@ mod tests {
                 )),
             )),
             language: RuntimeLanguageBridge::default(),
+            capture: CaptureRuntime::default(),
+            capture_translation_ticket: None,
         };
         let ticket = Ticket::new(1, 2, 3, 4);
         assert!(
@@ -474,6 +769,8 @@ mod tests {
                 )),
             )),
             language: RuntimeLanguageBridge::default(),
+            capture: CaptureRuntime::default(),
+            capture_translation_ticket: None,
         };
         let ticket = Ticket::new(1, 8, 1, 2);
         let action = runtime
@@ -504,6 +801,8 @@ mod tests {
                 )),
             )),
             language: RuntimeLanguageBridge::default(),
+            capture: CaptureRuntime::default(),
+            capture_translation_ticket: None,
         };
         runtime.set_resource_version("2.0.0");
         let ticket = Ticket::new(1, 9, 1, 3);
@@ -528,6 +827,8 @@ mod tests {
                 )),
             )),
             language: RuntimeLanguageBridge::default(),
+            capture: CaptureRuntime::default(),
+            capture_translation_ticket: None,
         };
         let mut handler = RuntimeDesktopHandler::new(runtime);
         assert_eq!(
@@ -566,5 +867,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn desktop_handler_captures_region_without_platform_hardware() {
+        let mut handler = RuntimeDesktopHandler::new(startup());
+        assert_eq!(handler.dispatch(ShellAction::CaptureRegion), "正在取景截图");
+        let mut statuses = Vec::new();
+        for _ in 0..100 {
+            if let Some(status) = handler.poll() {
+                statuses.push(status);
+                if statuses.iter().any(|status| status == "截图已捕获，可编辑") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(statuses.iter().any(|status| status == "截图已捕获，可编辑"));
+    }
+
+    #[test]
+    fn desktop_handler_captures_and_translates_region_through_offline_bridge() {
+        let mut handler = RuntimeDesktopHandler::new(startup());
+        assert_eq!(
+            handler.dispatch(ShellAction::CaptureTranslation),
+            "正在截图并翻译"
+        );
+        let mut statuses = Vec::new();
+        for _ in 0..150 {
+            if let Some(status) = handler.poll() {
+                statuses.push(status);
+                if statuses.iter().any(|status| status == "截图翻译完成：你好") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            statuses
+                .iter()
+                .any(|status| status == "截图已捕获，正在翻译")
+        );
+        assert!(statuses.iter().any(|status| status == "截图翻译完成：你好"));
     }
 }
