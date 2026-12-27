@@ -122,10 +122,15 @@ fn active_editor_consumes_escape_from_the_deepest_input_layer() {
     let mut state = ShellState::default();
     state.open_editor();
     state.open_subpanel();
+    state.begin_selection();
     state.begin_text_input();
     assert_eq!(
         state.on_escape(),
         EscapeOutcome::Handled(FocusLayer::TextInput)
+    );
+    assert_eq!(
+        state.on_escape(),
+        EscapeOutcome::Handled(FocusLayer::Selection)
     );
     assert_eq!(
         state.on_escape(),
@@ -228,5 +233,22 @@ fn one_default_registration_failure_does_not_disable_other_shortcuts() {
     assert_eq!(
         manager.shortcut(ShortcutAction::CaptureRegion),
         Some(Shortcut::parse("Alt+Shift+A").unwrap())
+    );
+}
+
+#[test]
+fn failed_rebind_records_conflict_for_visible_shortcut_status() {
+    let mut registry = MemoryShortcutRegistry::new();
+    let occupied = Shortcut::parse("Ctrl+Shift+P").unwrap();
+    registry.occupy(occupied);
+    let mut manager = HotkeyManager::new(registry);
+
+    assert_eq!(
+        manager.rebind(ShortcutAction::ToggleIsland, occupied),
+        Err(HotkeyError::Conflict(occupied))
+    );
+    assert_eq!(
+        manager.registration_error(ShortcutAction::ToggleIsland),
+        Some(&HotkeyError::Conflict(occupied))
     );
 }
