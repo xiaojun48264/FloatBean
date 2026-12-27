@@ -163,7 +163,6 @@ fn query_windows_selection(timeout: Duration) -> Result<AutomationSelection, Sel
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
         UIA_TextPatternId,
     };
-    use windows::core::Interface;
 
     let started = Instant::now();
     unsafe {
@@ -177,7 +176,7 @@ fn query_windows_selection(timeout: Duration) -> Result<AutomationSelection, Sel
             let before = automation
                 .GetFocusedElement()
                 .map_err(|_| SelectionQueryError::AccessDenied)?;
-            let focused = fb_core::FocusId::new(before.as_raw() as usize as u64);
+            let focused = fb_core::FocusId::new(runtime_focus_id(&before)?);
             if before
                 .CurrentIsPassword()
                 .map_err(|_| SelectionQueryError::AccessDenied)?
@@ -216,7 +215,7 @@ fn query_windows_selection(timeout: Duration) -> Result<AutomationSelection, Sel
             let after: IUIAutomationElement = automation
                 .GetFocusedElement()
                 .map_err(|_| SelectionQueryError::AccessDenied)?;
-            let focus_after = fb_core::FocusId::new(after.as_raw() as usize as u64);
+            let focus_after = fb_core::FocusId::new(runtime_focus_id(&after)?);
             Ok(AutomationSelection {
                 focused,
                 focus_after_query: focus_after,
@@ -229,6 +228,45 @@ fn query_windows_selection(timeout: Duration) -> Result<AutomationSelection, Sel
         CoUninitialize();
         result
     }
+}
+
+#[cfg(windows)]
+unsafe fn runtime_focus_id(
+    element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Result<u64, SelectionQueryError> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::slice;
+    use windows::Win32::System::Com::SAFEARRAY;
+    use windows::Win32::System::Ole::{
+        SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData,
+    };
+
+    let array = unsafe {
+        element
+            .GetRuntimeId()
+            .map_err(|_| SelectionQueryError::AccessDenied)?
+    };
+    if array.is_null() {
+        return Err(SelectionQueryError::Unavailable);
+    }
+    let array = array as *const SAFEARRAY;
+    let mut data = core::ptr::null_mut();
+    let result = (|| {
+        unsafe {
+            SafeArrayAccessData(array, &mut data).map_err(|_| SelectionQueryError::AccessDenied)?;
+        }
+        let len = unsafe { (*array).rgsabound[0].cElements as usize };
+        let values = unsafe { slice::from_raw_parts(data as *const i32, len) };
+        let mut hasher = DefaultHasher::new();
+        values.hash(&mut hasher);
+        Ok(hasher.finish())
+    })();
+    unsafe {
+        let _ = SafeArrayUnaccessData(array);
+        let _ = SafeArrayDestroy(array);
+    }
+    result
 }
 
 pub struct WindowsSelectionAutomation {
