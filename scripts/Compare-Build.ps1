@@ -20,7 +20,7 @@ $languageTimed = @('warm_language_binary')
 $languageSingle = @('language_binary')
 $slowdownAllowsRune = @('cold_check','cold_dev','cold_affected','cold_release')
 $known = $timed + $single + $affectedTimed + $affectedSingle + $languageTimed + $languageSingle + @('cold_release')
-$phaseColumns = @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms','cache_hit','phase_status','affected_packages')
+$phaseColumns = @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms','cache_hit','phase_status','phase_reason','affected_packages')
 $report = [ordered]@{
     format = 1
     threshold_ms = $thresholdMs
@@ -113,6 +113,31 @@ function Read-PhaseStatus {
     }
     return $status
 }
+function Read-PhaseReason {
+    param([object]$Row, [string]$Scenario)
+    $raw = [string]$Row.phase_reason
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw "缺少分阶段原因 $Scenario" }
+    $allowed = @{
+        compile = @('cargo_unit_duration','timing_unavailable')
+        link = @('terminal_link','no_link_stage','timing_unavailable')
+        queue = @('cargo_concurrency_wait','timing_unavailable')
+        test = @('command_elapsed_minus_cargo_critical_path','no_test_command','timing_unavailable')
+        cache_restore = @('warm_command_elapsed','no_cache_hit','test_command_no_independent_restore','timing_unavailable')
+    }
+    $reason = @{}
+    foreach ($entry in ($raw -split ';')) {
+        $parts = $entry -split '=', 2
+        if ($parts.Count -ne 2 -or -not $allowed.ContainsKey($parts[0]) -or
+            $allowed[$parts[0]] -notcontains $parts[1] -or $reason.ContainsKey($parts[0])) {
+            throw "无效分阶段原因 $Scenario"
+        }
+        $reason[$parts[0]] = $parts[1]
+    }
+    foreach ($name in @('compile','link','queue','test','cache_restore')) {
+        if (-not $reason.ContainsKey($name)) { throw "缺少分阶段原因 $name $Scenario" }
+    }
+    return $reason
+}
 function Requires-RuneCompilation {
     param([object]$Row, [object]$Stamp)
     if ($Row.scenario -notin $slowdownAllowsRune) { return $false }
@@ -167,6 +192,7 @@ function Read-FloatBeanRows {
                 if ($column -notin $names) { throw "缺少分阶段计时列 $column $($row.scenario)" }
             }
             $phaseStatus = Read-PhaseStatus $row $row.scenario
+            $phaseReason = Read-PhaseReason $row $row.scenario
             $phaseNames = @{ compile_ms='compile'; link_ms='link'; queue_ms='queue'; test_ms='test'; cache_restore_ms='cache_restore' }
             foreach ($column in $phaseNames.Keys) {
                 $value = [string]$row.$column
@@ -181,6 +207,11 @@ function Read-FloatBeanRows {
                 if ($column -eq 'compile_ms' -and $units -gt 0 -and [double]$value -le 0) {
                     throw "无效编译阶段计时 $($row.scenario)"
                 }
+            }
+            $linkMs = [double]$row.link_ms
+            if (($linkMs -eq 0 -and $phaseReason.link -ne 'no_link_stage') -or
+                ($linkMs -gt 0 -and $phaseReason.link -ne 'terminal_link')) {
+                throw "链接阶段计时与原因不一致 $($row.scenario)"
             }
             if ($row.cache_hit -notin @('0','1')) { throw "无效缓存命中标记 $($row.scenario)" }
             $actualPackages = @(([string]$row.affected_packages) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)

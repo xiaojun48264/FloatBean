@@ -54,6 +54,7 @@ function New-MetricCase {
         $row | Add-Member -NotePropertyName cache_restore_ms -NotePropertyValue '0' -Force
         $row | Add-Member -NotePropertyName cache_hit -NotePropertyValue ($(if ($isWarm) { '1' } else { '0' })) -Force
         $row | Add-Member -NotePropertyName phase_status -NotePropertyValue 'compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured' -Force
+        $row | Add-Member -NotePropertyName phase_reason -NotePropertyValue 'compile=cargo_unit_duration;link=terminal_link;queue=cargo_concurrency_wait;test=no_test_command;cache_restore=no_cache_hit' -Force
         $row | Add-Member -NotePropertyName affected_packages -NotePropertyValue 'fb-core' -Force
     }
     $affectedRows = @($rows | Where-Object scenario -eq 'warm_check' | Select-Object -First 5 | ForEach-Object {
@@ -156,6 +157,33 @@ try {
             $row.phase_status = 'compile=invalid:timing_unavailable;link=invalid:timing_unavailable;queue=invalid:timing_unavailable;test=invalid:timing_unavailable;cache_restore=invalid:timing_unavailable'
         }
     }) '分阶段'
+
+    Assert-MetricFailure 'missing-phase-reason' (New-MetricCase 'missing-phase-reason' { param($rows)
+        ($rows | Select-Object -First 1).phase_reason = ''
+    }) 'phase_reason|分阶段原因'
+    Assert-MetricFailure 'unknown-phase-reason' (New-MetricCase 'unknown-phase-reason' { param($rows)
+        ($rows | Select-Object -First 1).phase_reason = 'compile=unknown_reason;link=terminal_link;queue=cargo_concurrency_wait;test=no_test_command;cache_restore=no_cache_hit'
+    }) 'phase_reason|分阶段原因'
+    Assert-MetricFailure 'zero-link-terminal-reason' (New-MetricCase 'zero-link-terminal-reason' { param($rows)
+        $row = $rows | Select-Object -First 1
+        $row.link_ms = '0'
+        $row.phase_reason = 'compile=cargo_unit_duration;link=terminal_link;queue=cargo_concurrency_wait;test=no_test_command;cache_restore=no_cache_hit'
+    }) '链接阶段|link_ms|phase_reason'
+    Assert-MetricFailure 'positive-link-no-link-reason' (New-MetricCase 'positive-link-no-link-reason' { param($rows)
+        $row = $rows | Select-Object -First 1
+        $row.link_ms = '1'
+        $row.phase_reason = 'compile=cargo_unit_duration;link=no_link_stage;queue=cargo_concurrency_wait;test=no_test_command;cache_restore=no_cache_hit'
+    }) '链接阶段|link_ms|phase_reason'
+
+    $verificationReadme = Join-Path $root 'docs/architecture/verification/README.md'
+    $readmeText = Get-Content -LiteralPath $verificationReadme -Raw -Encoding utf8
+    foreach ($entrypoint in @('scripts/Measure-Build.ps1','scripts/Compare-Build.ps1')) {
+        if ($readmeText -notmatch [regex]::Escape($entrypoint)) { throw "README 缺少生产脚本入口 $entrypoint" }
+    }
+    if ($readmeText -match '(?m)^\s*pwsh\s+-NoProfile\s+-File\s+\./(?:Measure|Compare)-Build\.ps1') {
+        throw 'README 仍将独立验证工作区脚本当作生产构建脚本'
+    }
+    Write-Output 'PASS README production build script entrypoints'
 
     $inputMismatchBaseline = New-MetricCase 'build-input-mismatch-baseline'
     $inputMismatchSample = New-MetricCase 'build-input-mismatch-sample'
