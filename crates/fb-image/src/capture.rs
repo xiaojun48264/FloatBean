@@ -256,6 +256,8 @@ pub struct SecureCapture {
     target: PhysicalTarget,
     frame: DesktopFrame,
     snapshot: Snapshot,
+    hidden: Vec<SurfaceId>,
+    restored: bool,
 }
 
 impl SecureCapture {
@@ -273,6 +275,11 @@ impl SecureCapture {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// Returns whether the surfaces hidden for this capture have been restored.
+    pub const fn is_restored(&self) -> bool {
+        self.restored
     }
 }
 
@@ -355,6 +362,8 @@ where
             Err(CaptureError::FrameRejected(FrameRejection::Stale))
         } else if !frame.has_expected_size() {
             Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
+        } else if frame.width != target.rect_px.width || frame.height != target.rect_px.height {
+            Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
         } else if self.clock.now().saturating_duration_since(started_at) > 1_000 {
             Err(CaptureError::TimedOut)
         } else {
@@ -367,13 +376,31 @@ where
                 return Err(error);
             }
         };
-        self.restore_hidden(intent.capture, &hidden)?;
         Ok(SecureCapture {
             capture: intent.capture,
             target,
             frame,
             snapshot: intent.snapshot,
+            hidden,
+            restored: false,
         })
+    }
+
+    /// Restore all surfaces hidden for a successful capture. The caller should
+    /// invoke this after the frame has been consumed or when selection is
+    /// cancelled. Repeated calls are idempotent after a successful restore.
+    pub fn restore(&mut self, capture: &mut SecureCapture) -> Result<(), CaptureError> {
+        if capture.restored {
+            return Ok(());
+        }
+        self.restore_hidden(capture.capture, &capture.hidden)?;
+        capture.restored = true;
+        Ok(())
+    }
+
+    /// Alias for callers that model the end of a selection explicitly.
+    pub fn finalize(&mut self, capture: &mut SecureCapture) -> Result<(), CaptureError> {
+        self.restore(capture)
     }
 
     fn restore_hidden(
