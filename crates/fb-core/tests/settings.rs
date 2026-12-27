@@ -218,3 +218,18 @@ fn diagnostics_redact_paths_and_network_addresses() {
     assert!(!preview.contains("10.0.0.7"));
     assert!(preview.contains("redacted,17,redacted,1,short"));
 }
+
+#[test]
+fn diagnostics_redact_default_version_from_constructor() {
+    let mut log = DiagnosticLog::new(r#"C:\Users\Alice\secret.txt"#);
+    log.record(DiagnosticRecord::new(
+        "capture",
+        17,
+        1,
+        DurationBucket::Short,
+    ));
+    let preview = log.preview();
+    assert!(!preview.contains("Alice"));
+    assert!(!preview.contains("secret"));
+    assert_eq!(preview, "capture,17,redacted,1,short");
+}
