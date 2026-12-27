@@ -1,5 +1,11 @@
 //! Public startup contract for the desktop process.
 
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
 use fb_core::{
     CoreIdentity, SelectionAction, SelectionAutomation, SelectionCompletion, SelectionFallback,
     SelectionFallbackReason, SelectionLanguage, SelectionTranslationCoordinator,
@@ -271,55 +277,143 @@ pub fn run(runtime: Runtime) -> Result<(), ()> {
 
 #[cfg_attr(test, allow(dead_code))]
 struct RuntimeDesktopHandler {
-    runtime: Runtime,
-    session: u64,
-    revision: u64,
-    job: u64,
+    commands: Option<SyncSender<ShellAction>>,
+    results: Receiver<String>,
+    buffered_results: VecDeque<String>,
+    worker: Option<JoinHandle<()>>,
+    wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
 }
+
+const MAX_RESULT_STATUSES: usize = 8;
 
 #[cfg_attr(test, allow(dead_code))]
 impl RuntimeDesktopHandler {
     fn new(runtime: Runtime) -> Self {
+        let (commands, command_rx) = mpsc::sync_channel(2);
+        let (result_tx, results) = mpsc::sync_channel(MAX_RESULT_STATUSES);
+        let wake = Arc::new(Mutex::new(None));
+        let worker_wake = Arc::clone(&wake);
+        let worker = thread::Builder::new()
+            .name("floatbean-runtime".to_owned())
+            .spawn(move || runtime_worker(runtime, command_rx, result_tx, worker_wake))
+            .expect("runtime worker thread should start");
         Self {
-            runtime,
-            session: 1,
-            revision: 0,
-            job: 0,
+            commands: Some(commands),
+            results,
+            buffered_results: VecDeque::new(),
+            worker: Some(worker),
+            wake,
         }
     }
+}
 
-    fn next_ticket(&mut self) -> Ticket {
-        self.revision = self.revision.saturating_add(1);
-        self.job = self.job.saturating_add(1);
-        Ticket::new(1, self.session, self.revision, self.job)
+impl Drop for RuntimeDesktopHandler {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.commands.take();
+            let _ = worker.join();
+        }
     }
 }
 
 #[cfg_attr(test, allow(dead_code))]
 impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
+    fn set_waker(&mut self, waker: fb_ui::DesktopWake) {
+        *self.wake.lock().expect("runtime wake lock poisoned") = Some(waker);
+    }
+
     fn dispatch(&mut self, action: ShellAction) -> String {
-        let ticket = self.next_ticket();
-        match self.runtime.handle_shortcut(action, ticket) {
-            Some(SelectionAction::Translate { activity, .. }) => activity.to_owned(),
-            Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
-            None => match action {
-                ShellAction::ToggleIsland => "灵动岛已切换".to_owned(),
-                ShellAction::CaptureRegion => "已准备取景截图".to_owned(),
-                ShellAction::CaptureTranslation => "已准备截图翻译".to_owned(),
-                ShellAction::TranslateSelection => "未能开始选区翻译".to_owned(),
+        match self
+            .commands
+            .as_ref()
+            .expect("runtime worker sender exists")
+            .try_send(action)
+        {
+            Ok(()) => match action {
+                ShellAction::ToggleIsland => "正在切换灵动岛".to_owned(),
+                ShellAction::CaptureRegion => "取景截图功能尚未连接".to_owned(),
+                ShellAction::CaptureTranslation => "截图翻译功能尚未连接".to_owned(),
+                ShellAction::TranslateSelection => "正在翻译选区".to_owned(),
             },
+            Err(mpsc::TrySendError::Full(_)) => "操作繁忙，请稍后再试".to_owned(),
+            Err(mpsc::TrySendError::Disconnected(_)) => "桌面运行时已停止".to_owned(),
         }
     }
 
     fn poll(&mut self) -> Option<String> {
-        self.runtime
-            .poll_language()
-            .into_iter()
-            .next()
-            .map(|completion| match completion {
+        loop {
+            match self.results.try_recv() {
+                Ok(status) => {
+                    if self.buffered_results.len() >= MAX_RESULT_STATUSES {
+                        self.buffered_results.pop_front();
+                    }
+                    self.buffered_results.push_back(status);
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        self.buffered_results.pop_front()
+    }
+}
+
+fn runtime_worker(
+    mut runtime: Runtime,
+    commands: Receiver<ShellAction>,
+    results: SyncSender<String>,
+    wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
+) {
+    let mut revision = 0_u64;
+    let mut job = 0_u64;
+    let session = 1_u64;
+    let mut island_visible = false;
+    loop {
+        match commands.recv_timeout(Duration::from_millis(10)) {
+            Ok(action) => {
+                revision = revision.saturating_add(1);
+                job = job.saturating_add(1);
+                let ticket = Ticket::new(1, session, revision, job);
+                let status = match runtime.handle_shortcut(action, ticket) {
+                    Some(SelectionAction::Translate { activity, .. })
+                    | Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
+                    None => match action {
+                        ShellAction::ToggleIsland => {
+                            island_visible = !island_visible;
+                            if island_visible {
+                                "灵动岛已显示".to_owned()
+                            } else {
+                                "灵动岛已隐藏".to_owned()
+                            }
+                        }
+                        ShellAction::CaptureRegion => "取景截图功能尚未连接".to_owned(),
+                        ShellAction::CaptureTranslation => "截图翻译功能尚未连接".to_owned(),
+                        ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
+                    },
+                };
+                if results.send(status).is_err() {
+                    return;
+                }
+                wake_runtime(&wake);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        for completion in runtime.poll_language() {
+            let status = match completion {
                 SelectionCompletion::Accepted { text, .. } => format!("翻译完成：{text}"),
                 SelectionCompletion::Stale { .. } => "已忽略过期翻译结果".to_owned(),
-            })
+            };
+            if results.send(status).is_err() {
+                return;
+            }
+            wake_runtime(&wake);
+        }
+    }
+}
+
+fn wake_runtime(wake: &Arc<Mutex<Option<fb_ui::DesktopWake>>>) {
+    if let Some(waker) = wake.lock().expect("runtime wake lock poisoned").clone() {
+        waker();
     }
 }
 
@@ -440,6 +534,37 @@ mod tests {
             handler.dispatch(ShellAction::TranslateSelection),
             "正在翻译选区"
         );
-        assert_eq!(handler.poll().as_deref(), Some("翻译完成：你好"));
+        let mut statuses = Vec::new();
+        for _ in 0..100 {
+            if let Some(status) = handler.poll() {
+                statuses.push(status);
+                if statuses.iter().any(|status| status == "翻译完成：你好") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(statuses.iter().any(|status| status == "翻译完成：你好"));
+    }
+
+    #[test]
+    fn desktop_handler_wakes_the_ui_when_worker_publishes() {
+        let mut handler = RuntimeDesktopHandler::new(startup());
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = std::sync::Arc::clone(&wakes);
+        handler.set_waker(std::sync::Arc::new(move || {
+            wake_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        assert_eq!(
+            handler.dispatch(ShellAction::ToggleIsland),
+            "正在切换灵动岛"
+        );
+        for _ in 0..100 {
+            if handler.poll().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(wakes.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 }

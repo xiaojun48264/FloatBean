@@ -5,38 +5,57 @@
 //! UI boundary.
 
 use rune::{
-    App, AppHandle, AppSpec, Cx, El, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, text,
+    App, AppHandle, AppSpec, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec,
+    Tx, col, text,
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::Duration;
 
-use crate::ShellAction;
+use crate::{EscapeOutcome, ShellAction, ShellState, ShortcutAction, ShortcutBindings};
+
+const MAX_PENDING_ACTIONS: usize = 2;
 
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
     fn dispatch(&mut self, action: ShellAction) -> String;
     fn poll(&mut self) -> Option<String>;
+    fn set_waker(&mut self, _waker: DesktopWake) {}
 }
+
+pub type DesktopWake = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// Mutable Rune state. The product handler is deliberately kept behind this UI-owned state so
 /// tray and shortcut callbacks always enqueue work on the Rune thread.
 pub struct DesktopAppState<H: DesktopCommandHandler> {
     handler: H,
-    pending: Vec<ShellAction>,
+    pending: std::collections::VecDeque<ShellAction>,
     status: String,
     ticks: u64,
+    shell: ShellState,
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
     pub fn new(handler: H) -> Self {
         Self {
             handler,
-            pending: Vec::new(),
+            pending: std::collections::VecDeque::new(),
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
+            shell: ShellState::default(),
         }
     }
 
-    pub fn enqueue(&mut self, action: ShellAction) {
-        self.pending.push(action);
+    pub fn enqueue(&mut self, action: ShellAction) -> bool {
+        if self.pending.len() >= MAX_PENDING_ACTIONS {
+            self.status = "操作繁忙，请稍后再试".to_owned();
+            return false;
+        }
+        self.pending.push_back(action);
+        true
     }
 
     pub fn status(&self) -> &str {
@@ -47,13 +66,21 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.ticks
     }
 
+    pub fn set_waker(&mut self, waker: DesktopWake) {
+        self.handler.set_waker(waker);
+    }
+
+    pub fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+    }
+
     fn drain_commands(&mut self) -> bool {
         let mut changed = false;
-        for action in self.pending.drain(..) {
+        while let Some(action) = self.pending.pop_front() {
             self.status = self.handler.dispatch(action);
             changed = true;
         }
-        if let Some(status) = self.handler.poll() {
+        while let Some(status) = self.handler.poll() {
             self.status = status;
             changed = true;
         }
@@ -72,6 +99,7 @@ fn desktop_view<H: DesktopCommandHandler>(
             .h(34.0)
             .hit()
             .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                s.shell.open_editor();
                 s.enqueue(action);
                 tx.request_poll();
             })
@@ -113,6 +141,7 @@ fn on_action<H: DesktopCommandHandler>(
     tx: &mut Tx,
     action: ShellAction,
 ) {
+    state.shell.open_editor();
     state.enqueue(action);
     tx.request_poll();
 }
@@ -142,21 +171,45 @@ fn desktop_poll<H: DesktopCommandHandler>(
     state.drain_commands()
 }
 
+fn desktop_on_key<H: DesktopCommandHandler>(
+    state: &mut DesktopAppState<H>,
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    match state.shell.on_escape() {
+        EscapeOutcome::Handled(crate::FocusLayer::Editor) => {
+            tx.hide_app();
+            true
+        }
+        EscapeOutcome::Handled(_) => true,
+        EscapeOutcome::PassThrough => false,
+    }
+}
+
 fn enqueue_tray_action<H: DesktopCommandHandler>(
     handle: &AppHandle<DesktopAppState<H>>,
     action: ShellAction,
 ) {
     handle.update(move |state, tx| {
+        state.shell.open_editor();
         state.enqueue(action);
         tx.request_poll();
     });
 }
 
 fn tray_spec() -> TraySpec {
-    let pixels = (0..16 * 16)
-        .flat_map(|_| [40_u8, 180_u8, 150_u8, 255_u8])
-        .collect();
-    let icon = TrayIcon::rgba(16, 16, pixels).template(true);
+    let icon =
+        TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean.png"), 16)
+            .unwrap_or_else(|_| {
+                let pixels = (0..16 * 16)
+                    .flat_map(|_| [152_u8, 246_u8, 161_u8, 255_u8])
+                    .collect();
+                TrayIcon::rgba(16, 16, pixels)
+            })
+            .template(true);
     TraySpec::new("com.floatbean.desktop", "浮豆", icon)
         .tooltip("浮豆桌面助手")
         .menu(vec![
@@ -168,6 +221,16 @@ fn tray_spec() -> TraySpec {
             TrayItem::Action {
                 id: "translate-selection".to_owned(),
                 label: "翻译当前选区".to_owned(),
+                enabled: true,
+            },
+            TrayItem::Action {
+                id: "capture-region".to_owned(),
+                label: "取景截图".to_owned(),
+                enabled: true,
+            },
+            TrayItem::Action {
+                id: "capture-translation".to_owned(),
+                label: "截图并翻译".to_owned(),
                 enabled: true,
             },
             TrayItem::Action {
@@ -191,13 +254,57 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
 
     let mut spec = AppSpec::without_init("浮豆", (480.0, 320.0), desktop_view::<H>);
     spec.poll = Some(desktop_poll::<H>);
+    spec.on_key = Some(desktop_on_key::<H>);
+    let bindings = ShortcutBindings::default();
+    let toggle_island = bindings
+        .get(ShortcutAction::ToggleIsland)
+        .expect("default island shortcut")
+        .to_string();
+    let capture_region = bindings
+        .get(ShortcutAction::CaptureRegion)
+        .expect("default capture shortcut")
+        .to_string();
+    let capture_translation = bindings
+        .get(ShortcutAction::CaptureTranslation)
+        .expect("default translation capture shortcut")
+        .to_string();
+    let translate_selection = bindings
+        .get(ShortcutAction::TranslateSelection)
+        .expect("default selection shortcut")
+        .to_string();
     let app = App::new(spec)
         .with_state(DesktopAppState::new(handler))
-        .global_shortcut("alt+shift+i", on_toggle::<H>)
-        .global_shortcut("alt+shift+a", on_capture::<H>)
-        .global_shortcut("alt+shift+t", on_capture_translation::<H>)
-        .global_shortcut("alt+shift+d", on_translate_selection::<H>);
+        .windowless()
+        .keep_running()
+        .global_shortcut(toggle_island.as_str(), on_toggle::<H>)
+        .global_shortcut(capture_region.as_str(), on_capture::<H>)
+        .global_shortcut(capture_translation.as_str(), on_capture_translation::<H>)
+        .global_shortcut(translate_selection.as_str(), on_translate_selection::<H>);
     let handle = app.handle();
+    let wake_handle = handle.clone();
+    handle.update(move |state, _| {
+        state.set_waker(Arc::new(move || wake_handle.wake()));
+    });
+    let shortcut_monitor_stop = Arc::new(AtomicBool::new(false));
+    let shortcut_monitor = {
+        let stop = Arc::clone(&shortcut_monitor_stop);
+        let monitor_handle = handle.clone();
+        thread::Builder::new()
+            .name("floatbean-shortcut-monitor".to_owned())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for error in monitor_handle.take_shortcut_errors() {
+                        let status = format!("快捷键不可用，请从托盘执行：{error}");
+                        monitor_handle.update(move |state, tx| {
+                            state.set_status(status);
+                            tx.request_poll();
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+            .ok()
+    };
     let tray = match Tray::new(tray_spec(), {
         let handle = handle.clone();
         move |event| match event {
@@ -213,8 +320,12 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 "translate-selection" => {
                     enqueue_tray_action(&handle, ShellAction::TranslateSelection)
                 }
+                "capture-region" => enqueue_tray_action(&handle, ShellAction::CaptureRegion),
+                "capture-translation" => {
+                    enqueue_tray_action(&handle, ShellAction::CaptureTranslation)
+                }
                 "show" => handle.show(),
-                "exit" => handle.quit(),
+                "exit" => handle.update(|_, tx| tx.quit()),
                 _ => {}
             },
             _ => {}
@@ -228,6 +339,13 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     };
 
     let result = app.try_run();
+    shortcut_monitor_stop.store(true, Ordering::Relaxed);
+    if let Some(monitor) = shortcut_monitor {
+        let _ = monitor.join();
+    }
+    for error in handle.take_shortcut_errors() {
+        eprintln!("floatbean: global shortcut unavailable: {error}");
+    }
     drop(tray);
     result
 }
@@ -276,5 +394,14 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("translate-selection").is_some());
         assert!(runtime.find("capture-translation").is_some());
+    }
+
+    #[test]
+    fn shell_applies_backpressure_to_pending_commands() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        assert!(state.enqueue(ShellAction::ToggleIsland));
+        assert!(state.enqueue(ShellAction::CaptureRegion));
+        assert!(!state.enqueue(ShellAction::CaptureTranslation));
+        assert_eq!(state.status(), "操作繁忙，请稍后再试");
     }
 }
