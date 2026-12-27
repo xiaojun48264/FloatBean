@@ -16,11 +16,11 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use fb_core::{IslandPlacement, RectPx};
+use fb_core::{DisplayInfo, IslandPlacement, MemoryPlacementStore, PlacementResolver, RectPx};
 
 use crate::{
     EscapeOutcome, IslandOverlayState, RuneIslandSurface, ShellAction, ShellState, ShortcutAction,
-    ShortcutBindings, island_overlay_view,
+    island_overlay_view,
 };
 
 const MAX_PENDING_ACTIONS: usize = 2;
@@ -28,8 +28,23 @@ const MAX_PENDING_ACTIONS: usize = 2;
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
     fn dispatch(&mut self, action: ShellAction) -> String;
+    /// Dispatch plus an explicit commit bit.  UI mutations must happen only after the
+    /// command was accepted by the runtime.  The default keeps existing handlers source
+    /// compatible and treats their status as accepted.
+    fn dispatch_with_effect(&mut self, action: ShellAction) -> DesktopDispatch {
+        DesktopDispatch {
+            status: self.dispatch(action),
+            committed: true,
+        }
+    }
     fn poll(&mut self) -> Option<String>;
     fn set_waker(&mut self, _waker: DesktopWake) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopDispatch {
+    pub status: String,
+    pub committed: bool,
 }
 
 pub type DesktopWake = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -133,12 +148,13 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     fn drain_commands(&mut self) -> bool {
         let mut changed = false;
         while let Some(action) = self.pending.pop_front() {
-            if action == ShellAction::ToggleIsland {
+            let dispatch = self.handler.dispatch_with_effect(action);
+            self.status = dispatch.status;
+            if dispatch.committed && action == ShellAction::ToggleIsland {
                 if let Some(island) = self.island.as_mut() {
                     island.toggle();
                 }
             }
-            self.status = self.handler.dispatch(action);
             changed = true;
         }
         while let Some(status) = self.handler.poll() {
@@ -207,16 +223,29 @@ fn on_action<H: DesktopCommandHandler>(
     tx.request_poll();
 }
 
+fn on_capture_action<H: DesktopCommandHandler>(
+    state: &mut DesktopAppState<H>,
+    tx: &mut Tx,
+    action: ShellAction,
+) {
+    // A capture trigger hides surfaces in the capture coordinator.  It must not reveal or
+    // focus the shell before the frame has been accepted.
+    state.enqueue(action);
+    tx.request_poll();
+}
+
 fn on_toggle<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_action(state, tx, ShellAction::ToggleIsland);
+    // Toggling the passive island must not steal focus from the foreground app.
+    state.enqueue(ShellAction::ToggleIsland);
+    tx.request_poll();
 }
 
 fn on_capture<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_action(state, tx, ShellAction::CaptureRegion);
+    on_capture_action(state, tx, ShellAction::CaptureRegion);
 }
 
 fn on_capture_translation<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
-    on_action(state, tx, ShellAction::CaptureTranslation);
+    on_capture_action(state, tx, ShellAction::CaptureTranslation);
 }
 
 fn on_translate_selection<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>, tx: &mut Tx) {
@@ -313,13 +342,23 @@ fn tray_spec() -> TraySpec {
 /// Run the native Rune desktop shell until the user exits.
 pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     if !rune::single_instance("com.floatbean.desktop") {
-        return Ok(());
+        // The pinned Rune revision exposes only an ownership boolean and no activation
+        // forwarding API.  Do not silently drop the second launch.  Native packaging can
+        // replace this branch with InstanceBroker::send_activate once Rune exposes it.
+        eprintln!(
+            "floatbean: existing instance is already running; activation forwarding is unavailable in this Rune build"
+        );
+        return Err("existing FloatBean instance could not be activated".to_owned());
     }
 
     let mut spec = AppSpec::without_init("浮豆", (480.0, 320.0), desktop_view::<H>);
     spec.poll = Some(desktop_poll::<H>);
     spec.on_key = Some(desktop_on_key::<H>);
-    let bindings = ShortcutBindings::default();
+    // Keep Rune registrations in lockstep with the policy manager.  The native registrar is
+    // supplied by the host build, while this fallback manager still records conflicts and the
+    // persisted binding set used to construct Rune callbacks.
+    let policy_manager = crate::HotkeyManager::new(crate::MemoryShortcutRegistry::new());
+    let bindings = policy_manager.bindings();
     let toggle_island = bindings
         .get(ShortcutAction::ToggleIsland)
         .expect("default island shortcut")
@@ -349,10 +388,24 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     );
     let handle = app.handle();
     handle.update(move |state, _| {
-        state.attach_island(RuneIslandSurface::new(
-            island_handle,
-            IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
-        ));
+        let placement_store = MemoryPlacementStore::default();
+        let mode = placement_store.load();
+        let mut resolver = PlacementResolver::new(mode);
+        resolver.update_topology(
+            vec![DisplayInfo::new(
+                1,
+                RectPx::new(0, 0, 1920, 1080),
+                100,
+                true,
+            )],
+            Some(1),
+        );
+        let placement = resolver
+            .placements()
+            .first()
+            .copied()
+            .unwrap_or_else(|| IslandPlacement::new(1, RectPx::new(730, 0, 460, 92)));
+        state.attach_island(RuneIslandSurface::new(island_handle, placement));
     });
     let wake_handle = handle.clone();
     let show_handle = handle.clone();
@@ -457,6 +510,35 @@ mod tests {
         assert_eq!(state.status(), "handled:ToggleIsland");
         assert_eq!(state.handler.actions, [ShellAction::ToggleIsland]);
         assert_eq!(state.handler.polls, 1);
+    }
+
+    #[test]
+    fn failed_dispatch_does_not_toggle_island_surface() {
+        #[derive(Default)]
+        struct Failing;
+        impl DesktopCommandHandler for Failing {
+            fn dispatch(&mut self, _action: ShellAction) -> String {
+                "failed".to_owned()
+            }
+            fn dispatch_with_effect(&mut self, action: ShellAction) -> DesktopDispatch {
+                DesktopDispatch {
+                    status: self.dispatch(action),
+                    committed: false,
+                }
+            }
+            fn poll(&mut self) -> Option<String> {
+                None
+            }
+        }
+        let (_, handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+        let mut state = DesktopAppState::new(Failing);
+        state.attach_island(RuneIslandSurface::new(
+            handle,
+            IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
+        ));
+        state.enqueue(ShellAction::ToggleIsland);
+        state.drain_commands();
+        assert!(!state.island_visible());
     }
 
     #[test]

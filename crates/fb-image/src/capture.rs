@@ -265,6 +265,12 @@ impl SecureCapture {
         self.capture
     }
 
+    /// Surfaces hidden for this capture.  The desktop runtime keeps the coordinator lifecycle
+    /// alive until the editor is accepted or cancelled and restores these ids at that point.
+    pub fn hidden(&self) -> &[SurfaceId] {
+        &self.hidden
+    }
+
     pub const fn target(&self) -> PhysicalTarget {
         self.target
     }

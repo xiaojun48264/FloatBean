@@ -23,6 +23,8 @@ pub trait IslandSurface {
     fn window_creations(&self) -> u32;
     fn animation_starts(&self) -> u32;
     fn latest_reading(&self, label: &str) -> Option<&str>;
+    fn set_activity(&mut self, _activity: &str, _progress: Option<u8>) {}
+    fn complete_activity(&mut self, _message: &str) {}
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,11 @@ pub struct IslandOverlayState {
     pub cpu_value: String,
     pub gpu_label: String,
     pub gpu_value: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub activity: String,
+    pub progress: Option<u8>,
+    pub completion: Option<String>,
 }
 
 impl Default for IslandOverlayState {
@@ -58,6 +65,11 @@ impl Default for IslandOverlayState {
             cpu_value: "--".to_owned(),
             gpu_label: "GPU".to_owned(),
             gpu_value: "--".to_owned(),
+            origin_x: 0,
+            origin_y: 0,
+            activity: String::new(),
+            progress: None,
+            completion: None,
         }
     }
 }
@@ -148,6 +160,11 @@ impl RuneIslandSurface {
             placement.rect().width as f32,
             placement.rect().height as f32,
         ));
+        let rect = placement.rect();
+        self.handle.update(move |state, _| {
+            state.origin_x = rect.x;
+            state.origin_y = rect.y;
+        });
     }
 }
 
@@ -161,12 +178,14 @@ impl IslandSurface for RuneIslandSurface {
             self.placement = placement;
         }
         self.apply_placement(self.placement);
+        self.handle.update(|state, _| state.expanded = false);
         self.handle.show();
         self.visible = true;
     }
 
     fn hide(&mut self) {
         self.handle.hide();
+        self.handle.update(|state, _| state.expanded = false);
         self.visible = false;
     }
 
@@ -222,6 +241,22 @@ impl IslandSurface for RuneIslandSurface {
 
     fn latest_reading(&self, label: &str) -> Option<&str> {
         self.readings.get(label).map(String::as_str)
+    }
+    fn set_activity(&mut self, activity: &str, progress: Option<u8>) {
+        let activity = activity.to_owned();
+        self.handle.update(move |state, _| {
+            state.activity = activity;
+            state.progress = progress;
+            state.completion = None;
+        });
+    }
+    fn complete_activity(&mut self, message: &str) {
+        let message = message.to_owned();
+        self.handle.update(move |state, _| {
+            state.completion = Some(message);
+            state.activity.clear();
+            state.progress = None;
+        });
     }
 }
 impl MemoryIslandSurface {

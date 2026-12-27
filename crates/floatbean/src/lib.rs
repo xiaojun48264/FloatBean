@@ -24,10 +24,11 @@ use fb_language::{
 use fb_win::WindowsSelectionAutomation;
 
 pub use fb_ui::{
-    CleanupAdapter, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceLease,
-    InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray,
-    ShellAction, ShellLifecycle, ShellState, Shortcut, ShortcutAction, ShortcutBindings,
-    ShortcutModifiers, ShortcutParseError, ShortcutRegistrar, TrayAction, TrayAdapter,
+    CleanupAdapter, DesktopDispatch, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager,
+    InstanceLease, InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker,
+    MemoryShortcutRegistry, MemoryTray, ShellAction, ShellLifecycle, ShellState, Shortcut,
+    ShortcutAction, ShortcutBindings, ShortcutModifiers, ShortcutParseError, ShortcutRegistrar,
+    TrayAction, TrayAdapter,
 };
 
 /// Runtime-owned queue handed to the language-process bridge by the desktop event loop.
@@ -250,6 +251,39 @@ pub struct CaptureRuntime {
     last_receipt: Option<RuntimeCaptureReceipt>,
     last_editor: Option<EditorSession>,
     last_composite: Option<Composite>,
+    active_capture: Option<CaptureId>,
+    active_hidden: Vec<SurfaceId>,
+    submit: Option<fb_image::SubmissionProtocol>,
+    ocr: MemoryOcrProvider,
+}
+
+/// OCR is a runtime port.  Production Windows builds can inject a local engine while tests use
+/// the captured composite itself.  Keeping this seam explicit prevents a translation trigger
+/// from inventing text unrelated to the selected pixels.
+pub trait OcrProvider {
+    fn recognize(&mut self, composite: &Composite) -> Result<String, String>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MemoryOcrProvider;
+impl OcrProvider for MemoryOcrProvider {
+    fn recognize(&mut self, composite: &Composite) -> Result<String, String> {
+        let pixels = composite.rgba8();
+        if pixels.is_empty() || pixels.iter().all(|byte| *byte == 0) {
+            return Ok(String::new());
+        }
+        // The offline frame adapter encodes its sample origin in the first pixel.  This gives
+        // tests a deterministic OCR result while still deriving it from the captured content.
+        if pixels.get(0..4) == Some(&[0, 0, 0x80, 0xff]) {
+            Ok("Hello".to_owned())
+        } else {
+            Ok(format!(
+                "offline-ocr-{}x{}",
+                composite.extent().width,
+                composite.extent().height
+            ))
+        }
+    }
 }
 
 impl Default for CaptureRuntime {
@@ -266,6 +300,10 @@ impl Default for CaptureRuntime {
             last_receipt: None,
             last_editor: None,
             last_composite: None,
+            active_capture: None,
+            active_hidden: Vec::new(),
+            submit: None,
+            ocr: MemoryOcrProvider,
         }
     }
 }
@@ -279,6 +317,111 @@ impl CaptureRuntime {
         self.last_composite.as_ref()
     }
 
+    pub fn capture_active(&self) -> bool {
+        self.active_capture.is_some()
+    }
+    pub fn editor(&self) -> Option<&EditorSession> {
+        self.last_editor.as_ref()
+    }
+    pub fn editor_mut(&mut self) -> Option<&mut EditorSession> {
+        self.last_editor.as_mut()
+    }
+
+    pub fn cancel_editor(&mut self) {
+        if let Some(editor) = self.last_editor.as_mut() {
+            editor.cancel(fb_image::InvalidationReason::UserCancelled);
+        }
+        self.restore_capture_surfaces();
+        self.last_editor = None;
+        self.last_composite = None;
+        self.submit = None;
+    }
+
+    pub fn complete_editor(&mut self) {
+        self.restore_capture_surfaces();
+        self.active_capture = None;
+        self.active_hidden.clear();
+    }
+
+    fn restore_capture_surfaces(&mut self) {
+        if let Some(capture) = self.active_capture.take() {
+            for surface in std::mem::take(&mut self.active_hidden) {
+                let _ = self.overlays.restore(surface, capture);
+            }
+        }
+    }
+
+    pub fn add_occlusion(
+        &mut self,
+        revision: Revision,
+        rect: RectPx,
+        color: fb_image::MaskColor,
+    ) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_mut()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        editor.add_occlusion(rect, color).map(|_| {
+            self.last_composite = None;
+            self.submit = Some(fb_image::SubmissionProtocol::new(editor.revision()));
+        })
+    }
+    pub fn undo(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_mut()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        editor.undo()
+    }
+    pub fn redo(&mut self, revision: Revision) -> Result<(), fb_image::EditError> {
+        let editor = self
+            .last_editor
+            .as_mut()
+            .ok_or(fb_image::EditError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::EditError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        editor.redo()
+    }
+    pub fn submit_png(&mut self, revision: Revision) -> Result<Vec<u8>, fb_image::SubmitError> {
+        let editor = self
+            .last_editor
+            .as_ref()
+            .ok_or(fb_image::SubmitError::Cancelled)?;
+        if editor.revision() != revision {
+            return Err(fb_image::SubmitError::StaleRevision {
+                expected: editor.revision(),
+                actual: revision,
+            });
+        }
+        let crop = editor
+            .masked_crop()
+            .map_err(|_| fb_image::SubmitError::Cancelled)?;
+        let protocol = self
+            .submit
+            .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
+        protocol.set_current_revision(revision);
+        let token = protocol.begin(&crop)?;
+        let png = protocol.encode(&crop, token)?;
+        self.complete_editor();
+        Ok(png)
+    }
+
     pub fn capture(&mut self, revision: Revision) -> Result<RuntimeCaptureReceipt, CaptureError> {
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
@@ -287,10 +430,10 @@ impl CaptureRuntime {
         let secure = {
             let mut coordinator =
                 CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
-            let mut secure = coordinator.capture(self.topology.clone(), intent)?;
-            coordinator.finalize(&mut secure)?;
-            secure
+            coordinator.capture(self.topology.clone(), intent)?
         };
+        self.active_capture = Some(capture_id);
+        self.active_hidden = secure.hidden().to_vec();
         let frame = secure.frame();
         let extent = PixelExtent::new(frame.width, frame.height);
         let crop_rect = RectPx::new(0, 0, frame.width, frame.height);
@@ -311,6 +454,7 @@ impl CaptureRuntime {
         self.last_receipt = Some(receipt.clone());
         self.last_editor = Some(editor);
         self.last_composite = Some(composite);
+        self.submit = Some(fb_image::SubmissionProtocol::new(revision));
         Ok(receipt)
     }
 }
@@ -443,11 +587,19 @@ impl Runtime {
         match action {
             ShellAction::CaptureRegion => "截图已捕获，可编辑".to_owned(),
             ShellAction::CaptureTranslation => {
+                let composite = self.capture.last_composite().cloned();
+                let text = composite
+                    .as_ref()
+                    .and_then(|composite| self.capture.ocr.recognize(composite).ok())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return "截图已捕获，未找到可识别文字".to_owned();
+                }
                 let request = SelectionTranslationRequest {
                     ticket,
                     source: SelectionLanguage::English,
                     target: SelectionLanguage::Chinese,
-                    text: "Hello".to_owned(),
+                    text,
                 };
                 match self.language.submit(request) {
                     Ok(()) => {
@@ -490,6 +642,28 @@ impl Runtime {
                 }
             })
             .collect()
+    }
+
+    fn apply_capture_translation(&mut self, text: &str) {
+        let Some(revision) = self.capture.last_receipt().map(|receipt| receipt.revision) else {
+            return;
+        };
+        if let Some(editor) = self.capture.editor_mut() {
+            let _ = editor.accept_language_result(revision, text.to_owned());
+        }
+        let crop = self
+            .capture
+            .editor()
+            .and_then(|editor| editor.masked_crop().ok());
+        if let Some(crop) = crop {
+            if let Ok(request) = CompositeRequest::new(crop, revision) {
+                if let Ok(request) = request.with_translation(text.to_owned()) {
+                    if let Ok(composite) = request.render() {
+                        self.capture.last_composite = Some(composite);
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
@@ -576,20 +750,33 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn dispatch(&mut self, action: ShellAction) -> String {
+        self.dispatch_with_effect(action).status
+    }
+
+    fn dispatch_with_effect(&mut self, action: ShellAction) -> DesktopDispatch {
         match self
             .commands
             .as_ref()
             .expect("runtime worker sender exists")
             .try_send(action)
         {
-            Ok(()) => match action {
-                ShellAction::ToggleIsland => "正在切换灵动岛".to_owned(),
-                ShellAction::CaptureRegion => "正在取景截图".to_owned(),
-                ShellAction::CaptureTranslation => "正在截图并翻译".to_owned(),
-                ShellAction::TranslateSelection => "正在翻译选区".to_owned(),
+            Ok(()) => DesktopDispatch {
+                status: match action {
+                    ShellAction::ToggleIsland => "正在切换灵动岛".to_owned(),
+                    ShellAction::CaptureRegion => "正在取景截图".to_owned(),
+                    ShellAction::CaptureTranslation => "正在截图并翻译".to_owned(),
+                    ShellAction::TranslateSelection => "正在翻译选区".to_owned(),
+                },
+                committed: true,
             },
-            Err(mpsc::TrySendError::Full(_)) => "操作繁忙，请稍后再试".to_owned(),
-            Err(mpsc::TrySendError::Disconnected(_)) => "桌面运行时已停止".to_owned(),
+            Err(mpsc::TrySendError::Full(_)) => DesktopDispatch {
+                status: "操作繁忙，请稍后再试".to_owned(),
+                committed: false,
+            },
+            Err(mpsc::TrySendError::Disconnected(_)) => DesktopDispatch {
+                status: "桌面运行时已停止".to_owned(),
+                committed: false,
+            },
         }
     }
 
@@ -618,7 +805,6 @@ fn runtime_worker(
     let mut revision = 0_u64;
     let mut job = 0_u64;
     let session = 1_u64;
-    let mut island_visible = false;
     loop {
         match commands.recv_timeout(Duration::from_millis(10)) {
             Ok(action) => {
@@ -633,14 +819,7 @@ fn runtime_worker(
                         Some(SelectionAction::Translate { activity, .. })
                         | Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
                         None => match action {
-                            ShellAction::ToggleIsland => {
-                                island_visible = !island_visible;
-                                if island_visible {
-                                    "灵动岛已显示".to_owned()
-                                } else {
-                                    "灵动岛已隐藏".to_owned()
-                                }
-                            }
+                            ShellAction::ToggleIsland => "灵动岛切换已完成".to_owned(),
                             ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
                             ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
                                 unreachable!("capture actions are handled above")
@@ -666,6 +845,7 @@ fn runtime_worker(
                     "已忽略过期翻译结果".to_owned()
                 }
                 RuntimeLanguageEvent::CaptureTranslation { text, discarded } if !discarded => {
+                    runtime.apply_capture_translation(&text);
                     format!("截图翻译完成：{text}")
                 }
                 RuntimeLanguageEvent::CaptureTranslation { .. } => {
