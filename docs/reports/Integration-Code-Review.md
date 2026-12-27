@@ -10,9 +10,9 @@
 
 修复要求是解析并规范化路径，拒绝输出目录包含源目录，拒绝源目录包含输出目录，并在删除前再次验证输出目录不是源目录或其祖先/后代。
 
-### P2 — Clippy 风格警告仍存在
+### P2 — Clippy 风格警告（已修复）
 
-`cargo clippy --workspace --all-targets --offline --locked` 通过但报告了多个既有风格警告，主要是可合并的 `if`、冗余 `return`、常量分块和参数数量。它们没有发现本轮新增的阻断正确性问题，建议单独清理。
+初审时 `cargo clippy --workspace --all-targets --offline --locked` 报告了多个既有风格警告，主要是可合并的 `if`、冗余 `return`、常量分块和参数数量。提交 `4f94abb` 已清理可安全修复的项目。合并后的同一命令无 warning，保留的 `too_many_arguments` 与 `Result<(), ()>` 设计点没有被强行重构。
 
 ## Spec
 
@@ -34,5 +34,5 @@
 
 ## 汇总
 
-- Standards 轴：1 个 P1，1 个 P2。
+- Standards 轴：1 个 P1，P2 已在 `4f94abb` 修复。
 - Spec 轴：1 个 P0，2 个 P1，均为尚未满足的发布/实机条件。
