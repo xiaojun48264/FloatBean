@@ -39,3 +39,6 @@ pub use contracts::*;
 
 mod island;
 pub use island::*;
+
+mod settings;
+pub use settings::*;

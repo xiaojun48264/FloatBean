@@ -1,0 +1,806 @@
+//! Persistent user preferences and privacy-safe diagnostics.
+//!
+//! This module keeps configuration platform independent. File adapters use a small JSON subset so
+//! settings can be inspected and migrated without bringing serialization dependencies into the
+//! core crate.
+
+use crate::{IslandMode, IslandPlacementMode, Language};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const CURRENT_SETTINGS_SCHEMA: u32 = 1;
+pub type Settings = Preferences;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IslandMetric {
+    Cpu,
+    Gpu,
+    Memory,
+    Disk,
+    Network,
+}
+impl IslandMetric {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Network => "network",
+        }
+    }
+    fn parse(v: &str) -> Option<Self> {
+        match v.to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            "memory" => Some(Self::Memory),
+            "disk" => Some(Self::Disk),
+            "network" => Some(Self::Network),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IslandPreferences {
+    pub primary_metrics: Vec<IslandMetric>,
+    pub interaction_mode: IslandMode,
+    pub hover_delay_ms: u64,
+    pub show_activity: bool,
+    pub hide_in_fullscreen: bool,
+    pub reduced_motion: bool,
+    pub placement_mode: IslandPlacementMode,
+}
+impl Default for IslandPreferences {
+    fn default() -> Self {
+        Self {
+            primary_metrics: vec![IslandMetric::Cpu, IslandMetric::Gpu],
+            interaction_mode: IslandMode::HoverAndLongPress,
+            hover_delay_ms: 300,
+            show_activity: true,
+            hide_in_fullscreen: true,
+            reduced_motion: false,
+            placement_mode: IslandPlacementMode::PrimaryDisplay,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorPreferences {
+    pub cpu: bool,
+    pub gpu: bool,
+    pub memory: bool,
+    pub disk: bool,
+    pub network: bool,
+    pub sample_interval_ms: u64,
+}
+impl Default for MonitorPreferences {
+    fn default() -> Self {
+        Self {
+            cpu: true,
+            gpu: true,
+            memory: true,
+            disk: true,
+            network: true,
+            sample_interval_ms: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturePreferences {
+    pub remember_directory: bool,
+    pub hide_windows_during_capture: bool,
+    pub output_format: OutputFormat,
+}
+impl Default for CapturePreferences {
+    fn default() -> Self {
+        Self {
+            remember_directory: false,
+            hide_windows_during_capture: true,
+            output_format: OutputFormat::Png,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Png,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineResourceState {
+    Unknown,
+    Ready,
+    Missing,
+    Corrupt,
+    Downloading,
+    Unavailable,
+}
+impl Default for OfflineResourceState {
+    fn default() -> Self {
+        Self::Unknown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LanguagePreference {
+    pub source: Language,
+    pub target: Language,
+    pub offline_resource: OfflineResourceState,
+}
+impl Default for LanguagePreference {
+    fn default() -> Self {
+        Self {
+            source: Language::Auto,
+            target: Language::Chinese,
+            offline_resource: OfflineResourceState::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyPreferences {
+    pub toggle_island: Option<String>,
+    pub capture_region: Option<String>,
+    pub capture_translation: Option<String>,
+    pub translate_selection: Option<String>,
+}
+impl Default for HotkeyPreferences {
+    fn default() -> Self {
+        Self {
+            toggle_island: Some("Alt+Shift+I".into()),
+            capture_region: Some("Alt+Shift+A".into()),
+            capture_translation: Some("Alt+Shift+T".into()),
+            translate_selection: Some("Alt+Shift+D".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPreferences {
+    pub clear_session_on_exit: bool,
+    pub diagnostics_enabled: bool,
+}
+impl Default for PrivacyPreferences {
+    fn default() -> Self {
+        Self {
+            clear_session_on_exit: true,
+            diagnostics_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneralPreferences {
+    pub launch_at_login: bool,
+    pub interface_language: String,
+}
+impl Default for GeneralPreferences {
+    fn default() -> Self {
+        Self {
+            launch_at_login: false,
+            interface_language: "zh-CN".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preferences {
+    pub schema_version: u32,
+    pub general: GeneralPreferences,
+    pub island: IslandPreferences,
+    pub monitor: MonitorPreferences,
+    pub capture: CapturePreferences,
+    pub language: LanguagePreference,
+    pub hotkeys: HotkeyPreferences,
+    pub privacy: PrivacyPreferences,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SETTINGS_SCHEMA,
+            general: Default::default(),
+            island: Default::default(),
+            monitor: Default::default(),
+            capture: Default::default(),
+            language: Default::default(),
+            hotkeys: Default::default(),
+            privacy: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsError {
+    Io(String),
+    Invalid(String),
+    UnsupportedSchema(u32),
+}
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "settings I/O error: {e}"),
+            Self::Invalid(e) => write!(f, "invalid settings: {e}"),
+            Self::UnsupportedSchema(v) => write!(f, "unsupported settings schema {v}"),
+        }
+    }
+}
+impl std::error::Error for SettingsError {}
+impl From<std::io::Error> for SettingsError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+impl Preferences {
+    pub fn sources(&self) -> &MonitorPreferences {
+        &self.monitor
+    }
+
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        if self.schema_version != CURRENT_SETTINGS_SCHEMA {
+            return Err(SettingsError::UnsupportedSchema(self.schema_version));
+        }
+        if !(100..=2_000).contains(&self.island.hover_delay_ms) {
+            return Err(SettingsError::Invalid(
+                "island.hover_delay_ms must be 100..=2000".into(),
+            ));
+        }
+        if !(1..=2).contains(&self.island.primary_metrics.len())
+            || self.island.primary_metrics.windows(2).any(|w| w[0] == w[1])
+        {
+            return Err(SettingsError::Invalid(
+                "island.primary_metrics must contain one or two unique metrics".into(),
+            ));
+        }
+        if !(250..=60_000).contains(&self.monitor.sample_interval_ms) {
+            return Err(SettingsError::Invalid(
+                "monitor.sample_interval_ms must be 250..=60000".into(),
+            ));
+        }
+        let mut seen = Vec::new();
+        for value in [
+            &self.hotkeys.toggle_island,
+            &self.hotkeys.capture_region,
+            &self.hotkeys.capture_translation,
+            &self.hotkeys.translate_selection,
+        ] {
+            if let Some(shortcut) = value {
+                if !valid_shortcut(shortcut) {
+                    return Err(SettingsError::Invalid(
+                        "hotkeys contain an invalid shortcut".into(),
+                    ));
+                }
+                if seen.iter().any(|old: &&str| *old == shortcut) {
+                    return Err(SettingsError::Invalid(
+                        "hotkeys contain duplicate shortcuts".into(),
+                    ));
+                }
+                seen.push(shortcut.as_str());
+            }
+        }
+        if self.general.interface_language.trim().is_empty() {
+            return Err(SettingsError::Invalid(
+                "general.interface_language is empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn valid_shortcut(v: &str) -> bool {
+    let parts: Vec<_> = v.split('+').map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let mut modifiers = Vec::new();
+    for part in &parts[..parts.len() - 1] {
+        if !matches!(
+            part.to_ascii_lowercase().as_str(),
+            "alt" | "ctrl" | "control" | "shift" | "meta" | "win" | "windows" | "super"
+        ) {
+            return false;
+        }
+        if modifiers
+            .iter()
+            .any(|old| old == &part.to_ascii_lowercase())
+        {
+            return false;
+        }
+        modifiers.push(part.to_ascii_lowercase());
+    }
+    parts.last().is_some_and(|key| {
+        key.len() == 1
+            && key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadResult {
+    pub preferences: Preferences,
+    pub reset_fields: Vec<String>,
+    pub migrated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreferencesStore {
+    path: PathBuf,
+}
+impl PreferencesStore {
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn load_and_migrate(&self) -> Result<LoadResult, SettingsError> {
+        let result = self.load()?;
+        if result.migrated {
+            self.save(&result.preferences)?;
+        }
+        Ok(result)
+    }
+    pub fn load(&self) -> Result<LoadResult, SettingsError> {
+        if !self.path.exists() {
+            return Ok(LoadResult {
+                preferences: Preferences::default(),
+                reset_fields: Vec::new(),
+                migrated: false,
+            });
+        }
+        let text = fs::read_to_string(&self.path)?;
+        let schema =
+            match json_u32(&text, "schemaVersion").or_else(|| json_u32(&text, "schema_version")) {
+                Some(schema) => schema,
+                None => {
+                    let backup = self.path.with_extension("bak");
+                    if backup.exists() {
+                        let backup_text = fs::read_to_string(backup)?;
+                        let schema = json_u32(&backup_text, "schemaVersion").ok_or_else(|| {
+                            SettingsError::Invalid("missing schemaVersion in backup".into())
+                        })?;
+                        if schema > CURRENT_SETTINGS_SCHEMA {
+                            return Err(SettingsError::UnsupportedSchema(schema));
+                        }
+                        let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
+                        preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
+                        reset_fields.push("preferences".into());
+                        return Ok(LoadResult {
+                            preferences,
+                            reset_fields,
+                            migrated: schema < CURRENT_SETTINGS_SCHEMA,
+                        });
+                    }
+                    return Ok(LoadResult {
+                        preferences: Preferences::default(),
+                        reset_fields: vec!["preferences".into()],
+                        migrated: false,
+                    });
+                }
+            };
+        if schema > CURRENT_SETTINGS_SCHEMA {
+            return Err(SettingsError::UnsupportedSchema(schema));
+        }
+        let (mut p, mut reset) = parse_preferences(&text);
+        let migrated = schema < CURRENT_SETTINGS_SCHEMA;
+        p.schema_version = CURRENT_SETTINGS_SCHEMA;
+        if let Err(_) = p.validate() {
+            // field-level parser already defaults malformed values; this protects cross-field corruption.
+            p = Preferences::default();
+            reset.push("preferences".into());
+        }
+        Ok(LoadResult {
+            preferences: p,
+            reset_fields: reset,
+            migrated,
+        })
+    }
+    pub fn save(&self, preferences: &Preferences) -> Result<(), SettingsError> {
+        preferences.validate()?;
+        let text = serialize_preferences(preferences);
+        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self.path.with_extension("tmp");
+        fs::write(&tmp, text)?;
+        let backup = self.path.with_extension("bak");
+        if self.path.exists() {
+            if backup.exists() {
+                let _ = fs::remove_file(&backup);
+            }
+            fs::rename(&self.path, &backup)?;
+        }
+        if let Err(error) = fs::rename(&tmp, &self.path) {
+            if backup.exists() && !self.path.exists() {
+                let _ = fs::rename(&backup, &self.path);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+    pub fn update<F>(&self, update: F) -> Result<Preferences, SettingsError>
+    where
+        F: FnOnce(&mut Preferences) -> Result<(), SettingsError>,
+    {
+        let mut candidate = self.load()?.preferences;
+        update(&mut candidate)?;
+        self.save(&candidate)?;
+        Ok(candidate)
+    }
+}
+
+fn serialize_preferences(p: &Preferences) -> String {
+    let metrics = p
+        .island
+        .primary_metrics
+        .iter()
+        .map(|m| format!("\"{}\"", m.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let opt = |v: &Option<String>| {
+        v.as_ref()
+            .map(|s| format!("\"{}\"", escape(s)))
+            .unwrap_or_else(|| "null".into())
+    };
+    format!(
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\"}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        p.schema_version,
+        p.general.launch_at_login,
+        escape(&p.general.interface_language),
+        metrics,
+        mode_string(p.island.interaction_mode),
+        p.island.hover_delay_ms,
+        p.island.show_activity,
+        p.island.hide_in_fullscreen,
+        p.island.reduced_motion,
+        p.island.placement_mode,
+        p.monitor.cpu,
+        p.monitor.gpu,
+        p.monitor.memory,
+        p.monitor.disk,
+        p.monitor.network,
+        p.monitor.sample_interval_ms,
+        p.capture.remember_directory,
+        p.capture.hide_windows_during_capture,
+        language_string(p.language.source),
+        language_string(p.language.target),
+        resource_string(p.language.offline_resource),
+        opt(&p.hotkeys.toggle_island),
+        opt(&p.hotkeys.capture_region),
+        opt(&p.hotkeys.capture_translation),
+        opt(&p.hotkeys.translate_selection),
+        p.privacy.clear_session_on_exit,
+        p.privacy.diagnostics_enabled
+    )
+}
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"")
+}
+fn mode_string(v: IslandMode) -> &'static str {
+    match v {
+        IslandMode::Hover => "hover",
+        IslandMode::LongPress => "long-press",
+        IslandMode::HoverAndLongPress => "hover-and-long-press",
+    }
+}
+fn language_string(v: Language) -> &'static str {
+    match v {
+        Language::Auto => "auto",
+        Language::Chinese => "zh",
+        Language::English => "en",
+    }
+}
+fn resource_string(v: OfflineResourceState) -> &'static str {
+    match v {
+        OfflineResourceState::Unknown => "unknown",
+        OfflineResourceState::Ready => "ready",
+        OfflineResourceState::Missing => "missing",
+        OfflineResourceState::Corrupt => "corrupt",
+        OfflineResourceState::Downloading => "downloading",
+        OfflineResourceState::Unavailable => "unavailable",
+    }
+}
+
+fn json_raw(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let mut v = rest[colon + 1..].trim_start();
+    if v.starts_with('"') {
+        v = &v[1..];
+        let mut out = String::new();
+        let mut escaped = false;
+        for c in v.chars() {
+            if escaped {
+                out.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                return Some(out);
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else {
+        let end = v
+            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+            .unwrap_or(v.len());
+        Some(v[..end].to_string())
+    }
+}
+fn json_array(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let value = rest[colon + 1..].trim_start();
+    if !value.starts_with('[') {
+        return None;
+    }
+    let end = value.find(']')?;
+    let body = &value[1..end];
+    Some(body.replace('"', "").replace(" ", ""))
+}
+fn json_u32(text: &str, key: &str) -> Option<u32> {
+    json_raw(text, key)?.parse().ok()
+}
+fn json_bool(text: &str, key: &str, default: bool) -> bool {
+    json_raw(text, key)
+        .and_then(|v| match v.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(default)
+}
+fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
+    let mut p = Preferences::default();
+    let mut reset = Vec::new();
+    p.general.launch_at_login = json_bool(text, "launchAtLogin", p.general.launch_at_login);
+    if let Some(v) = json_raw(text, "interfaceLanguage") {
+        if v.trim().is_empty() {
+            reset.push("general.interface_language".into());
+        } else {
+            p.general.interface_language = v;
+        }
+    }
+    if let Some(v) = json_array(text, "primaryMetrics") {
+        let metrics = v
+            .split(',')
+            .filter_map(IslandMetric::parse)
+            .collect::<Vec<_>>();
+        if (1..=2).contains(&metrics.len()) && metrics.windows(2).all(|w| w[0] != w[1]) {
+            p.island.primary_metrics = metrics;
+        } else {
+            reset.push("island.primary_metrics".into());
+        }
+    }
+    if let Some(v) = json_raw(text, "placementMode") {
+        match IslandPlacementMode::parse(&v) {
+            Ok(m) => p.island.placement_mode = m,
+            Err(_) => reset.push("island.placement_mode".into()),
+        }
+    }
+    if let Some(v) = json_raw(text, "interactionMode") {
+        match v.as_str() {
+            "hover" => p.island.interaction_mode = IslandMode::Hover,
+            "long-press" => p.island.interaction_mode = IslandMode::LongPress,
+            "hover-and-long-press" => p.island.interaction_mode = IslandMode::HoverAndLongPress,
+            _ => reset.push("island.interaction_mode".into()),
+        }
+    }
+    if let Some(v) = json_raw(text, "hoverDelayMs") {
+        match v.parse() {
+            Ok(n) if (100..=2000).contains(&n) => p.island.hover_delay_ms = n,
+            _ => reset.push("island.hover_delay_ms".into()),
+        }
+    }
+    p.island.show_activity = json_bool(text, "showActivity", p.island.show_activity);
+    p.island.hide_in_fullscreen = json_bool(text, "hideInFullscreen", p.island.hide_in_fullscreen);
+    p.island.reduced_motion = json_bool(text, "reducedMotion", p.island.reduced_motion);
+    if let Some(v) = json_raw(text, "sampleIntervalMs") {
+        match v.parse() {
+            Ok(n) if (250..=60000).contains(&n) => p.monitor.sample_interval_ms = n,
+            _ => reset.push("monitor.sample_interval_ms".into()),
+        }
+    }
+    p.monitor.cpu = json_bool(text, "cpu", p.monitor.cpu);
+    p.monitor.gpu = json_bool(text, "gpu", p.monitor.gpu);
+    p.monitor.memory = json_bool(text, "memory", p.monitor.memory);
+    p.monitor.disk = json_bool(text, "disk", p.monitor.disk);
+    p.monitor.network = json_bool(text, "network", p.monitor.network);
+    p.capture.remember_directory =
+        json_bool(text, "rememberDirectory", p.capture.remember_directory);
+    p.capture.hide_windows_during_capture = json_bool(
+        text,
+        "hideWindowsDuringCapture",
+        p.capture.hide_windows_during_capture,
+    );
+    if let Some(v) = json_raw(text, "source") {
+        p.language.source = parse_language(&v).unwrap_or_else(|| {
+            reset.push("language.source".into());
+            p.language.source
+        });
+    }
+    if let Some(v) = json_raw(text, "target") {
+        p.language.target = parse_language(&v).unwrap_or_else(|| {
+            reset.push("language.target".into());
+            p.language.target
+        });
+    }
+    if let Some(v) = json_raw(text, "offlineResource") {
+        p.language.offline_resource = parse_resource(&v).unwrap_or_else(|| {
+            reset.push("language.offline_resource".into());
+            p.language.offline_resource
+        });
+    }
+    for (key, slot, field) in [
+        (
+            "toggleIsland",
+            &mut p.hotkeys.toggle_island,
+            "hotkeys.toggle_island",
+        ),
+        (
+            "captureRegion",
+            &mut p.hotkeys.capture_region,
+            "hotkeys.capture_region",
+        ),
+        (
+            "captureTranslation",
+            &mut p.hotkeys.capture_translation,
+            "hotkeys.capture_translation",
+        ),
+        (
+            "translateSelection",
+            &mut p.hotkeys.translate_selection,
+            "hotkeys.translate_selection",
+        ),
+    ] {
+        if let Some(v) = json_raw(text, key) {
+            if valid_shortcut(&v) {
+                *slot = Some(v)
+            } else {
+                *slot = None;
+                reset.push(field.into());
+            }
+        }
+    }
+    p.privacy.clear_session_on_exit =
+        json_bool(text, "clearSessionOnExit", p.privacy.clear_session_on_exit);
+    p.privacy.diagnostics_enabled =
+        json_bool(text, "diagnosticsEnabled", p.privacy.diagnostics_enabled);
+    (p, reset)
+}
+fn parse_language(v: &str) -> Option<Language> {
+    match v {
+        "auto" => Some(Language::Auto),
+        "zh" | "zh-CN" => Some(Language::Chinese),
+        "en" | "en-US" => Some(Language::English),
+        _ => None,
+    }
+}
+fn parse_resource(v: &str) -> Option<OfflineResourceState> {
+    match v {
+        "unknown" => Some(OfflineResourceState::Unknown),
+        "ready" => Some(OfflineResourceState::Ready),
+        "missing" => Some(OfflineResourceState::Missing),
+        "corrupt" => Some(OfflineResourceState::Corrupt),
+        "downloading" => Some(OfflineResourceState::Downloading),
+        "unavailable" => Some(OfflineResourceState::Unavailable),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationBucket {
+    Short,
+    Medium,
+    Long,
+}
+impl DurationBucket {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Medium => "medium",
+            Self::Long => "long",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticRecord {
+    pub module: String,
+    pub error_code: u16,
+    pub version: String,
+    pub correlation_id: u64,
+    pub duration: DurationBucket,
+}
+impl DiagnosticRecord {
+    pub fn new(
+        module: impl Into<String>,
+        error_code: u16,
+        correlation_id: u64,
+        duration: DurationBucket,
+    ) -> Self {
+        Self {
+            module: module.into(),
+            error_code,
+            version: String::new(),
+            correlation_id,
+            duration,
+        }
+    }
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+}
+#[derive(Debug, Clone)]
+pub struct DiagnosticLog {
+    version: String,
+    records: Vec<DiagnosticRecord>,
+}
+pub type Diagnostics = DiagnosticLog;
+impl DiagnosticLog {
+    pub fn new(version: impl Into<String>) -> Self {
+        Self {
+            version: version.into(),
+            records: Vec::new(),
+        }
+    }
+    pub fn record(&mut self, mut record: DiagnosticRecord) {
+        record.module = safe_token(&record.module);
+        record.version = if record.version.is_empty() {
+            self.version.clone()
+        } else {
+            safe_token(&record.version)
+        };
+        if self.records.len() >= 100 {
+            self.records.remove(0);
+        }
+        self.records.push(record);
+    }
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    pub fn records(&self) -> &[DiagnosticRecord] {
+        &self.records
+    }
+    pub fn preview(&self) -> String {
+        self.records
+            .iter()
+            .map(|r| {
+                format!(
+                    "{},{},{},{},{}",
+                    r.module,
+                    r.error_code,
+                    r.version,
+                    r.correlation_id,
+                    r.duration.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    pub fn export_to(&self, path: impl AsRef<Path>) -> Result<(), SettingsError> {
+        fs::write(path, self.preview()).map_err(SettingsError::from)
+    }
+}
+fn safe_token(v: &str) -> String {
+    v.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect()
+}
