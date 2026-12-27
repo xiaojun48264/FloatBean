@@ -10,7 +10,8 @@ use std::io::{self, Read, Write};
 use fb_wire::{
     FrameError, FrameHeader, HEADER_LEN, HandshakePayload, MAX_OCR_DIMENSION, MAX_OCR_RGBA_BYTES,
     MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_ocr_payload,
-    decode_translate_payload, validate_payload, validate_payload_length, validate_payload_prefix,
+    decode_translate_payload, encode_translate_result_payload, validate_payload,
+    validate_payload_length, validate_payload_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -551,9 +552,25 @@ fn write_error<W: Write>(writer: &mut W, frame: &WireFrame, code: u16) -> Result
 
 /// Run the language process over stdin/stdout using the explicit framed protocol.
 pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
+    reader: R,
+    writer: W,
+    recognizer: G,
+) -> Result<(), ProcessError> {
+    run_language_process_with_service(
+        reader,
+        writer,
+        recognizer,
+        Some(TranslationService::offline_default()),
+    )
+}
+
+/// Run the process with an explicit offline translation service. Supplying `None` preserves OCR
+/// and screenshot processing while accurately disabling translation in the handshake.
+pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Translator>(
     mut reader: R,
     mut writer: W,
     mut recognizer: G,
+    mut translation_service: Option<TranslationService<T>>,
 ) -> Result<(), ProcessError> {
     let Some(handshake_frame) = read_frame(&mut reader)? else {
         return Ok(());
@@ -569,8 +586,11 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
         return Err(ProcessError::Protocol("ocr_not_supported"));
     }
     let epoch = handshake.epoch;
-    let mut translator = DeterministicTranslator;
-    let response = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, true).encode();
+    let translation_supported = translation_service
+        .as_ref()
+        .is_some_and(|service| service.translation_available());
+    let response =
+        HandshakePayload::new(PROTOCOL_VERSION, epoch, true, translation_supported).encode();
     write_frame(
         &mut writer,
         MessageType::Handshake,
@@ -612,8 +632,7 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
                 }
                 let payload = decode_translate_payload(&frame.payload)?;
                 let source = match payload.source {
-                    0 => detect_language(payload.text)
-                        .ok_or(ProcessError::Protocol("source_language_unknown"))?,
+                    0 => Language::Auto,
                     1 => Language::Chinese,
                     2 => Language::English,
                     _ => return Err(ProcessError::Protocol("invalid_source_language")),
@@ -623,18 +642,58 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
                     2 => Language::English,
                     _ => return Err(ProcessError::Protocol("invalid_target_language")),
                 };
-                match translator.translate(source, target, payload.text) {
-                    Ok(text) if text.len() <= MAX_TEXT_PAYLOAD => write_frame(
-                        &mut writer,
-                        MessageType::Result,
-                        frame.header.epoch,
-                        frame.header.session,
-                        frame.header.revision,
-                        frame.header.job,
-                        text.as_bytes(),
-                    )?,
-                    Ok(_) => write_error(&mut writer, &frame, 3)?,
-                    Err(_) => write_error(&mut writer, &frame, 1)?,
+                let Some(service) = translation_service.as_mut() else {
+                    write_error(&mut writer, &frame, 4)?;
+                    continue;
+                };
+                let request = TranslationRequest::new(
+                    frame.header.epoch,
+                    frame.header.session,
+                    frame.header.revision,
+                    frame.header.job,
+                    source,
+                    target,
+                    payload.input_version,
+                    payload.text,
+                );
+                let request = match payload.resource_version {
+                    Some(version) => request.with_resource_version(version),
+                    None => request,
+                };
+                match service.translate(request.clone()) {
+                    Ok(response) if service.validate_response(&request, &response).is_ok() => {
+                        let result = encode_translate_result_payload(
+                            response.target.wire_code(),
+                            response.input_version,
+                            &response.resource_version,
+                            &response.text,
+                        )?;
+                        if result.len() <= MAX_TEXT_PAYLOAD {
+                            write_frame(
+                                &mut writer,
+                                MessageType::Result,
+                                frame.header.epoch,
+                                frame.header.session,
+                                frame.header.revision,
+                                frame.header.job,
+                                &result,
+                            )?;
+                        } else {
+                            write_error(&mut writer, &frame, 3)?;
+                        }
+                    }
+                    Ok(_) => write_error(&mut writer, &frame, 5)?,
+                    Err(error) => {
+                        let code = match error {
+                            TranslationFailure::ResourceMissing
+                            | TranslationFailure::ResourceCorrupt => 1,
+                            TranslationFailure::InputVersionMismatch
+                            | TranslationFailure::TargetLanguageMismatch
+                            | TranslationFailure::ResourceVersionMismatch => 5,
+                            _ => 4,
+                        };
+                        write_error(&mut writer, &frame, code)?;
+                    }
                 }
             }
             MessageType::Cancel => {
@@ -661,6 +720,7 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn crop_uses_wire_dimensions_and_bytes() {
@@ -669,6 +729,52 @@ mod tests {
             MaskedCrop::new(1, 1, vec![0; 3]),
             Err(CropError::InvalidPixelBuffer)
         );
+    }
+
+    #[test]
+    fn process_does_not_advertise_translation_without_resources_or_quality() {
+        let handshake = HandshakePayload::new(PROTOCOL_VERSION, 9, true, true).encode();
+        let header = FrameHeader::routed(
+            MessageType::Handshake,
+            0,
+            handshake.len() as u32,
+            9,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        let mut input = header.encode().to_vec();
+        input.extend_from_slice(&handshake);
+        let manifest = |direction| {
+            ResourceManifest::new(
+                direction,
+                "model",
+                "1",
+                "vocab",
+                "MIT",
+                "sha",
+                1,
+                PROTOCOL_VERSION,
+            )
+        };
+        let service = TranslationService::new(
+            DeterministicTranslator,
+            ResourceState::Missing,
+            manifest(Language::Chinese),
+            manifest(Language::English),
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        run_language_process_with_service(
+            Cursor::new(input),
+            &mut output,
+            DeterministicRecognizer,
+            Some(service),
+        )
+        .unwrap();
+        let response = HandshakePayload::decode(&output[HEADER_LEN..]).unwrap();
+        assert!(!response.supports_translation);
     }
 }
 

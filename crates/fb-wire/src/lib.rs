@@ -7,6 +7,8 @@ pub const MAX_HANDSHAKE_PAYLOAD: usize = 4 * 1024;
 pub const MAX_OCR_DIMENSION: u32 = 8192;
 pub const MAX_OCR_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TEXT_PAYLOAD: usize = 256 * 1024;
+const TRANSLATE_REQUEST_TAG: u8 = 0xf1;
+const TRANSLATE_RESULT_TAG: u8 = 0xf2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -246,6 +248,9 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
             if payload[0] > 2 || !(1..=2).contains(&payload[1]) {
                 return Err(PayloadError::InvalidLanguage);
             }
+            if payload[2] == TRANSLATE_REQUEST_TAG {
+                return validate_translate_request_payload(payload);
+            }
             let text = &payload[2..];
             if text.is_empty() {
                 return Err(PayloadError::Empty);
@@ -254,8 +259,12 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
             Ok(())
         }
         MessageType::Result => {
-            std::str::from_utf8(payload).map_err(|_| PayloadError::InvalidUtf8)?;
-            Ok(())
+            if payload.first().copied() == Some(TRANSLATE_RESULT_TAG) {
+                validate_translate_result_payload(payload)
+            } else {
+                std::str::from_utf8(payload).map_err(|_| PayloadError::InvalidUtf8)?;
+                Ok(())
+            }
         }
         MessageType::Cancel | MessageType::CancelAck => {
             if payload.is_empty() {
@@ -279,6 +288,8 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
 pub struct TranslatePayload<'a> {
     pub source: u8,
     pub target: u8,
+    pub input_version: u64,
+    pub resource_version: Option<&'a str>,
     pub text: &'a str,
 }
 
@@ -304,12 +315,152 @@ pub fn encode_translate_payload(
     Ok(payload)
 }
 
+pub fn encode_translate_request_payload(
+    source: u8,
+    target: u8,
+    input_version: u64,
+    resource_version: Option<&str>,
+    text: &str,
+) -> Result<Vec<u8>, PayloadError> {
+    if source > 2 || !(1..=2).contains(&target) {
+        return Err(PayloadError::InvalidLanguage);
+    }
+    if text.is_empty() {
+        return Err(PayloadError::Empty);
+    }
+    let version = resource_version.unwrap_or("");
+    let version_len = u16::try_from(version.len()).map_err(|_| PayloadError::TooLarge)?;
+    let mut payload = Vec::with_capacity(13 + version.len() + text.len());
+    payload.extend_from_slice(&[source, target, TRANSLATE_REQUEST_TAG]);
+    payload.extend_from_slice(&input_version.to_le_bytes());
+    payload.extend_from_slice(&version_len.to_le_bytes());
+    payload.extend_from_slice(version.as_bytes());
+    payload.extend_from_slice(text.as_bytes());
+    validate_payload(MessageType::Translate, &payload)?;
+    Ok(payload)
+}
+
 pub fn decode_translate_payload(payload: &[u8]) -> Result<TranslatePayload<'_>, PayloadError> {
     validate_payload(MessageType::Translate, payload)?;
+    if payload[2] == TRANSLATE_REQUEST_TAG {
+        let version_len = u16::from_le_bytes([payload[11], payload[12]]) as usize;
+        let version_start = 13;
+        let text_start = version_start + version_len;
+        return Ok(TranslatePayload {
+            source: payload[0],
+            target: payload[1],
+            input_version: u64::from_le_bytes(
+                payload[3..11].try_into().expect("validated request"),
+            ),
+            resource_version: if version_len == 0 {
+                None
+            } else {
+                Some(
+                    std::str::from_utf8(&payload[version_start..text_start])
+                        .map_err(|_| PayloadError::InvalidUtf8)?,
+                )
+            },
+            text: std::str::from_utf8(&payload[text_start..])
+                .map_err(|_| PayloadError::InvalidUtf8)?,
+        });
+    }
     Ok(TranslatePayload {
         source: payload[0],
         target: payload[1],
+        input_version: 0,
+        resource_version: None,
         text: std::str::from_utf8(&payload[2..]).map_err(|_| PayloadError::InvalidUtf8)?,
+    })
+}
+
+fn validate_translate_request_payload(payload: &[u8]) -> Result<(), PayloadError> {
+    if payload.len() < 13 {
+        return Err(PayloadError::TooShort);
+    }
+    let version_len = u16::from_le_bytes([payload[11], payload[12]]) as usize;
+    let text_start = 13usize
+        .checked_add(version_len)
+        .ok_or(PayloadError::TooLarge)?;
+    if text_start >= payload.len() {
+        return Err(PayloadError::Empty);
+    }
+    std::str::from_utf8(&payload[13..text_start]).map_err(|_| PayloadError::InvalidUtf8)?;
+    std::str::from_utf8(&payload[text_start..]).map_err(|_| PayloadError::InvalidUtf8)?;
+    Ok(())
+}
+
+fn validate_translate_result_payload(payload: &[u8]) -> Result<(), PayloadError> {
+    if payload.len() < 13 || payload[0] != TRANSLATE_RESULT_TAG {
+        return Err(PayloadError::TooShort);
+    }
+    if !(1..=2).contains(&payload[1]) {
+        return Err(PayloadError::InvalidLanguage);
+    }
+    let version_len = u16::from_le_bytes([payload[10], payload[11]]) as usize;
+    let text_start = 12usize
+        .checked_add(version_len)
+        .ok_or(PayloadError::TooLarge)?;
+    if text_start >= payload.len() {
+        return Err(PayloadError::Empty);
+    }
+    std::str::from_utf8(&payload[12..text_start]).map_err(|_| PayloadError::InvalidUtf8)?;
+    std::str::from_utf8(&payload[text_start..]).map_err(|_| PayloadError::InvalidUtf8)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranslateResultPayload<'a> {
+    pub target: u8,
+    pub input_version: u64,
+    pub resource_version: &'a str,
+    pub text: &'a str,
+}
+
+pub fn encode_translate_result_payload(
+    target: u8,
+    input_version: u64,
+    resource_version: &str,
+    text: &str,
+) -> Result<Vec<u8>, PayloadError> {
+    if !(1..=2).contains(&target) {
+        return Err(PayloadError::InvalidLanguage);
+    }
+    if resource_version.is_empty() || text.is_empty() {
+        return Err(PayloadError::Empty);
+    }
+    let version_len = u16::try_from(resource_version.len()).map_err(|_| PayloadError::TooLarge)?;
+    let mut payload = Vec::with_capacity(12 + resource_version.len() + text.len());
+    payload.extend_from_slice(&[TRANSLATE_RESULT_TAG, target]);
+    payload.extend_from_slice(&input_version.to_le_bytes());
+    payload.extend_from_slice(&version_len.to_le_bytes());
+    payload.extend_from_slice(resource_version.as_bytes());
+    payload.extend_from_slice(text.as_bytes());
+    validate_payload(MessageType::Result, &payload)?;
+    Ok(payload)
+}
+
+pub fn decode_translate_result_payload(
+    payload: &[u8],
+) -> Result<TranslateResultPayload<'_>, PayloadError> {
+    validate_payload(MessageType::Result, payload)?;
+    if payload.len() < 13 || payload[0] != TRANSLATE_RESULT_TAG {
+        return Err(PayloadError::TooShort);
+    }
+    if !(1..=2).contains(&payload[1]) {
+        return Err(PayloadError::InvalidLanguage);
+    }
+    let version_len = u16::from_le_bytes([payload[10], payload[11]]) as usize;
+    let version_start = 12;
+    let text_start = version_start + version_len;
+    if text_start >= payload.len() {
+        return Err(PayloadError::Empty);
+    }
+    Ok(TranslateResultPayload {
+        target: payload[1],
+        input_version: u64::from_le_bytes(payload[2..10].try_into().expect("validated result")),
+        resource_version: std::str::from_utf8(&payload[version_start..text_start])
+            .map_err(|_| PayloadError::InvalidUtf8)?,
+        text: std::str::from_utf8(&payload[text_start..]).map_err(|_| PayloadError::InvalidUtf8)?,
     })
 }
 impl FrameHeader {
@@ -635,4 +786,22 @@ fn translate_payload_rejects_empty_text_and_invalid_language() {
         encode_translate_payload(0, 0, "x"),
         Err(PayloadError::InvalidLanguage)
     );
+}
+
+#[test]
+fn versioned_translation_request_and_result_round_trip() {
+    let request = encode_translate_request_payload(2, 1, 17, Some("1.0.0"), "Hello").unwrap();
+    let decoded = decode_translate_payload(&request).unwrap();
+    assert_eq!(decoded.source, 2);
+    assert_eq!(decoded.target, 1);
+    assert_eq!(decoded.input_version, 17);
+    assert_eq!(decoded.resource_version, Some("1.0.0"));
+    assert_eq!(decoded.text, "Hello");
+
+    let result = encode_translate_result_payload(1, 17, "1.0.0", "你好").unwrap();
+    let decoded = decode_translate_result_payload(&result).unwrap();
+    assert_eq!(decoded.target, 1);
+    assert_eq!(decoded.input_version, 17);
+    assert_eq!(decoded.resource_version, "1.0.0");
+    assert_eq!(decoded.text, "你好");
 }

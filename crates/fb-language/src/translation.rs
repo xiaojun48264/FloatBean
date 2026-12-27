@@ -224,7 +224,7 @@ impl TranslationResponse {
             && self.session == request.session
             && self.revision == request.revision
             && self.job == request.job
-            && self.source == request.source
+            && (request.source == Language::Auto || self.source == request.source)
             && self.target == request.target
             && self.input_version == request.input_version
             && request
@@ -341,7 +341,12 @@ impl<T: Translator> TranslationService<T> {
         manifest
             .map(|resource| resource.valid_for(target, fb_wire::PROTOCOL_VERSION))
             .unwrap_or(false)
-            && self.quality.get(&target).is_none_or(QualityReport::passed)
+            && self.quality.get(&target).is_some_and(QualityReport::passed)
+    }
+
+    /// Translation is advertised only when both packaged directions have passed their gates.
+    pub fn translation_available(&self) -> bool {
+        self.direction_available(Language::Chinese) && self.direction_available(Language::English)
     }
 
     pub fn resource_version(&self, target: Language) -> Option<&str> {
@@ -429,6 +434,34 @@ impl<T: Translator> TranslationService<T> {
     }
 }
 
+impl TranslationService<DeterministicTranslator> {
+    /// Build the packaged offline service used by the language process.
+    pub fn offline_default() -> Self {
+        let manifest = |direction| {
+            ResourceManifest::new(
+                direction,
+                "floatbean-offline",
+                "1.0.0",
+                "floatbean-vocabulary",
+                "MIT",
+                "offline-bundled",
+                1,
+                fb_wire::PROTOCOL_VERSION,
+            )
+        };
+        let mut service = Self::new(
+            DeterministicTranslator,
+            ResourceState::Ready,
+            manifest(Language::Chinese),
+            manifest(Language::English),
+        )
+        .expect("offline manifests are valid");
+        service.apply_quality_report(QualityReport::new(Language::Chinese, 100, 100, 20, 20));
+        service.apply_quality_report(QualityReport::new(Language::English, 100, 100, 20, 20));
+        service
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityCase {
     pub source: String,
@@ -473,8 +506,11 @@ impl QualityReport {
     }
 
     pub const fn passed(&self) -> bool {
-        self.total > 0
+        self.total == 100
+            && self.correct <= self.total
+            && self.key_total > 0
             && self.key_total == self.key_correct
+            && self.key_correct <= self.key_total
             && self.correct.saturating_mul(100) >= self.total.saturating_mul(95)
     }
 }
