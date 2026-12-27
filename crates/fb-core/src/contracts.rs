@@ -825,6 +825,121 @@ pub struct MemoryCounterSnapshot {
     pub available_bytes: u64,
 }
 
+/// Cumulative work counters for one GPU engine. The ratio of the delta of
+/// `busy_ticks` to the delta of `total_ticks` is that engine's utilization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuEngineCounter {
+    pub id: u16,
+    pub busy_ticks: u64,
+    pub total_ticks: u64,
+}
+
+impl GpuEngineCounter {
+    pub const fn new(id: u16, busy_ticks: u64, total_ticks: u64) -> Self {
+        Self {
+            id,
+            busy_ticks,
+            total_ticks,
+        }
+    }
+}
+
+/// A raw GPU reading. Engine counters are cumulative. Memory and temperature
+/// values are gauges and remain optional when the adapter cannot provide them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuCounterSnapshot {
+    pub engines: Vec<GpuEngineCounter>,
+    pub dedicated_used_bytes: Option<u64>,
+    pub dedicated_total_bytes: Option<u64>,
+    pub shared_used_bytes: Option<u64>,
+    pub shared_total_bytes: Option<u64>,
+    pub temperature_celsius: Option<f64>,
+}
+
+impl GpuCounterSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engines: Vec<GpuEngineCounter>,
+        dedicated_used_bytes: Option<u64>,
+        dedicated_total_bytes: Option<u64>,
+        shared_used_bytes: Option<u64>,
+        shared_total_bytes: Option<u64>,
+        temperature_celsius: Option<f64>,
+    ) -> Self {
+        Self {
+            engines,
+            dedicated_used_bytes,
+            dedicated_total_bytes,
+            shared_used_bytes,
+            shared_total_bytes,
+            temperature_celsius,
+        }
+    }
+}
+
+/// A volume capacity reading. The same volume can occur in multiple physical
+/// disk mappings and must be published only once per sample timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeCounterSnapshot {
+    pub id: u64,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl VolumeCounterSnapshot {
+    pub const fn new(id: u64, total_bytes: u64, available_bytes: u64) -> Self {
+        Self {
+            id,
+            total_bytes,
+            available_bytes,
+        }
+    }
+}
+
+/// Cumulative physical-disk counters plus the volumes mapped to that disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiskCounterSnapshot {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub idle_ticks: u64,
+    pub total_ticks: u64,
+    pub volumes: Vec<VolumeCounterSnapshot>,
+}
+
+impl DiskCounterSnapshot {
+    pub fn new(
+        read_bytes: u64,
+        write_bytes: u64,
+        idle_ticks: u64,
+        total_ticks: u64,
+        volumes: Vec<VolumeCounterSnapshot>,
+    ) -> Self {
+        Self {
+            read_bytes,
+            write_bytes,
+            idle_ticks,
+            total_ticks,
+            volumes,
+        }
+    }
+}
+
+/// Cumulative interface counters for one network adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkCounterSnapshot {
+    pub received_bytes: u64,
+    pub transmitted_bytes: u64,
+}
+
+impl NetworkCounterSnapshot {
+    pub const fn new(received_bytes: u64, transmitted_bytes: u64) -> Self {
+        Self {
+            received_bytes,
+            transmitted_bytes,
+        }
+    }
+}
+
 impl MemoryCounterSnapshot {
     pub const fn new(total_bytes: u64, available_bytes: u64) -> Self {
         Self {
