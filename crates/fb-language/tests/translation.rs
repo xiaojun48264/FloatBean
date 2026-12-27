@@ -178,6 +178,21 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
         let cases = fixed_quality_cases(direction);
         assert_eq!(cases.len(), 100);
         assert_eq!(cases.iter().filter(|case| case.key).count(), 20);
+        let mut category_counts = std::collections::BTreeMap::new();
+        for case in &cases {
+            *category_counts
+                .entry(case.category.as_str())
+                .or_insert(0usize) += 1;
+        }
+        assert_eq!(category_counts.len(), 5);
+        assert!(category_counts.values().all(|count| *count == 20));
+        assert!(cases.iter().all(|case| !case.source.contains('-')));
+        let expected_phrase = match direction {
+            Language::Chinese => "Good morning",
+            Language::English => "早上好",
+            Language::Auto => unreachable!(),
+        };
+        assert!(cases.iter().any(|case| case.source == expected_phrase));
         let mut translator = DeterministicTranslator;
         let report = fb_language::evaluate_translator_quality(direction, &cases, &mut translator);
         assert_eq!(report.direction, direction);
@@ -186,6 +201,15 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
         assert_eq!(report.key_total, 20);
         assert_eq!(report.key_correct, 20);
         assert!(report.passed());
+    }
+}
+
+#[test]
+fn offline_manifests_contain_checked_in_resource_bytes() {
+    let service = TranslationService::offline_default();
+    for direction in [Language::Chinese, Language::English] {
+        assert!(service.resource_version(direction).is_some());
+        assert!(service.direction_available(direction));
     }
 }
 

@@ -1,0 +1,102 @@
+# FloatBean offline translation corpus
+# category<tab>source<tab>expected<tab>key
+normal	Hello	你好	1
+normal	Good morning	早上好	1
+normal	Good evening	晚上好	1
+normal	How are you?	你好吗？	1
+normal	Thank you	谢谢你	0
+normal	You're welcome	不客气	0
+normal	See you tomorrow	明天见	0
+normal	Have a nice day	祝你今天愉快	0
+normal	Please wait a moment	请稍等	0
+normal	I understand	我明白了	0
+normal	Let's begin	我们开始吧	0
+normal	The meeting starts at nine	会议九点开始	0
+normal	This file is ready	这个文件准备好了	0
+normal	The window is open	窗口已打开	0
+normal	We need more time	我们需要更多时间	0
+normal	Please check the result	请检查结果	0
+normal	The service is running	服务正在运行	0
+normal	Your request was received	已收到你的请求	0
+normal	Changes are saved	更改已保存	0
+normal	Everything looks good	一切看起来都很好	0
+error	Error	错误	1
+error	Something went wrong	出现问题	1
+error	File not found	找不到文件	1
+error	Permission denied	权限被拒绝	1
+error	Network connection failed	网络连接失败	0
+error	Invalid input	输入无效	0
+error	Operation timed out	操作超时	0
+error	Could not open the window	无法打开窗口	0
+error	The resource is missing	资源缺失	0
+error	The resource is corrupted	资源已损坏	0
+error	Translation failed	翻译失败	0
+error	The request was rejected	请求被拒绝	0
+error	Unsupported language	不支持的语言	0
+error	Version mismatch	版本不匹配	0
+error	Checksum mismatch	校验和不匹配	0
+error	The process crashed	进程崩溃	0
+error	Unexpected response	意外的响应	0
+error	Please try again	请重试	0
+error	No data available	没有可用数据	0
+error	The service is unavailable	服务不可用	0
+negative	No	不	1
+negative	Never	从不	1
+negative	Not now	现在不要	1
+negative	Do not close the window	请不要关闭窗口	1
+negative	This is not supported	这不受支持	0
+negative	The value is invalid	该值无效	0
+negative	We cannot continue	我们无法继续	0
+negative	The file is not ready	文件尚未准备好	0
+negative	The request is not safe	请求不安全	0
+negative	The answer is incorrect	答案不正确	0
+negative	Nothing changed	没有任何变化	0
+negative	No permission	没有权限	0
+negative	The result is not final	结果不是最终结果	0
+negative	This path does not exist	此路径不存在	0
+negative	The feature is disabled	此功能已禁用	0
+negative	The input is empty	输入为空	0
+negative	No translation is available	没有可用翻译	0
+negative	Do not send this data	不要发送此数据	0
+negative	We should not retry	我们不应重试	0
+negative	That option is unavailable	该选项不可用	0
+number	One	一	1
+number	Two	二	1
+number	Three	三	1
+number	Ten	十	1
+number	Twenty	二十	0
+number	Forty two	四十二	0
+number	One hundred	一百	0
+number	Version one point two	版本一点二	0
+number	Retry three times	重试三次	0
+number	Wait five seconds	等待五秒	0
+number	Port eight thousand	端口八千	0
+number	The count is zero	数量为零	0
+number	The limit is ninety five percent	限制为百分之九十五	0
+number	There are twenty cases	有二十个案例	0
+number	Session number seven	会话编号七	0
+number	Job number twelve	任务编号十二	0
+number	Input version four	输入版本四	0
+number	Use channel two	使用通道二	0
+number	The date is twenty twenty six	日期是二零二六年	0
+number	Timeout is thirty seconds	超时时间为三十秒	0
+code	Button	按钮	1
+code	Window	窗口	1
+code	File	文件	1
+code	Process	进程	1
+code	Resource	资源	0
+code	Manifest	清单	0
+code	Vocabulary	词汇表	0
+code	Protocol version	协议版本	0
+code	Input version	输入版本	0
+code	Output text	输出文本	0
+code	Source language	源语言	0
+code	Target language	目标语言	0
+code	Quality report	质量报告	0
+code	Test case	测试案例	0
+code	Checksum	校验和	0
+code	Screenshot	截图	0
+code	Clipboard	剪贴板	0
+code	Translation ticket	翻译票据	0
+code	Session revision	会话修订号	0
+code	Offline mode	离线模式	0

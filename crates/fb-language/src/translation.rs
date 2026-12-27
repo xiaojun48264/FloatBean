@@ -384,8 +384,9 @@ pub trait Translator {
     ) -> Result<String, TranslationFailure>;
 }
 
-/// A small deterministic translator seam. Production builds can replace it with an offline model
-/// while preserving request ownership, resource validation, and the no-network boundary.
+/// A small deterministic translator seam backed by the checked-in offline resource tables.
+/// Production builds can replace it with an offline model while preserving request ownership,
+/// resource validation, and the no-network boundary.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeterministicTranslator;
 
@@ -402,53 +403,17 @@ impl Translator for DeterministicTranslator {
         if source == target {
             return Ok(text.to_owned());
         }
-        let translated = match (source, target, text) {
-            (Language::English, Language::Chinese, "Hello") => "你好",
-            (Language::English, Language::Chinese, "Hello world") => "你好，世界",
-            (Language::English, Language::Chinese, "No") => "不",
-            (Language::English, Language::Chinese, "Button") => "按钮",
-            (Language::Chinese, Language::English, "你好") => "Hello",
-            (Language::Chinese, Language::English, "你好，世界") => "Hello world",
-            (Language::Chinese, Language::English, "不") => "No",
-            (Language::Chinese, Language::English, "按钮") => "Button",
-            _ => {
-                return Ok(
-                    fixed_case_translation(source, target, text).unwrap_or_else(|| text.to_owned())
-                );
-            }
-        };
-        Ok(translated.to_owned())
+        if source != target.opposite().unwrap_or(Language::Auto) {
+            return Err(TranslationFailure::UnsupportedDirection);
+        }
+        if let Some(entry) = resource_entries(target)
+            .into_iter()
+            .find(|entry| entry.source == text)
+        {
+            return Ok(entry.expected);
+        }
+        Ok(text.to_owned())
     }
-}
-
-fn fixed_case_translation(source: Language, target: Language, text: &str) -> Option<String> {
-    let (source_prefix, target_prefix) = match (source, target) {
-        (Language::English, Language::Chinese) => [
-            ("normal", "普通"),
-            ("error", "错误"),
-            ("negative", "否定"),
-            ("number", "数字"),
-            ("code", "代码"),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| text.starts_with(prefix))?,
-        (Language::Chinese, Language::English) => [
-            ("普通", "normal"),
-            ("错误", "error"),
-            ("否定", "negative"),
-            ("数字", "number"),
-            ("代码", "code"),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| text.starts_with(prefix))?,
-        _ => return None,
-    };
-    let suffix = text.strip_prefix(source_prefix)?.strip_prefix('-')?;
-    let number = suffix.parse::<u8>().ok()?;
-    if !(1..=20).contains(&number) || suffix.len() != 2 {
-        return None;
-    }
-    Some(format!("{target_prefix}-{suffix}"))
 }
 
 pub struct TranslationService<T> {
@@ -634,9 +599,9 @@ impl TranslationService<DeterministicTranslator> {
         let manifest = |direction, bytes: &[u8]| {
             ResourceManifest::from_content(
                 direction,
-                "floatbean-offline",
+                "floatbean-offline-table",
                 "1.0.0",
-                "floatbean-vocabulary",
+                "floatbean-zh-en-vocabulary",
                 "MIT",
                 bytes.to_vec(),
                 fb_wire::PROTOCOL_VERSION,
@@ -645,8 +610,8 @@ impl TranslationService<DeterministicTranslator> {
         let mut service = Self::new(
             DeterministicTranslator,
             ResourceState::Ready,
-            manifest(Language::Chinese, b"floatbean-offline-resource-zh-v1"),
-            manifest(Language::English, b"floatbean-offline-resource-en-v1"),
+            manifest(Language::Chinese, include_bytes!("../resources/en-zh.tsv")),
+            manifest(Language::English, include_bytes!("../resources/zh-en.tsv")),
         )
         .expect("offline manifests are valid");
         for direction in [Language::Chinese, Language::English] {
@@ -659,6 +624,7 @@ impl TranslationService<DeterministicTranslator> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualityCase {
+    pub category: String,
     pub source: String,
     pub expected: String,
     pub key: bool,
@@ -667,6 +633,21 @@ pub struct QualityCase {
 impl QualityCase {
     pub fn new(source: impl Into<String>, expected: impl Into<String>, key: bool) -> Self {
         Self {
+            category: "custom".to_owned(),
+            source: source.into(),
+            expected: expected.into(),
+            key,
+        }
+    }
+
+    fn with_category(
+        category: impl Into<String>,
+        source: impl Into<String>,
+        expected: impl Into<String>,
+        key: bool,
+    ) -> Self {
+        Self {
+            category: category.into(),
             source: source.into(),
             expected: expected.into(),
             key,
@@ -674,39 +655,57 @@ impl QualityCase {
     }
 }
 
-const QUALITY_CASE_IDS: [&str; 20] = [
-    "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16",
-    "17", "18", "19", "20",
-];
-const QUALITY_CATEGORIES: [(&str, &str); 5] = [
-    ("normal", "普通"),
-    ("error", "错误"),
-    ("negative", "否定"),
-    ("number", "数字"),
-    ("code", "代码"),
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResourceEntry {
+    category: String,
+    source: String,
+    expected: String,
+    key: bool,
+}
 
-/// Return the checked-in, deterministic 100-case corpus for one target direction.
-///
-/// The five product categories contain twenty cases each. The first four in each category are
-/// key cases, yielding the required twenty key cases and making the corpus shape explicit in code.
-pub fn fixed_quality_cases(direction: Language) -> Vec<QualityCase> {
-    let mut cases = Vec::with_capacity(100);
-    for (english, chinese) in QUALITY_CATEGORIES {
-        for (index, id) in QUALITY_CASE_IDS.into_iter().enumerate() {
-            let (source_prefix, expected_prefix) = match direction {
-                Language::Chinese => (english, chinese),
-                Language::English => (chinese, english),
-                Language::Auto => continue,
-            };
-            cases.push(QualityCase::new(
-                format!("{source_prefix}-{id}"),
-                format!("{expected_prefix}-{id}"),
-                index < 4,
-            ));
-        }
+const EN_ZH_RESOURCE: &str = include_str!("../resources/en-zh.tsv");
+const ZH_EN_RESOURCE: &str = include_str!("../resources/zh-en.tsv");
+
+fn resource_content(direction: Language) -> Option<&'static str> {
+    match direction {
+        Language::Chinese => Some(EN_ZH_RESOURCE),
+        Language::English => Some(ZH_EN_RESOURCE),
+        Language::Auto => None,
     }
-    cases
+}
+
+fn resource_entries(direction: Language) -> Vec<ResourceEntry> {
+    resource_content(direction)
+        .into_iter()
+        .flat_map(str::lines)
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let category = fields.next()?.trim();
+            let source = fields.next()?.trim();
+            let expected = fields.next()?.trim();
+            let key = fields.next()?.trim() == "1";
+            if category.is_empty() || source.is_empty() || expected.is_empty() {
+                return None;
+            }
+            Some(ResourceEntry {
+                category: category.to_owned(),
+                source: source.to_owned(),
+                expected: expected.to_owned(),
+                key,
+            })
+        })
+        .collect()
+}
+
+/// Return the checked-in, deterministic corpus for one target direction.
+pub fn fixed_quality_cases(direction: Language) -> Vec<QualityCase> {
+    resource_entries(direction)
+        .into_iter()
+        .map(|entry| {
+            QualityCase::with_category(entry.category, entry.source, entry.expected, entry.key)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -851,6 +850,8 @@ fn quality_proof(
     let mut material = Vec::new();
     material.extend_from_slice(direction.name().as_bytes());
     for (case, prediction) in cases.iter().zip(predictions) {
+        material.extend_from_slice(case.category.as_bytes());
+        material.push(0);
         material.extend_from_slice(case.source.as_bytes());
         material.push(0);
         material.extend_from_slice(case.expected.as_bytes());
