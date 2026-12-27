@@ -47,3 +47,6 @@ pub use selection::*;
 
 mod desktop;
 pub use desktop::*;
+
+mod editor;
+pub use editor::*;

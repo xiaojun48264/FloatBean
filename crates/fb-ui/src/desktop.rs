@@ -19,8 +19,9 @@ use std::time::Duration;
 use fb_core::{DisplayInfo, IslandPlacement, MemoryPlacementStore, PlacementResolver, RectPx};
 
 use crate::{
-    EscapeOutcome, IslandOverlayState, IslandSurface, RuneIslandSurface, ShellAction, ShellState,
-    ShortcutAction, island_overlay_view,
+    EditorCommand, EditorSnapshot, EscapeOutcome, IslandOverlayState, IslandSurface,
+    RuneEditorSurface, RuneIslandSurface, ShellAction, ShellState, ShortcutAction,
+    editor_overlay_view, island_overlay_view,
 };
 
 const MAX_PENDING_ACTIONS: usize = 2;
@@ -52,6 +53,19 @@ pub trait DesktopCommandHandler: 'static {
         }
     }
     fn poll(&mut self) -> Option<String>;
+    /// Dispatch a command from the visible screenshot editor. Runtime handlers can translate
+    /// these into `EditorSession` operations. The default keeps older handlers source-compatible.
+    fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
+        DesktopDispatch {
+            status: format!("编辑器命令未接入：{command:?}"),
+            committed: false,
+        }
+    }
+    /// Return the latest worker-owned editor snapshot. `None` means the offline handler has no
+    /// frame yet. The UI retains its last snapshot in that case.
+    fn editor_snapshot(&mut self) -> Option<EditorSnapshot> {
+        None
+    }
     fn set_waker(&mut self, _waker: DesktopWake) {}
 }
 
@@ -72,6 +86,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     ticks: u64,
     shell: ShellState,
     island: Option<RuneIslandSurface>,
+    editor: Option<RuneEditorSurface>,
     visible: bool,
     show_callback: Option<DesktopWake>,
 }
@@ -85,6 +100,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             ticks: 0,
             shell: ShellState::default(),
             island: None,
+            editor: None,
             visible: true,
             show_callback: None,
         }
@@ -99,6 +115,21 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.island
             .as_ref()
             .is_some_and(RuneIslandSurface::is_visible)
+    }
+
+    /// Attach the single Rune editor overlay created by the desktop host.
+    pub fn attach_editor(&mut self, surface: RuneEditorSurface) {
+        self.editor = Some(surface);
+    }
+
+    pub fn editor_visible(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(RuneEditorSurface::is_visible)
+    }
+
+    pub fn editor_snapshot(&self) -> Option<&EditorSnapshot> {
+        self.editor.as_ref().map(RuneEditorSurface::snapshot)
     }
 
     pub fn enqueue(&mut self, action: ShellAction) -> bool {
@@ -155,22 +186,92 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
     }
 
+    /// Close only the editor surface. The desktop shell remains available, and Esc is never
+    /// forwarded to hide the whole application from this path.
+    pub fn close_editor(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.hide();
+        }
+        let dispatch = self.handler.dispatch_editor(EditorCommand::Cancel);
+        self.status = dispatch.status;
+    }
+
+    pub fn show_editor(&mut self) {
+        self.visible = true;
+        self.shell.open_editor();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.show();
+        }
+        if let Some(callback) = self.show_callback.as_ref() {
+            callback();
+        }
+    }
+
     pub fn report_shortcut_error(&mut self, error: impl Display) {
         self.status = format!("快捷键不可用，请从托盘执行：{error}");
     }
 
+    fn apply_status(&mut self, status: String) {
+        self.status = status;
+        if let Some(island) = self.island.as_mut() {
+            if self.status.contains("正在") {
+                island.set_activity(&self.status, None);
+            } else {
+                island.complete_activity(&self.status);
+            }
+        }
+        if self.status.contains("截图已捕获") {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.show();
+            }
+        }
+    }
+
+    fn drain_editor_commands(&mut self) -> bool {
+        let commands = self
+            .editor
+            .as_ref()
+            .map(RuneEditorSurface::take_commands)
+            .unwrap_or_default();
+        let mut changed = false;
+        for command in commands {
+            let should_hide = matches!(
+                command,
+                EditorCommand::Cancel
+                    | EditorCommand::SubmitPng
+                    | EditorCommand::CopyPng
+                    | EditorCommand::CreateSticker
+            );
+            let dispatch = self.handler.dispatch_editor(command);
+            self.apply_status(dispatch.status);
+            if dispatch.committed && should_hide {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.hide();
+                }
+                self.shell.blur();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn sync_editor_snapshot(&mut self) -> bool {
+        let Some(snapshot) = self.handler.editor_snapshot() else {
+            return false;
+        };
+        if let Some(editor) = self.editor.as_mut() {
+            editor.update_snapshot(snapshot);
+            return true;
+        }
+        false
+    }
+
     fn drain_commands(&mut self) -> bool {
         let mut changed = false;
+        changed |= self.drain_editor_commands();
         while let Some(action) = self.pending.pop_front() {
             let dispatch = self.handler.dispatch_with_effect(action);
-            self.status = dispatch.status;
-            if let Some(island) = self.island.as_mut() {
-                if self.status.contains("正在") {
-                    island.set_activity(&self.status, None);
-                } else {
-                    island.complete_activity(&self.status);
-                }
-            }
+            self.apply_status(dispatch.status);
             if dispatch.committed && action == ShellAction::ToggleIsland {
                 if let Some(island) = self.island.as_mut() {
                     island.toggle();
@@ -179,16 +280,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             changed = true;
         }
         while let Some(status) = self.handler.poll() {
-            self.status = status;
-            if let Some(island) = self.island.as_mut() {
-                if self.status.contains("正在") {
-                    island.set_activity(&self.status, None);
-                } else {
-                    island.complete_activity(&self.status);
-                }
-            }
+            self.apply_status(status);
             changed = true;
         }
+        changed |= self.sync_editor_snapshot();
         changed
     }
 }
@@ -238,6 +333,15 @@ fn desktop_view<H: DesktopCommandHandler>(
             "翻译当前选区",
             ShellAction::TranslateSelection,
         ))
+        .child(
+            rune::el()
+                .key("open-editor")
+                .w_full()
+                .h(34.0)
+                .hit()
+                .on_press(|s: &mut DesktopAppState<H>, _tx: &mut Tx| s.show_editor())
+                .child(text("打开截图编辑器")),
+        )
         .child(text(format!("事件循环已运行 {} 次", state.tick_count())).key("ticks"))
 }
 
@@ -299,8 +403,8 @@ fn desktop_on_key<H: DesktopCommandHandler>(
     }
     match state.shell.on_escape() {
         EscapeOutcome::Handled(crate::FocusLayer::Editor) => {
-            state.hide();
-            tx.hide_app();
+            state.close_editor();
+            tx.request_poll();
             true
         }
         EscapeOutcome::Handled(_) => true,
@@ -451,6 +555,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         OverlaySpec::new("floatbean-island", (460.0, 92.0), island_overlay_view).interactive(true),
         IslandOverlayState::default(),
     );
+    let editor_handle = app.overlay(
+        OverlaySpec::new("floatbean-editor", (900.0, 680.0), editor_overlay_view).interactive(true),
+        EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
+    );
     let handle = app.handle();
     handle.update(move |state, _| {
         let placement_store = MemoryPlacementStore::default();
@@ -471,6 +579,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
             .copied()
             .unwrap_or_else(|| IslandPlacement::new(1, RectPx::new(730, 0, 460, 92)));
         state.attach_island(RuneIslandSurface::new(island_handle, placement));
+        state.attach_editor(RuneEditorSurface::new(
+            editor_handle,
+            EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
+        ));
     });
     let wake_handle = handle.clone();
     let show_handle = handle.clone();
@@ -552,6 +664,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHandler {
         actions: Vec<ShellAction>,
+        editor_commands: Vec<EditorCommand>,
         polls: u32,
     }
 
@@ -564,6 +677,14 @@ mod tests {
         fn poll(&mut self) -> Option<String> {
             self.polls += 1;
             None
+        }
+
+        fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
+            self.editor_commands.push(command);
+            DesktopDispatch {
+                status: "编辑器已更新".to_owned(),
+                committed: true,
+            }
         }
     }
 
@@ -618,6 +739,23 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("translate-selection").is_some());
         assert!(runtime.find("capture-translation").is_some());
+        assert!(runtime.find("open-editor").is_some());
+    }
+
+    #[test]
+    fn editor_cancel_closes_only_editor_surface_and_dispatches_public_command() {
+        let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.attach_editor(RuneEditorSurface::new(
+            handle,
+            EditorSnapshot::new(640, 480, fb_core::Revision::new(2)),
+        ));
+        state.show_editor();
+        assert!(state.editor_visible());
+        state.close_editor();
+        assert!(!state.editor_visible());
+        assert!(state.is_visible());
+        assert_eq!(state.handler.editor_commands, [EditorCommand::Cancel]);
     }
 
     #[test]

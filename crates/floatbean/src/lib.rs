@@ -13,9 +13,9 @@ use fb_core::{
     SystemMonotonicClock, Ticket,
 };
 use fb_image::{
-    CaptureCoordinator, CaptureError, CaptureIntent, Composite, CompositeRequest, DesktopFrame,
-    DisplayOutput, DisplayTopology, EditorSession, FrameSource, FrameStatus, HideReceipt,
-    OverlayController, PixelExtent, SurfaceId,
+    AnnotationKind, CaptureCoordinator, CaptureError, CaptureIntent, Composite, CompositeRequest,
+    DesktopFrame, DisplayOutput, DisplayTopology, EditorSession, FrameSource, FrameStatus,
+    HideReceipt, MaskColor, OverlayController, PixelExtent, SurfaceId,
 };
 use fb_language::{
     Language as ProcessLanguage, LanguageTaskCoordinator, LanguageTaskFailure, LanguageTaskRequest,
@@ -24,11 +24,11 @@ use fb_language::{
 use fb_win::WindowsSelectionAutomation;
 
 pub use fb_ui::{
-    CleanupAdapter, DesktopDispatch, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager,
-    InstanceLease, InstanceStart, MemoryCleanupAdapter, MemoryInstanceBroker,
-    MemoryShortcutRegistry, MemoryTray, ShellAction, ShellLifecycle, ShellState, Shortcut,
-    ShortcutAction, ShortcutBindings, ShortcutModifiers, ShortcutParseError, ShortcutRegistrar,
-    TrayAction, TrayAdapter,
+    CleanupAdapter, DesktopDispatch, EditorCommand, EditorSnapshot, EditorTool, EscapeOutcome,
+    FocusLayer, HotkeyError, HotkeyManager, InstanceLease, InstanceStart, MemoryCleanupAdapter,
+    MemoryInstanceBroker, MemoryShortcutRegistry, MemoryTray, ShellAction, ShellLifecycle,
+    ShellState, Shortcut, ShortcutAction, ShortcutBindings, ShortcutModifiers, ShortcutParseError,
+    ShortcutRegistrar, TrayAction, TrayAdapter,
 };
 
 /// Runtime-owned queue handed to the language-process bridge by the desktop event loop.
@@ -263,19 +263,13 @@ impl FrameSource for RuntimeCaptureFrames {
         topology_generation: u64,
     ) -> Result<DesktopFrame, CaptureError> {
         match self {
-            Self::Memory(frames) => frames.acquire(
-                capture,
-                target,
-                started_at,
-                topology_generation,
-            ),
+            Self::Memory(frames) => {
+                frames.acquire(capture, target, started_at, topology_generation)
+            }
             #[cfg(windows)]
-            Self::Windows(frames) => frames.acquire(
-                capture,
-                target,
-                started_at,
-                topology_generation,
-            ),
+            Self::Windows(frames) => {
+                frames.acquire(capture, target, started_at, topology_generation)
+            }
         }
     }
 }
@@ -293,6 +287,7 @@ pub struct CaptureRuntime {
     active_capture: Option<CaptureId>,
     active_hidden: Vec<SurfaceId>,
     submit: Option<fb_image::SubmissionProtocol>,
+    stale_translation_revision: Option<Revision>,
     ocr: MemoryOcrProvider,
     clipboard: RuntimeClipboard,
     stickers: RuntimeStickers,
@@ -378,6 +373,7 @@ impl Default for CaptureRuntime {
             active_capture: None,
             active_hidden: Vec::new(),
             submit: None,
+            stale_translation_revision: None,
             ocr: MemoryOcrProvider,
             clipboard: RuntimeClipboard::default(),
             stickers: RuntimeStickers::default(),
@@ -409,6 +405,9 @@ impl CaptureRuntime {
     pub fn capture_active(&self) -> bool {
         self.active_capture.is_some()
     }
+    pub fn stale_translation_revision(&self) -> Option<Revision> {
+        self.stale_translation_revision
+    }
     pub fn editor(&self) -> Option<&EditorSession> {
         self.last_editor.as_ref()
     }
@@ -424,6 +423,7 @@ impl CaptureRuntime {
         self.last_editor = None;
         self.last_composite = None;
         self.submit = None;
+        self.stale_translation_revision = None;
     }
 
     pub fn complete_editor(&mut self) {
@@ -433,6 +433,7 @@ impl CaptureRuntime {
         self.last_editor = None;
         self.last_composite = None;
         self.submit = None;
+        self.stale_translation_revision = None;
     }
 
     fn restore_capture_surfaces(&mut self) {
@@ -595,12 +596,7 @@ impl CaptureRuntime {
         self.next_capture = self.next_capture.saturating_add(1);
         let snapshot = Snapshot::at(self.clock.now(), "memory-display".to_owned(), Vec::new());
         let output = self.topology.outputs.first().map_or(1, |output| output.id);
-        let intent = CaptureIntent::new(
-            capture_id,
-            output,
-            RectPx::new(32, 24, 160, 96),
-            snapshot,
-        );
+        let intent = CaptureIntent::new(capture_id, output, RectPx::new(32, 24, 160, 96), snapshot);
         let secure = {
             let mut coordinator =
                 CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
@@ -629,6 +625,7 @@ impl CaptureRuntime {
         self.last_editor = Some(editor);
         self.last_composite = Some(composite);
         self.submit = Some(fb_image::SubmissionProtocol::new(revision));
+        self.stale_translation_revision = None;
         Ok(receipt)
     }
 }
@@ -711,6 +708,12 @@ pub struct Runtime {
     language: RuntimeLanguageBridge,
     capture: CaptureRuntime,
     capture_translation_ticket: Option<Ticket>,
+}
+
+#[derive(Debug, Clone)]
+enum RuntimeCommand {
+    Shell(ShellAction),
+    Editor(EditorCommand),
 }
 
 enum RuntimeLanguageEvent {
@@ -818,12 +821,17 @@ impl Runtime {
             .collect()
     }
 
-    fn apply_capture_translation(&mut self, text: &str) {
+    fn apply_capture_translation(&mut self, text: &str) -> bool {
         let Some(revision) = self.capture.last_receipt().map(|receipt| receipt.revision) else {
-            return;
+            return false;
         };
         if let Some(editor) = self.capture.editor_mut() {
-            let _ = editor.accept_language_result(revision, text.to_owned());
+            if let Err(fb_image::EditError::StaleRevision { actual, .. }) =
+                editor.accept_language_result(revision, text.to_owned())
+            {
+                self.capture.stale_translation_revision = Some(actual);
+                return false;
+            }
         }
         let crop = self
             .capture
@@ -838,6 +846,7 @@ impl Runtime {
                 }
             }
         }
+        true
     }
 
     pub fn set_resource_version(&mut self, version: impl Into<String>) {
@@ -878,11 +887,12 @@ pub fn run(runtime: Runtime) -> Result<(), ()> {
 
 #[cfg_attr(test, allow(dead_code))]
 struct RuntimeDesktopHandler {
-    commands: Option<SyncSender<ShellAction>>,
+    commands: Option<SyncSender<RuntimeCommand>>,
     results: Receiver<String>,
     buffered_results: VecDeque<String>,
     worker: Option<JoinHandle<()>>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
+    editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
 }
 
 const MAX_RESULT_STATUSES: usize = 8;
@@ -893,10 +903,14 @@ impl RuntimeDesktopHandler {
         let (commands, command_rx) = mpsc::sync_channel(2);
         let (result_tx, results) = mpsc::sync_channel(MAX_RESULT_STATUSES);
         let wake = Arc::new(Mutex::new(None));
+        let editor_snapshot = Arc::new(Mutex::new(None));
         let worker_wake = Arc::clone(&wake);
+        let worker_snapshot = Arc::clone(&editor_snapshot);
         let worker = thread::Builder::new()
             .name("floatbean-runtime".to_owned())
-            .spawn(move || runtime_worker(runtime, command_rx, result_tx, worker_wake))
+            .spawn(move || {
+                runtime_worker(runtime, command_rx, result_tx, worker_wake, worker_snapshot)
+            })
             .expect("runtime worker thread should start");
         Self {
             commands: Some(commands),
@@ -904,6 +918,7 @@ impl RuntimeDesktopHandler {
             buffered_results: VecDeque::new(),
             worker: Some(worker),
             wake,
+            editor_snapshot,
         }
     }
 }
@@ -932,7 +947,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
             .commands
             .as_ref()
             .expect("runtime worker sender exists")
-            .try_send(action)
+            .try_send(RuntimeCommand::Shell(action))
         {
             Ok(()) => DesktopDispatch {
                 status: match action {
@@ -954,6 +969,35 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         }
     }
 
+    fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
+        match self
+            .commands
+            .as_ref()
+            .expect("runtime worker sender exists")
+            .try_send(RuntimeCommand::Editor(command))
+        {
+            Ok(()) => DesktopDispatch {
+                status: "正在更新截图编辑器".to_owned(),
+                committed: true,
+            },
+            Err(mpsc::TrySendError::Full(_)) => DesktopDispatch {
+                status: "编辑器操作繁忙，请稍后再试".to_owned(),
+                committed: false,
+            },
+            Err(mpsc::TrySendError::Disconnected(_)) => DesktopDispatch {
+                status: "桌面运行时已停止".to_owned(),
+                committed: false,
+            },
+        }
+    }
+
+    fn editor_snapshot(&mut self) -> Option<EditorSnapshot> {
+        self.editor_snapshot
+            .lock()
+            .expect("editor snapshot lock poisoned")
+            .take()
+    }
+
     fn poll(&mut self) -> Option<String> {
         loop {
             match self.results.try_recv() {
@@ -972,38 +1016,48 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
 
 fn runtime_worker(
     mut runtime: Runtime,
-    commands: Receiver<ShellAction>,
+    commands: Receiver<RuntimeCommand>,
     results: SyncSender<String>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
+    editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
 ) {
     let mut revision = 0_u64;
     let mut job = 0_u64;
     let session = 1_u64;
     loop {
         match commands.recv_timeout(Duration::from_millis(10)) {
-            Ok(action) => {
-                revision = revision.saturating_add(1);
-                job = job.saturating_add(1);
-                let ticket = Ticket::new(1, session, revision, job);
-                let status = match action {
-                    ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
-                        runtime.handle_capture_action(action, ticket)
-                    }
-                    _ => match runtime.handle_shortcut(action, ticket) {
-                        Some(SelectionAction::Translate { activity, .. })
-                        | Some(SelectionAction::Fallback { activity, .. }) => activity.to_owned(),
-                        None => match action {
-                            ShellAction::ToggleIsland => "灵动岛切换已完成".to_owned(),
-                            ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
+            Ok(command) => {
+                let status = match command {
+                    RuntimeCommand::Shell(action) => {
+                        revision = revision.saturating_add(1);
+                        job = job.saturating_add(1);
+                        let ticket = Ticket::new(1, session, revision, job);
+                        match action {
                             ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
-                                unreachable!("capture actions are handled above")
+                                runtime.handle_capture_action(action, ticket)
                             }
-                        },
-                    },
+                            _ => match runtime.handle_shortcut(action, ticket) {
+                                Some(SelectionAction::Translate { activity, .. })
+                                | Some(SelectionAction::Fallback { activity, .. }) => {
+                                    activity.to_owned()
+                                }
+                                None => match action {
+                                    ShellAction::ToggleIsland => "灵动岛切换已完成".to_owned(),
+                                    ShellAction::TranslateSelection => "选区翻译已开始".to_owned(),
+                                    ShellAction::CaptureRegion
+                                    | ShellAction::CaptureTranslation => {
+                                        unreachable!("capture actions are handled above")
+                                    }
+                                },
+                            },
+                        }
+                    }
+                    RuntimeCommand::Editor(command) => handle_editor_command(&mut runtime, command),
                 };
                 if results.send(status).is_err() {
                     return;
                 }
+                publish_editor_snapshot(&runtime, &editor_snapshot);
                 wake_runtime(&wake);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1019,8 +1073,11 @@ fn runtime_worker(
                     "已忽略过期翻译结果".to_owned()
                 }
                 RuntimeLanguageEvent::CaptureTranslation { text, discarded } if !discarded => {
-                    runtime.apply_capture_translation(&text);
-                    format!("截图翻译完成：{text}")
+                    if runtime.apply_capture_translation(&text) {
+                        format!("截图翻译完成：{text}")
+                    } else {
+                        "已忽略过期截图翻译结果".to_owned()
+                    }
                 }
                 RuntimeLanguageEvent::CaptureTranslation { .. } => {
                     "已忽略过期截图翻译结果".to_owned()
@@ -1029,8 +1086,112 @@ fn runtime_worker(
             if results.send(status).is_err() {
                 return;
             }
+            publish_editor_snapshot(&runtime, &editor_snapshot);
             wake_runtime(&wake);
         }
+    }
+}
+
+fn publish_editor_snapshot(runtime: &Runtime, target: &Arc<Mutex<Option<EditorSnapshot>>>) {
+    let Some(editor) = runtime.capture.editor() else {
+        return;
+    };
+    let extent = editor.extent();
+    let mut snapshot = EditorSnapshot::new(extent.width, extent.height, editor.revision());
+    snapshot.set_screenshot_available(true);
+    snapshot.set_status("编辑中");
+    if let Some(actual) = runtime.capture.stale_translation_revision() {
+        snapshot.mark_stale(actual);
+    }
+    if let Some(result) = editor.language_result() {
+        snapshot.set_translation(result.text());
+    }
+    *target.lock().expect("editor snapshot lock poisoned") = Some(snapshot);
+}
+
+fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> String {
+    let Some(editor) = runtime.capture.editor() else {
+        return "编辑器未打开".to_owned();
+    };
+    let revision = editor.revision();
+    match command {
+        EditorCommand::SetTool(tool) => format!("已选择编辑工具：{tool:?}"),
+        EditorCommand::Select(rect) => {
+            if rect.width == 0 || rect.height == 0 {
+                "选区为空".to_owned()
+            } else {
+                format!("已选择 {}×{} 像素区域", rect.width, rect.height)
+            }
+        }
+        EditorCommand::ApplyAnnotation { tool, rect } => {
+            if rect.width == 0 || rect.height == 0 {
+                return "标注区域为空".to_owned();
+            }
+            let result = match tool {
+                EditorTool::Arrow => runtime
+                    .capture
+                    .editor_mut()
+                    .ok_or(fb_image::EditError::Cancelled)
+                    .and_then(|editor| {
+                        editor
+                            .add_annotation(AnnotationKind::Arrow, rect)
+                            .map(|_| ())
+                    }),
+                EditorTool::Text => runtime
+                    .capture
+                    .editor_mut()
+                    .ok_or(fb_image::EditError::Cancelled)
+                    .and_then(|editor| {
+                        editor
+                            .add_annotation(AnnotationKind::Text("注释".to_owned()), rect)
+                            .map(|_| ())
+                    }),
+                EditorTool::Brush => runtime
+                    .capture
+                    .editor_mut()
+                    .ok_or(fb_image::EditError::Cancelled)
+                    .and_then(|editor| {
+                        editor
+                            .add_annotation(AnnotationKind::Brush, rect)
+                            .map(|_| ())
+                    }),
+                EditorTool::Occlusion => {
+                    runtime
+                        .capture
+                        .add_occlusion(revision, rect, MaskColor::new(0, 0, 0))
+                }
+                EditorTool::Select => Ok(()),
+            };
+            match result {
+                Ok(()) => "标注已添加".to_owned(),
+                Err(fb_image::EditError::StaleRevision { .. }) => "编辑器版本已过期".to_owned(),
+                Err(error) => format!("标注失败：{error:?}"),
+            }
+        }
+        EditorCommand::Undo => match runtime.capture.undo(revision) {
+            Ok(()) => "已撤销".to_owned(),
+            Err(error) => format!("撤销失败：{error:?}"),
+        },
+        EditorCommand::Redo => match runtime.capture.redo(revision) {
+            Ok(()) => "已重做".to_owned(),
+            Err(error) => format!("重做失败：{error:?}"),
+        },
+        EditorCommand::Cancel => {
+            runtime.capture.cancel_editor();
+            "编辑器已取消".to_owned()
+        }
+        EditorCommand::SubmitPng => match runtime.capture.submit_png(revision) {
+            Ok(png) => format!("PNG 已提交（{} 字节）", png.len()),
+            Err(error) => format!("PNG 提交失败：{error:?}"),
+        },
+        EditorCommand::CopyPng => match runtime.capture.copy_to_clipboard(revision) {
+            Ok(()) => "已复制 PNG 到剪贴板".to_owned(),
+            Err(error) => format!("剪贴板提交失败：{error:?}"),
+        },
+        EditorCommand::CreateSticker => match runtime.capture.create_sticker(revision) {
+            Ok(id) => format!("贴图已创建：{id}"),
+            Err(error) => format!("贴图提交失败：{error:?}"),
+        },
     }
 }
 
@@ -1249,6 +1410,65 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(statuses.iter().any(|status| status == "截图已捕获，可编辑"));
+    }
+
+    #[test]
+    fn desktop_handler_exposes_editor_snapshot_and_routes_editor_commands() {
+        let mut handler = RuntimeDesktopHandler::new(startup());
+        assert_eq!(handler.dispatch(ShellAction::CaptureRegion), "正在取景截图");
+        let snapshot = loop {
+            let _ = handler.poll();
+            if let Some(snapshot) = handler.editor_snapshot() {
+                break snapshot;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(snapshot.extent(), (160, 96));
+        let first_revision = snapshot.revision();
+        assert!(
+            handler
+                .dispatch_editor(EditorCommand::ApplyAnnotation {
+                    tool: EditorTool::Occlusion,
+                    rect: RectPx::new(2, 3, 8, 9),
+                })
+                .committed
+        );
+        for _ in 0..100 {
+            let _ = handler.poll();
+            if let Some(snapshot) = handler.editor_snapshot() {
+                if snapshot.revision() != first_revision {
+                    assert!(snapshot.screenshot_available());
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("editor annotation did not publish a newer revision");
+    }
+
+    #[test]
+    fn stale_capture_translation_is_rejected_and_recorded_for_editor_status() {
+        let mut runtime = startup();
+        runtime.capture.capture(Revision::new(7)).unwrap();
+        runtime
+            .capture
+            .editor_mut()
+            .unwrap()
+            .add_occlusion(RectPx::new(1, 1, 4, 4), MaskColor::new(0, 0, 0))
+            .unwrap();
+        assert!(!runtime.apply_capture_translation("late translation"));
+        assert_eq!(
+            runtime.capture.stale_translation_revision(),
+            Some(Revision::new(7))
+        );
+        assert!(
+            runtime
+                .capture
+                .editor()
+                .unwrap()
+                .language_result()
+                .is_none()
+        );
     }
 
     #[test]

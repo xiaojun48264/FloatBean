@@ -1,0 +1,69 @@
+use fb_core::{RectPx, Revision};
+use fb_ui::{EditorCommand, EditorSnapshot, EditorTool, PhysicalSelection, editor_overlay_view};
+
+#[test]
+fn physical_drag_is_clamped_and_uses_half_open_pixels() {
+    let selection =
+        PhysicalSelection::from_drag((100.0, 50.0), (420.0, 290.0), (640, 480), (320.0, 240.0));
+    assert_eq!(selection.rect(), RectPx::new(200, 100, 440, 380));
+
+    let reverse =
+        PhysicalSelection::from_drag((420.0, 290.0), (100.0, 50.0), (640, 480), (320.0, 240.0));
+    assert_eq!(reverse.rect(), RectPx::new(200, 100, 440, 380));
+}
+
+#[test]
+fn editor_view_exposes_tools_history_submission_and_status() {
+    let state = EditorSnapshot::new(640, 480, Revision::new(7));
+    let mut runtime = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    runtime.frame(0.0);
+    for key in [
+        "editor-surface",
+        "editor-canvas",
+        "editor-toolbar",
+        "editor-tool-select",
+        "editor-tool-arrow",
+        "editor-tool-text",
+        "editor-tool-brush",
+        "editor-tool-occlusion",
+        "editor-undo",
+        "editor-redo",
+        "editor-cancel",
+        "editor-submit-png",
+        "editor-copy",
+        "editor-sticker",
+        "editor-revision",
+        "editor-translation",
+        "editor-stale",
+    ] {
+        assert!(runtime.find(key).is_some(), "missing {key}");
+    }
+}
+
+#[test]
+fn editor_buttons_queue_public_commands_and_tool_selection() {
+    let state = EditorSnapshot::new(32, 16, Revision::new(1));
+    let mut runtime = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    runtime.frame(0.0);
+    let (x, y) = runtime.find("editor-tool-occlusion").unwrap();
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    for _ in 0..20 {
+        runtime.frame(1.0 / 60.0);
+    }
+    assert_eq!(runtime.state.tool(), EditorTool::Occlusion);
+    assert_eq!(
+        runtime.state.take_commands(),
+        vec![EditorCommand::SetTool(EditorTool::Occlusion)]
+    );
+}
