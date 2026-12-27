@@ -1,6 +1,6 @@
 use fb_language::{
-    Handshake, MaskedCrop, OcrCoordinator, OcrFailure, OcrOutcome, OcrProcess, OcrRequest,
-    OcrResponse, OcrTicket, ResourceState,
+    CropError, Handshake, MaskedCrop, OcrCoordinator, OcrFailure, OcrOutcome, OcrProcess,
+    OcrRequest, OcrResponse, OcrTicket, ResourceState,
 };
 
 #[derive(Default)]
@@ -29,6 +29,10 @@ fn make_request(job: u64, revision: u64) -> OcrRequest {
     OcrRequest::new(crop(), OcrTicket::new(7, 11, revision, job))
 }
 
+fn make_request_at_epoch(epoch: u32, job: u64, revision: u64) -> OcrRequest {
+    OcrRequest::new(crop(), OcrTicket::new(epoch, 11, revision, job))
+}
+
 #[test]
 fn accepts_only_a_valid_masked_crop_and_keeps_pixels_owned() {
     let input = MaskedCrop::new(1, 1, vec![1, 2, 3, 255]).unwrap();
@@ -36,6 +40,10 @@ fn accepts_only_a_valid_masked_crop_and_keeps_pixels_owned() {
     assert_eq!(input.height(), 1);
     assert_eq!(input.rgba8(), &[1, 2, 3, 255]);
     assert!(MaskedCrop::new(1, 1, vec![0; 3]).is_err());
+    assert_eq!(
+        MaskedCrop::new(8192, 8192, Vec::new()),
+        Err(CropError::TooLarge)
+    );
 }
 
 #[test]
@@ -132,4 +140,17 @@ fn diagnostics_never_contain_ocr_body() {
             .iter()
             .all(|entry| !entry.to_string().contains("secret body"))
     );
+}
+
+#[test]
+fn rejects_tickets_from_a_previous_process_epoch_after_restart() {
+    let mut coordinator =
+        OcrCoordinator::new(FakeProcess::default(), ResourceState::Ready).unwrap();
+    let old_ticket = make_request_at_epoch(6, 1, 1);
+    assert_eq!(
+        coordinator.submit(old_ticket),
+        Err(OcrFailure::EpochMismatch)
+    );
+    assert_eq!(coordinator.in_flight(), 0);
+    assert_eq!(coordinator.diagnostics()[0].code, OcrFailure::EpochMismatch);
 }

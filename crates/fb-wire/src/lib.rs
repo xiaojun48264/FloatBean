@@ -80,12 +80,15 @@ pub const fn validate_payload_length(
     payload_len: usize,
 ) -> Result<(), PayloadError> {
     let max = match message_type {
-        MessageType::Handshake => MAX_HANDSHAKE_PAYLOAD,
+        MessageType::Handshake => HandshakePayload::LEN,
         MessageType::Ocr => 8 + MAX_OCR_RGBA_BYTES,
         MessageType::Translate | MessageType::Result => MAX_TEXT_PAYLOAD,
         MessageType::Cancel | MessageType::CancelAck => 0,
         MessageType::Error => 2,
     };
+    if matches!(message_type, MessageType::Handshake) && payload_len != max {
+        return Err(PayloadError::LengthMismatch);
+    }
     if payload_len > max {
         if matches!(
             message_type,
@@ -144,10 +147,16 @@ pub struct OcrPayload<'a> {
 }
 
 pub fn encode_ocr_payload(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, PayloadError> {
+    if !(1..=MAX_OCR_DIMENSION).contains(&width) || !(1..=MAX_OCR_DIMENSION).contains(&height) {
+        return Err(PayloadError::InvalidDimensions);
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or(PayloadError::InvalidDimensions)?;
+    if expected > MAX_OCR_RGBA_BYTES {
+        return Err(PayloadError::TooLarge);
+    }
     if rgba8.len() != expected {
         return Err(PayloadError::LengthMismatch);
     }
@@ -245,9 +254,6 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
             Ok(())
         }
         MessageType::Result => {
-            if payload.is_empty() {
-                return Err(PayloadError::Empty);
-            }
             std::str::from_utf8(payload).map_err(|_| PayloadError::InvalidUtf8)?;
             Ok(())
         }
@@ -411,10 +417,10 @@ mod tests {
 
     #[test]
     fn payload_limits_and_message_shapes_are_enforced() {
-        assert!(validate_payload(MessageType::Handshake, &[0; 4096]).is_ok());
+        assert!(validate_payload(MessageType::Handshake, &[0; HandshakePayload::LEN]).is_ok());
         assert_eq!(
             validate_payload(MessageType::Handshake, &[0; 4097]),
-            Err(PayloadError::TooLarge)
+            Err(PayloadError::LengthMismatch)
         );
         assert_eq!(
             validate_payload(MessageType::Cancel, &[0]),
@@ -443,10 +449,7 @@ mod tests {
             validate_payload(MessageType::Translate, &[0, 2, 0xff]),
             Err(PayloadError::InvalidUtf8)
         );
-        assert_eq!(
-            validate_payload(MessageType::Result, &[]),
-            Err(PayloadError::Empty)
-        );
+        assert!(validate_payload(MessageType::Result, &[]).is_ok());
         assert_eq!(
             validate_payload(MessageType::Result, &[0xff]),
             Err(PayloadError::InvalidUtf8)
@@ -476,6 +479,17 @@ mod tests {
         assert_eq!(
             validate_payload_prefix(MessageType::Ocr, &[1, 2], 8),
             Err(PayloadError::TooShort)
+        );
+
+        // The dimensions are rejected from the fixed prefix before a caller allocates the
+        // declared body.  This is the hostile 8192 x 8192 case (256 MiB of RGBA).
+        let huge_prefix = [
+            0x00, 0x20, 0x00, 0x00, // 8192
+            0x00, 0x20, 0x00, 0x00, // 8192
+        ];
+        assert_eq!(
+            validate_payload_prefix(MessageType::Ocr, &huge_prefix, 8 + MAX_OCR_RGBA_BYTES),
+            Err(PayloadError::TooLarge)
         );
     }
 
@@ -540,6 +554,10 @@ mod ocr_codec_tests {
     #[test]
     fn ocr_codec_rejects_short_and_bad_length_frames() {
         assert_eq!(decode_ocr_payload(&[1, 0]), Err(PayloadError::TooShort));
+        assert_eq!(
+            encode_ocr_payload(MAX_OCR_DIMENSION, MAX_OCR_DIMENSION, &[]),
+            Err(PayloadError::TooLarge)
+        );
         let mut payload = encode_ocr_payload(1, 1, &[0; 4]).unwrap();
         payload.pop();
         assert_eq!(

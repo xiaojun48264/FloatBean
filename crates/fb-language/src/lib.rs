@@ -5,9 +5,12 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::{self, Read, Write};
 
 use fb_wire::{
-    MAX_OCR_DIMENSION, MessageType, PROTOCOL_VERSION, PayloadError, validate_payload_prefix,
+    FrameError, FrameHeader, HEADER_LEN, HandshakePayload, MAX_OCR_DIMENSION, MAX_OCR_RGBA_BYTES,
+    MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_ocr_payload,
+    validate_payload, validate_payload_length, validate_payload_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +34,9 @@ impl MaskedCrop {
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(CropError::TooLarge)?;
+        if expected > MAX_OCR_RGBA_BYTES {
+            return Err(CropError::TooLarge);
+        }
         if !(1..=MAX_OCR_DIMENSION).contains(&width) || !(1..=MAX_OCR_DIMENSION).contains(&height) {
             return Err(CropError::InvalidDimensions);
         }
@@ -135,6 +141,7 @@ pub enum OcrFailure {
     Timeout,
     Cancelled,
     Protocol,
+    EpochMismatch,
 }
 
 impl fmt::Display for OcrFailure {
@@ -149,6 +156,7 @@ impl fmt::Display for OcrFailure {
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
             Self::Protocol => "protocol",
+            Self::EpochMismatch => "epoch_mismatch",
         })
     }
 }
@@ -216,6 +224,7 @@ impl fmt::Display for Diagnostic {
 
 pub struct OcrCoordinator<P> {
     process: P,
+    process_epoch: u32,
     resource: ResourceState,
     current: Option<OcrRequest>,
     queue: VecDeque<OcrRequest>,
@@ -234,6 +243,7 @@ impl<P: OcrProcess> OcrCoordinator<P> {
         }
         Ok(Self {
             process,
+            process_epoch: handshake.epoch,
             resource,
             current: None,
             queue: VecDeque::new(),
@@ -243,6 +253,11 @@ impl<P: OcrProcess> OcrCoordinator<P> {
     }
 
     pub fn submit(&mut self, request: OcrRequest) -> Result<(), OcrFailure> {
+        if request.ticket.epoch != self.process_epoch {
+            self.keep_screenshot = true;
+            self.record(request.ticket, OcrFailure::EpochMismatch);
+            return Err(OcrFailure::EpochMismatch);
+        }
         match self.resource {
             ResourceState::Ready => {}
             ResourceState::Missing => {
@@ -404,6 +419,210 @@ impl<P: OcrProcess> OcrCoordinator<P> {
     fn record(&mut self, ticket: OcrTicket, code: OcrFailure) {
         self.diagnostics.push(Diagnostic { code, ticket });
     }
+}
+
+/// Minimal recognizer seam used by the process boundary. Production builds can replace this
+/// implementation with a packaged offline model without changing the binary protocol.
+pub trait Recognizer {
+    fn recognize(&mut self, crop: &MaskedCrop) -> Result<String, OcrFailure>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DeterministicRecognizer;
+
+impl Recognizer for DeterministicRecognizer {
+    fn recognize(&mut self, crop: &MaskedCrop) -> Result<String, OcrFailure> {
+        if crop.rgba8().iter().all(|byte| *byte == 0) {
+            Ok(String::new())
+        } else {
+            Ok(format!("offline-ocr-{}x{}", crop.width(), crop.height()))
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ProcessError {
+    Io(io::Error),
+    Frame(FrameError),
+    Payload(PayloadError),
+    Protocol(&'static str),
+}
+
+impl fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "io:{error}"),
+            Self::Frame(error) => write!(f, "frame:{error:?}"),
+            Self::Payload(error) => write!(f, "payload:{error:?}"),
+            Self::Protocol(error) => f.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for ProcessError {}
+
+impl From<io::Error> for ProcessError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<FrameError> for ProcessError {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl From<PayloadError> for ProcessError {
+    fn from(error: PayloadError) -> Self {
+        Self::Payload(error)
+    }
+}
+
+struct WireFrame {
+    header: FrameHeader,
+    payload: Vec<u8>,
+}
+
+fn read_frame<R: Read>(reader: &mut R) -> Result<Option<WireFrame>, ProcessError> {
+    let mut encoded = [0u8; HEADER_LEN];
+    let mut first = [0u8; 1];
+    if reader.read(&mut first)? == 0 {
+        return Ok(None);
+    }
+    encoded[0] = first[0];
+    reader.read_exact(&mut encoded[1..])?;
+    let declared = u32::from_le_bytes(encoded[8..12].try_into().expect("header length checked"));
+    let payload_len =
+        usize::try_from(declared).map_err(|_| ProcessError::Payload(PayloadError::TooLarge))?;
+    let header = FrameHeader::decode(&encoded, payload_len)?;
+    validate_payload_length(header.message_type, payload_len)?;
+
+    let mut payload = Vec::new();
+    if header.message_type == MessageType::Ocr {
+        let mut prefix = [0u8; 8];
+        if payload_len < prefix.len() {
+            return Err(ProcessError::Payload(PayloadError::TooShort));
+        }
+        reader.read_exact(&mut prefix)?;
+        validate_payload_prefix(MessageType::Ocr, &prefix, payload_len)?;
+        payload.reserve(payload_len);
+        payload.extend_from_slice(&prefix);
+        payload.resize(payload_len, 0);
+        reader.read_exact(&mut payload[prefix.len()..])?;
+    } else {
+        payload.resize(payload_len, 0);
+        reader.read_exact(&mut payload)?;
+    }
+    validate_payload(header.message_type, &payload)?;
+    Ok(Some(WireFrame { header, payload }))
+}
+
+fn write_frame<W: Write>(
+    writer: &mut W,
+    message_type: MessageType,
+    epoch: u32,
+    session: u64,
+    revision: u64,
+    job: u64,
+    payload: &[u8],
+) -> Result<(), ProcessError> {
+    validate_payload(message_type, payload)?;
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| ProcessError::Payload(PayloadError::TooLarge))?;
+    let header = FrameHeader::routed(message_type, 0, payload_len, epoch, session, revision, job)?;
+    writer.write_all(&header.encode())?;
+    writer.write_all(payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn write_error<W: Write>(writer: &mut W, frame: &WireFrame, code: u16) -> Result<(), ProcessError> {
+    write_frame(
+        writer,
+        MessageType::Error,
+        frame.header.epoch,
+        frame.header.session,
+        frame.header.revision,
+        frame.header.job,
+        &code.to_le_bytes(),
+    )
+}
+
+/// Run the language process over stdin/stdout using the explicit framed protocol.
+pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
+    mut reader: R,
+    mut writer: W,
+    mut recognizer: G,
+) -> Result<(), ProcessError> {
+    let Some(handshake_frame) = read_frame(&mut reader)? else {
+        return Ok(());
+    };
+    if handshake_frame.header.message_type != MessageType::Handshake {
+        return Err(ProcessError::Protocol("handshake_required"));
+    }
+    let handshake = HandshakePayload::decode(&handshake_frame.payload)?;
+    if handshake.protocol_version != PROTOCOL_VERSION {
+        return Err(ProcessError::Protocol("unsupported_protocol"));
+    }
+    if !handshake.supports_ocr {
+        return Err(ProcessError::Protocol("ocr_not_supported"));
+    }
+    let epoch = handshake.epoch;
+    let response = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
+    write_frame(
+        &mut writer,
+        MessageType::Handshake,
+        epoch,
+        0,
+        0,
+        0,
+        &response,
+    )?;
+
+    while let Some(frame) = read_frame(&mut reader)? {
+        match frame.header.message_type {
+            MessageType::Ocr => {
+                if frame.header.epoch != epoch {
+                    write_error(&mut writer, &frame, 2)?;
+                    continue;
+                }
+                let payload = decode_ocr_payload(&frame.payload)?;
+                let crop = MaskedCrop::new(payload.width, payload.height, payload.rgba8.to_vec())
+                    .map_err(|_| ProcessError::Protocol("invalid_ocr_crop"))?;
+                match recognizer.recognize(&crop) {
+                    Ok(text) if text.len() <= MAX_TEXT_PAYLOAD => write_frame(
+                        &mut writer,
+                        MessageType::Result,
+                        frame.header.epoch,
+                        frame.header.session,
+                        frame.header.revision,
+                        frame.header.job,
+                        text.as_bytes(),
+                    )?,
+                    Ok(_) => write_error(&mut writer, &frame, 3)?,
+                    Err(_) => write_error(&mut writer, &frame, 1)?,
+                }
+            }
+            MessageType::Cancel => {
+                if frame.header.epoch != epoch {
+                    write_error(&mut writer, &frame, 2)?;
+                } else {
+                    write_frame(
+                        &mut writer,
+                        MessageType::CancelAck,
+                        frame.header.epoch,
+                        frame.header.session,
+                        frame.header.revision,
+                        frame.header.job,
+                        &[],
+                    )?;
+                }
+            }
+            _ => return Err(ProcessError::Protocol("unsupported_message")),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
