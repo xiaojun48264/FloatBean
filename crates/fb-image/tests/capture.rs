@@ -87,8 +87,8 @@ fn intent() -> CaptureIntent {
 fn ready_frame(generation: u64, at: u64) -> DesktopFrame {
     DesktopFrame::new(
         300,
-        200,
-        vec![0; 300 * 200 * 4],
+        150,
+        vec![0; 300 * 150 * 4],
         MonoTime::from_millis(at),
         generation,
         FrameStatus::Ready,
@@ -107,9 +107,12 @@ fn capture_hides_every_surface_and_restores_after_frame() {
         frame: Some(ready_frame(7, 1_010)),
     };
     let mut coordinator = CaptureCoordinator::new(clock.clone(), &mut overlays, &mut frames);
-    let capture = coordinator
+    let mut capture = coordinator
         .capture(topology(), intent())
         .expect("capture succeeds");
+    assert!(!capture.is_restored());
+    coordinator.restore(&mut capture).expect("restore succeeds");
+    drop(coordinator);
     assert_eq!(overlays.hidden, vec![SurfaceId::new(1), SurfaceId::new(2)]);
     assert_eq!(
         overlays.restored,
@@ -149,8 +152,8 @@ fn duplicate_surfaces_are_hidden_once_and_protected_frames_are_rejected() {
     let mut frames = FakeFrames {
         frame: Some(DesktopFrame::new(
             300,
-            200,
-            vec![0; 300 * 200 * 4],
+            150,
+            vec![0; 300 * 150 * 4],
             MonoTime::from_millis(1_010),
             7,
             FrameStatus::ProtectedContent,
@@ -202,6 +205,32 @@ fn invalid_frame_size_is_rejected_after_hiding() {
             300,
             200,
             vec![0; 4],
+            MonoTime::from_millis(1_010),
+            7,
+            FrameStatus::Ready,
+        )),
+    };
+    let mut coordinator = CaptureCoordinator::new(clock, &mut overlays, &mut frames);
+    assert_eq!(
+        coordinator.capture(topology(), intent()),
+        Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
+    );
+    assert_eq!(overlays.restored, vec![SurfaceId::new(1)]);
+}
+
+#[test]
+fn frame_extent_must_match_requested_physical_target() {
+    let clock = TestClock::new(1_000);
+    let mut overlays = FakeOverlay {
+        surfaces: vec![SurfaceId::new(1)],
+        confirm: true,
+        ..Default::default()
+    };
+    let mut frames = FakeFrames {
+        frame: Some(DesktopFrame::new(
+            300,
+            200,
+            vec![0; 300 * 200 * 4],
             MonoTime::from_millis(1_010),
             7,
             FrameStatus::Ready,
