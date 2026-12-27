@@ -1,0 +1,113 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use fb_wire::{
+    FrameHeader, HEADER_LEN, HandshakePayload, MessageType, PROTOCOL_VERSION, encode_ocr_payload,
+};
+
+fn frame(
+    message_type: MessageType,
+    epoch: u32,
+    session: u64,
+    revision: u64,
+    job: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let header = FrameHeader::routed(
+        message_type,
+        0,
+        payload.len() as u32,
+        epoch,
+        session,
+        revision,
+        job,
+    )
+    .unwrap();
+    let mut bytes = Vec::with_capacity(HEADER_LEN + payload.len());
+    bytes.extend_from_slice(&header.encode());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn run(input: Vec<u8>) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fb-language"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn read_frames(bytes: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
+    let mut result = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let header_bytes = &bytes[offset..offset + HEADER_LEN];
+        let payload_len = u32::from_le_bytes(header_bytes[8..12].try_into().unwrap()) as usize;
+        let header = FrameHeader::decode(header_bytes, payload_len).unwrap();
+        let start = offset + HEADER_LEN;
+        let end = start + payload_len;
+        result.push((header, bytes[start..end].to_vec()));
+        offset = end;
+    }
+    result
+}
+
+#[test]
+fn process_handshakes_recognizes_and_acknowledges_cancel() {
+    let epoch = 7;
+    let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
+    let crop = encode_ocr_payload(1, 1, &[1, 2, 3, 255]).unwrap();
+    let mut input = frame(MessageType::Handshake, epoch, 0, 0, 0, &handshake);
+    input.extend(frame(MessageType::Ocr, epoch, 11, 4, 17, &crop));
+    input.extend(frame(MessageType::Cancel, epoch, 11, 4, 18, &[]));
+
+    let output = run(input);
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    let frames = read_frames(&output.stdout);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].0.message_type, MessageType::Handshake);
+    assert_eq!(HandshakePayload::decode(&frames[0].1).unwrap().epoch, epoch);
+    assert_eq!(frames[1].0.message_type, MessageType::Result);
+    assert_eq!(
+        String::from_utf8(frames[1].1.clone()).unwrap(),
+        "offline-ocr-1x1"
+    );
+    assert_eq!(frames[1].0.job, 17);
+    assert_eq!(frames[2].0.message_type, MessageType::CancelAck);
+    assert_eq!(frames[2].0.job, 18);
+}
+
+#[test]
+fn process_exits_on_a_bad_frame_without_writing_diagnostics_to_stdout() {
+    let mut input = frame(
+        MessageType::Handshake,
+        7,
+        0,
+        0,
+        0,
+        &HandshakePayload::new(PROTOCOL_VERSION, 7, true, false).encode(),
+    );
+    input[0] = b'X';
+    let output = run(input);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("language_process"));
+}
+
+#[test]
+fn process_returns_an_empty_result_for_a_blank_crop() {
+    let epoch = 7;
+    let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
+    let crop = encode_ocr_payload(1, 1, &[0, 0, 0, 0]).unwrap();
+    let mut input = frame(MessageType::Handshake, epoch, 0, 0, 0, &handshake);
+    input.extend(frame(MessageType::Ocr, epoch, 1, 1, 1, &crop));
+    let output = run(input);
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    let frames = read_frames(&output.stdout);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].0.message_type, MessageType::Result);
+    assert!(frames[1].1.is_empty());
+}
