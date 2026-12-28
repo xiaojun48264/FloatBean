@@ -1,5 +1,10 @@
 mod evaluate;
+mod hy_mt3;
+#[allow(dead_code)] // Native OCR shares this module with the archived Marian ABI.
 mod native;
+
+use fb_language::TranslationService;
+use hy_mt3::HyMt3;
 use std::io::{self, BufReader, BufWriter};
 
 fn main() {
@@ -18,19 +23,7 @@ fn main() {
         std::process::exit(2);
     }
     // stdout is reserved for binary protocol frames. Diagnostics belong on stderr.
-    use fb_language::{Language, TranslationService, translation::qualified};
-    let approved = [Language::Chinese, Language::English].map(qualified);
-    let service = if approved.contains(&true) {
-        native::Marian::open().map(|model| {
-            let loaded = [
-                approved[0] && model.load(Language::Chinese),
-                approved[1] && model.load(Language::English),
-            ];
-            TranslationService::marian(model, loaded)
-        })
-    } else {
-        None
-    };
+    let service = HyMt3::open().map(TranslationService::hy_mt3);
     let result = fb_language::run_language_process_with_service(
         BufReader::new(io::stdin().lock()),
         BufWriter::new(io::stdout().lock()),

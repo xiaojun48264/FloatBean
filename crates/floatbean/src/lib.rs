@@ -1037,7 +1037,7 @@ impl Default for RuntimeLanguageBridge {
         Self {
             panel: None,
             client: fb_language::client::Client::installed().ok(),
-            resource_version: fb_language::translation::MARIAN_VERSION.to_owned(),
+            resource_version: fb_language::translation::HY_MT3_VERSION.to_owned(),
             sequence: 0,
             #[cfg(test)]
             fixtures: VecDeque::new(),
@@ -1319,7 +1319,7 @@ impl Runtime {
             .is_some_and(|client| client.supports_target(process_language(target)))
         {
             self.capture_translation_ticket = None;
-            return "已提取原文，当前翻译方向未达到离线质量要求".into();
+            return "已提取原文，离线翻译资源不可用".into();
         }
         // Translation has its own job, so a duplicate OCR response can never complete it.
         self.language.sequence += 1;
@@ -1698,18 +1698,15 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         if cfg!(test) {
             return [true; 2];
         }
-        static APPROVED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
-        *APPROVED.get_or_init(|| {
+        static INSTALLED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+        *INSTALLED.get_or_init(|| {
             let Ok(exe) = std::env::current_exe() else {
                 return [false; 2];
             };
-            if !exe.with_file_name("fb-language.exe").is_file()
-                || !exe.with_file_name("fb_marian.dll").is_file()
-            {
-                return [false; 2];
-            }
-            [ProcessLanguage::Chinese, ProcessLanguage::English]
-                .map(fb_language::translation::qualified)
+            let model = exe.with_file_name("language").join("hy-mt3");
+            let installed = exe.with_file_name("fb-language.exe").is_file()
+                && fb_language::translation::hy_mt3_resources_present(&model);
+            [installed; 2]
         })
     }
     fn take_monitor(&mut self) -> Option<fb_ui::MonitorView> {

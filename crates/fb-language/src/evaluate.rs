@@ -1,5 +1,5 @@
 //! Evaluation accepts only the built-in fixed corpus. No clipboard or desktop input.
-use crate::native::Marian;
+use crate::hy_mt3::HyMt3;
 use fb_language::{Language, Translator, fixed_quality_cases};
 use std::{
     io::{self, Write},
@@ -8,7 +8,7 @@ use std::{
 };
 
 pub fn run(dir: &Path) -> io::Result<()> {
-    let mut engine = Marian::open().ok_or(io::ErrorKind::NotFound)?;
+    let mut engine = HyMt3::open().ok_or(io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(dir)?;
     let mut summary = std::fs::File::create_new(dir.join("scores.tsv"))?;
     writeln!(

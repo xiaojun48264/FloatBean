@@ -72,6 +72,7 @@ struct Worker {
     tx: SyncSender<Packet>,
     rx: Receiver<WireFrame>,
     capabilities: Option<HandshakePayload>,
+    model_loaded: bool,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -104,6 +105,7 @@ impl Worker {
             tx,
             rx,
             capabilities: None,
+            model_loaded: false,
         };
         thread::Builder::new()
             .name("language-read".into())
@@ -232,7 +234,10 @@ impl Client {
             .is_some_and(|w| w.tx.try_send(packet).is_ok())
     }
     fn dispatch(&mut self) {
-        let Some(caps) = self.worker.as_ref().and_then(|w| w.capabilities) else {
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        let Some(caps) = worker.capabilities else {
             return;
         };
         if self.active.is_some() {
@@ -243,7 +248,9 @@ impl Client {
                 Some((target, _)) => (
                     caps.supports_translation_direction(*target),
                     MessageType::Translate,
-                    15,
+                    // Both directions share the same lazily loaded model. The first
+                    // translation also pays for verification and the 30s cold load.
+                    if worker.model_loaded { 15 } else { 30 + 15 },
                 ),
                 None => (caps.supports_ocr, MessageType::Ocr, 10),
             };
@@ -290,6 +297,20 @@ impl Client {
                 self.cancelling = false;
             } else {
                 let outcome = match h.message_type {
+                    MessageType::Error
+                        if job.translation.is_some() && frame.payload == 1u16.to_le_bytes() =>
+                    {
+                        // A failed integrity check affects both directions, but OCR
+                        // remains available on this worker and can drain the queue.
+                        let caps = w.capabilities?;
+                        w.capabilities = Some(HandshakePayload::new(
+                            PROTOCOL_VERSION,
+                            self.epoch,
+                            caps.supports_ocr,
+                            false,
+                        ));
+                        Outcome::Unavailable
+                    }
                     MessageType::Error => Outcome::Failed,
                     MessageType::Result => match &job.translation {
                         None => Outcome::Recognized(String::from_utf8(frame.payload).ok()?),
@@ -301,6 +322,7 @@ impl Client {
                             {
                                 return None;
                             }
+                            w.model_loaded = true;
                             Outcome::Translated(r.text.to_owned())
                         }
                     },

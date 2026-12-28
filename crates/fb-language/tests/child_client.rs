@@ -37,13 +37,49 @@ fn job(id: u64) -> Job {
     .unwrap()
 }
 fn poll(c: &mut Client) -> (OcrTicket, Outcome) {
-    let until = Instant::now() + Duration::from_secs(8);
+    let until = Instant::now() + Duration::from_secs(55);
     loop {
         if let Some(done) = c.poll() {
             return done;
         }
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "install language/hy-mt3 next to fb-language or set FLOATBEAN_TEST_WORKER to a staged worker"]
+fn installed_hy_mt3_translates_both_directions_over_the_real_pipe() {
+    let path = std::env::var_os("FLOATBEAN_TEST_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fb-language")));
+    let mut client = Client::new(path);
+    for (id, target, input) in [
+        (
+            11,
+            Language::Chinese,
+            "I like reading books in the library.",
+        ),
+        (12, Language::English, "请帮我打开窗户。"),
+    ] {
+        let request = Job::translate(
+            ticket(id),
+            Language::Auto,
+            target,
+            "hy-mt3-1.8b-ort-int4-v1",
+            input,
+        )
+        .unwrap();
+        client.submit(request).unwrap();
+        let (route, outcome) = poll(&mut client);
+        assert_eq!(route, ticket(id));
+        let Outcome::Translated(text) = outcome else {
+            panic!("Hy-MT3 {target}: {outcome:?}");
+        };
+        assert_ne!(text.trim(), input);
+        assert_eq!(fb_language::detect_language(&text), Some(target));
+        assert!(client.supports_target(Language::Chinese));
+        assert!(client.supports_target(Language::English));
     }
 }
 #[test]
