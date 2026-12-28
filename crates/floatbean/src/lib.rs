@@ -22,6 +22,7 @@ use fb_language::{
     LanguageTaskResult, LanguageTicket, OfflineLanguageTaskProcess,
 };
 use fb_win::WindowsSelectionAutomation;
+use fb_win::{CaptureBackendStatus, selected_capture_backend};
 
 pub use fb_ui::{
     CleanupAdapter, EscapeOutcome, FocusLayer, HotkeyError, HotkeyManager, InstanceLease,
@@ -240,16 +241,28 @@ impl FrameSource for MemoryCaptureFrames {
     }
 }
 
-#[derive(Debug)]
 pub struct CaptureRuntime {
     clock: RuntimeClock,
     topology: DisplayTopology,
-    overlays: MemoryCaptureOverlays,
-    frames: MemoryCaptureFrames,
+    overlays: Box<dyn OverlayController + Send>,
+    frames: Box<dyn FrameSource + Send>,
+    backend: CaptureBackendStatus,
     next_capture: u64,
     last_receipt: Option<RuntimeCaptureReceipt>,
     last_editor: Option<EditorSession>,
     last_composite: Option<Composite>,
+}
+
+impl std::fmt::Debug for CaptureRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CaptureRuntime")
+            .field("topology", &self.topology)
+            .field("backend", &self.backend)
+            .field("next_capture", &self.next_capture)
+            .field("last_receipt", &self.last_receipt)
+            .finish()
+    }
 }
 
 impl Default for CaptureRuntime {
@@ -260,8 +273,9 @@ impl Default for CaptureRuntime {
                 1,
                 vec![DisplayOutput::new(1, RectPx::new(0, 0, 640, 480), 100)],
             ),
-            overlays: MemoryCaptureOverlays::default(),
-            frames: MemoryCaptureFrames,
+            overlays: Box::new(MemoryCaptureOverlays::default()),
+            frames: Box::new(MemoryCaptureFrames),
+            backend: selected_capture_backend(),
             next_capture: 1,
             last_receipt: None,
             last_editor: None,
@@ -271,6 +285,25 @@ impl Default for CaptureRuntime {
 }
 
 impl CaptureRuntime {
+    /// Status of the backend selected by the platform registry.
+    pub const fn backend_status(&self) -> CaptureBackendStatus {
+        self.backend
+    }
+
+    /// Replace the selected backend with an explicit adapter. Intended for tests and
+    /// platform bring-up while preserving the same secure-capture coordinator.
+    pub fn with_adapters(
+        mut self,
+        overlays: impl OverlayController + Send + 'static,
+        frames: impl FrameSource + Send + 'static,
+        backend: CaptureBackendStatus,
+    ) -> Self {
+        self.overlays = Box::new(overlays);
+        self.frames = Box::new(frames);
+        self.backend = backend;
+        self
+    }
+
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
         self.last_receipt.as_ref()
     }
@@ -286,7 +319,7 @@ impl CaptureRuntime {
         let intent = CaptureIntent::new(capture_id, 1, RectPx::new(32, 24, 160, 96), snapshot);
         let secure = {
             let mut coordinator =
-                CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
+                CaptureCoordinator::new(self.clock.clone(), &mut *self.overlays, &mut *self.frames);
             let mut secure = coordinator.capture(self.topology.clone(), intent)?;
             coordinator.finalize(&mut secure)?;
             secure
