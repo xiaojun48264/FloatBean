@@ -150,6 +150,7 @@ pub struct RuntimeCaptureReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureBackendStatus {
     OfflineMemory,
+    Injected,
     WindowsDxgi,
     WindowsFallback(fb_win::CaptureInitError),
 }
@@ -368,8 +369,17 @@ impl FrameSource for MemoryCaptureFrames {
     }
 }
 
+struct InjectedFrames(Box<dyn FrameSource + Send>);
+
+impl std::fmt::Debug for InjectedFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedFrames")
+    }
+}
+
 #[derive(Debug)]
 enum RuntimeCaptureFrames {
+    Injected(InjectedFrames),
     Memory(MemoryCaptureFrames),
     #[cfg(windows)]
     Windows(fb_win::WindowsCapture),
@@ -384,6 +394,7 @@ impl Default for RuntimeCaptureFrames {
 impl FrameSource for RuntimeCaptureFrames {
     fn prepare(&mut self, capture: CaptureId) -> Result<(), CaptureError> {
         match self {
+            Self::Injected(frames) => frames.0.prepare(capture),
             Self::Memory(frames) => frames.prepare(capture),
             #[cfg(windows)]
             Self::Windows(frames) => frames.prepare(capture),
@@ -398,6 +409,11 @@ impl FrameSource for RuntimeCaptureFrames {
         topology_generation: u64,
     ) -> Result<DesktopFrame, CaptureError> {
         match self {
+            Self::Injected(frames) => {
+                frames
+                    .0
+                    .acquire(capture, target, started_at, topology_generation)
+            }
             Self::Memory(frames) => {
                 frames.acquire(capture, target, started_at, topology_generation)
             }
@@ -536,6 +552,20 @@ impl CaptureRuntime {
             backend_status: CaptureBackendStatus::WindowsDxgi,
             ..Self::default()
         })
+    }
+
+    /// Build a single-output adapter runtime without replacing an active editor.
+    pub fn with_adapters(
+        overlays: impl OverlayController + Send + 'static,
+        frames: impl FrameSource + Send + 'static,
+        output: DisplayOutput,
+    ) -> Self {
+        Self {
+            topology: DisplayTopology::new(1, vec![output]),
+            frames: RuntimeCaptureFrames::Injected(InjectedFrames(Box::new(frames))),
+            backend_status: CaptureBackendStatus::Injected,
+            ..Self::default().with_overlay_controller(overlays)
+        }
     }
 
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
@@ -941,7 +971,9 @@ impl CaptureRuntime {
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
         let output = match &self.frames {
-            RuntimeCaptureFrames::Memory(_) => self.topology.outputs.first().copied(),
+            RuntimeCaptureFrames::Memory(_) | RuntimeCaptureFrames::Injected(_) => {
+                self.topology.outputs.first().copied()
+            }
             #[cfg(windows)]
             RuntimeCaptureFrames::Windows(native) => self.topology.output(native.pointer_output()?),
         }
@@ -989,7 +1021,7 @@ impl CaptureRuntime {
             revision,
             extent,
         };
-        if require_selection || self.backend_status == CaptureBackendStatus::WindowsDxgi {
+        if require_selection || self.backend_status != CaptureBackendStatus::OfflineMemory {
             self.frozen_frame = Some(frame);
             self.active_capture = Some(capture_id);
             self.active_hidden = hidden;
@@ -2832,6 +2864,20 @@ mod tests {
         capture.cancel_editor();
         assert!(!capture.capture_active());
         assert!(capture.editor().is_none());
+    }
+
+    #[test]
+    fn injected_backend_uses_supplied_display_and_waits_for_selection() {
+        let mut runtime = CaptureRuntime::with_adapters(
+            MemoryCaptureOverlays::default(),
+            MemoryCaptureFrames,
+            DisplayOutput::new(42, RectPx::new(-320, 0, 320, 180), 150),
+        );
+        assert_eq!(runtime.backend_status(), CaptureBackendStatus::Injected);
+        let receipt = runtime.capture(Revision::new(1)).unwrap();
+        assert_eq!(receipt.extent, PixelExtent::new(320, 180));
+        assert!(runtime.editor().is_none());
+        runtime.cancel_editor();
     }
 
     #[test]
