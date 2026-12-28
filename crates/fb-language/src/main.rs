@@ -23,7 +23,7 @@ fn main() {
         std::process::exit(2);
     }
     // stdout is reserved for binary protocol frames. Diagnostics belong on stderr.
-    let service = HyMt3::open().map(TranslationService::hy_mt3);
+    let service = HyMt3::open().ok().map(TranslationService::hy_mt3);
     let result = fb_language::run_language_process_with_service(
         BufReader::new(io::stdin().lock()),
         BufWriter::new(io::stdout().lock()),

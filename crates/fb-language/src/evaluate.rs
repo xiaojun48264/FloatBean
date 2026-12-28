@@ -8,7 +8,7 @@ use std::{
 };
 
 pub fn run(dir: &Path) -> io::Result<()> {
-    let mut engine = HyMt3::open().ok_or(io::ErrorKind::NotFound)?;
+    let mut engine = HyMt3::open().map_err(|_| io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(dir)?;
     let mut summary = std::fs::File::create_new(dir.join("scores.tsv"))?;
     writeln!(
