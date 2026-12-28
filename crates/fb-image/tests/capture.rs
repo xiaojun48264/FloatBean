@@ -170,7 +170,7 @@ fn unconfirmed_surface_aborts_without_acquiring_a_frame() {
 }
 
 #[test]
-fn duplicate_surfaces_are_hidden_once_and_protected_frames_are_rejected() {
+fn duplicate_surfaces_are_hidden_once_and_protected_frames_are_reported() {
     let clock = TestClock::new(1_000);
     let mut overlays = FakeOverlay {
         surfaces: vec![SurfaceId::new(1), SurfaceId::new(1)],
@@ -188,12 +188,14 @@ fn duplicate_surfaces_are_hidden_once_and_protected_frames_are_rejected() {
         )),
     };
     let mut coordinator = CaptureCoordinator::new(clock, &mut overlays, &mut frames);
-    assert_eq!(
-        coordinator.capture(topology(), intent()),
-        Err(CaptureError::FrameRejected(
-            FrameRejection::ProtectedContent
-        ))
-    );
+    let mut capture = coordinator
+        .capture(topology(), intent())
+        .expect("protected mask still returns available pixels");
+    assert_eq!(capture.frame().status, FrameStatus::ProtectedContent);
+    assert_eq!(capture.frame().rgba8.len(), 300 * 150 * 4);
+    coordinator
+        .restore(&mut capture)
+        .expect("restore protected capture");
     assert_eq!(overlays.hidden, vec![SurfaceId::new(1)]);
     assert_eq!(overlays.restored, vec![SurfaceId::new(1)]);
 }

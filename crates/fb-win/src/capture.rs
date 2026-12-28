@@ -61,10 +61,9 @@ mod native {
     use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
-        ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
@@ -260,12 +259,9 @@ mod native {
         trigger: i64,
         frequency: i64,
         start: MonoTime,
-    ) -> Result<MonoTime, CaptureError> {
+    ) -> Result<(MonoTime, bool), CaptureError> {
         use fb_image::FrameRejection;
         let rejected = |reason| CaptureError::FrameRejected(reason);
-        if info.ProtectedContentMaskedOut.as_bool() {
-            return Err(rejected(FrameRejection::ProtectedContent));
-        }
         if info.LastPresentTime == 0 {
             return Err(rejected(FrameRejection::CursorOnly));
         }
@@ -277,8 +273,9 @@ mod native {
         if elapsed > 1000 {
             return Err(CaptureError::TimedOut);
         }
-        Ok(MonoTime::from_millis(
-            start.as_millis().saturating_add(elapsed as u64),
+        Ok((
+            MonoTime::from_millis(start.as_millis().saturating_add(elapsed as u64)),
+            info.ProtectedContentMaskedOut.as_bool(),
         ))
     }
 
@@ -300,14 +297,9 @@ mod native {
         );
         info.LastPresentTime = 1250;
         info.ProtectedContentMaskedOut = true.into();
-        assert_eq!(
-            check(&info),
-            Err(CaptureError::FrameRejected(
-                FrameRejection::ProtectedContent
-            ))
-        );
+        assert_eq!(check(&info), Ok((MonoTime::from_millis(55), true)));
         info.ProtectedContentMaskedOut = false.into();
-        assert_eq!(check(&info), Ok(MonoTime::from_millis(55)));
+        assert_eq!(check(&info), Ok((MonoTime::from_millis(55), false)));
     }
 
     impl FrameSource for DxgiFrameSource {
@@ -357,7 +349,8 @@ mod native {
                 if !crate::interactive_session() {
                     return Err(CaptureError::Cancelled);
                 }
-                let captured_at = frame_time(&info, trigger, frequency, started_at)?;
+                let (captured_at, protected_content) =
+                    frame_time(&info, trigger, frequency, started_at)?;
                 output.validate()?;
                 let resource = resource.ok_or(CaptureError::CaptureUnavailable)?;
                 let source: ID3D11Texture2D = resource
@@ -411,6 +404,7 @@ mod native {
                     target,
                     captured_at,
                     topology_generation,
+                    protected_content,
                 );
                 unsafe { output.context.Unmap(staging, 0) };
                 frame
@@ -448,7 +442,17 @@ mod native {
             rect_px: fb_core::RectPx::new(-2, 0, 2, 2),
             rotation: Rotation::Degrees90,
         };
-        let frame = copy_crop(mapped, 2, 3, bounds, target, MonoTime::from_millis(1), 1).unwrap();
+        let frame = copy_crop(
+            mapped,
+            2,
+            3,
+            bounds,
+            target,
+            MonoTime::from_millis(1),
+            1,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             frame.rgba8,
             [7, 8, 9, 255, 1, 2, 3, 255, 10, 11, 12, 255, 4, 5, 6, 255]
@@ -463,6 +467,7 @@ mod native {
         target: PhysicalTarget,
         captured_at: MonoTime,
         topology_generation: u64,
+        protected_content: bool,
     ) -> Result<DesktopFrame, CaptureError> {
         let rotation = target.rotation;
         let relative_x = i64::from(target.rect_px.x) - i64::from(bounds.left);
@@ -520,7 +525,11 @@ mod native {
             rgba,
             captured_at,
             topology_generation,
-            FrameStatus::Ready,
+            if protected_content {
+                FrameStatus::ProtectedContent
+            } else {
+                FrameStatus::Ready
+            },
         ))
     }
 

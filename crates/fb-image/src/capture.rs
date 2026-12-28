@@ -392,26 +392,34 @@ where
                 return Err(error);
             }
         };
-        let validation = if frame.status != FrameStatus::Ready {
-            Err(CaptureError::FrameRejected(match frame.status {
-                FrameStatus::CursorOnly => FrameRejection::CursorOnly,
-                FrameStatus::ProtectedContent => FrameRejection::ProtectedContent,
-                FrameStatus::AccessLost => FrameRejection::AccessLost,
-                FrameStatus::Ready => unreachable!(),
-            }))
-        } else if frame.topology_generation != generation {
-            Err(CaptureError::TopologyChanged)
-        } else if frame.captured_at <= started_at {
-            Err(CaptureError::FrameRejected(FrameRejection::Stale))
-        } else if !frame.has_expected_size()
-            || frame.width != target.rect_px.width
-            || frame.height != target.rect_px.height
-        {
-            Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
-        } else if self.clock.now().saturating_duration_since(started_at) > 1_000 {
-            Err(CaptureError::TimedOut)
-        } else {
-            Ok(frame)
+        let validation = match frame.status {
+            FrameStatus::CursorOnly => Err(CaptureError::FrameRejected(FrameRejection::CursorOnly)),
+            FrameStatus::AccessLost => Err(CaptureError::FrameRejected(FrameRejection::AccessLost)),
+            // DXGI can return a valid texture while masking protected regions. Preserve those
+            // pixels and status so callers can render an explicit protected-content indicator.
+            FrameStatus::Ready | FrameStatus::ProtectedContent
+                if frame.topology_generation != generation =>
+            {
+                Err(CaptureError::TopologyChanged)
+            }
+            FrameStatus::Ready | FrameStatus::ProtectedContent
+                if frame.captured_at <= started_at =>
+            {
+                Err(CaptureError::FrameRejected(FrameRejection::Stale))
+            }
+            FrameStatus::Ready | FrameStatus::ProtectedContent
+                if !frame.has_expected_size()
+                    || frame.width != target.rect_px.width
+                    || frame.height != target.rect_px.height =>
+            {
+                Err(CaptureError::FrameRejected(FrameRejection::InvalidSize))
+            }
+            FrameStatus::Ready | FrameStatus::ProtectedContent
+                if self.clock.now().saturating_duration_since(started_at) > 1_000 =>
+            {
+                Err(CaptureError::TimedOut)
+            }
+            FrameStatus::Ready | FrameStatus::ProtectedContent => Ok(frame),
         };
         let frame = match validation {
             Ok(frame) => frame,
