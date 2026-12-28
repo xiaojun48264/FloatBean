@@ -61,7 +61,8 @@ mod native {
     use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice,
         ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
     };
@@ -158,7 +159,10 @@ mod native {
                                 &adapter,
                                 D3D_DRIVER_TYPE_UNKNOWN,
                                 Default::default(),
-                                D3D11_CREATE_DEVICE_FLAG(0),
+                                // Desktop duplication surfaces are BGRA textures. Request the
+                                // capability explicitly so WARP and older drivers do not reject
+                                // the staging/copy path even when the default device flags omit it.
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                 None,
                                 D3D11_SDK_VERSION,
                                 Some(&mut device),
