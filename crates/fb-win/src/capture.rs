@@ -158,7 +158,11 @@ mod native {
                                 &adapter,
                                 D3D_DRIVER_TYPE_UNKNOWN,
                                 Default::default(),
-                                D3D11_CREATE_DEVICE_FLAG(0),
+                                // Desktop Duplication commonly exposes BGRA surfaces. Request
+                                // the format support explicitly so drivers do not create a device
+                                // that later fails when the staging texture is copied.
+                                // D3D11_CREATE_DEVICE_BGRA_SUPPORT is 0x20 in the Win32 ABI.
+                                D3D11_CREATE_DEVICE_FLAG(0x20),
                                 None,
                                 D3D11_SDK_VERSION,
                                 Some(&mut device),
