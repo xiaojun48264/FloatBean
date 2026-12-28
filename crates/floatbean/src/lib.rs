@@ -505,6 +505,24 @@ impl Default for CaptureRuntime {
     }
 }
 
+fn capture_error_message(error: CaptureError) -> &'static str {
+    use fb_image::FrameRejection;
+    match error {
+        CaptureError::FrameRejected(FrameRejection::ProtectedContent) => {
+            "无法获取此区域，请检查权限或选择其他内容"
+        }
+        CaptureError::TimedOut => "截图超时，请稍后重试",
+        CaptureError::DisplayUnavailable
+        | CaptureError::TopologyChanged
+        | CaptureError::InvalidTarget => "显示器不可用或已变更，请将鼠标移到目标屏幕后重试",
+        CaptureError::HiddenSurface(_) => "未能隐藏浮豆窗口，已停止截图，请重试",
+        CaptureError::RestoreFailed(_) => "截图窗口恢复失败，请重新启动浮豆",
+        CaptureError::Cancelled => "截图已取消，请在解锁后重试",
+        CaptureError::CaptureUnavailable => "系统抓屏不可用，请检查显示驱动后重试",
+        CaptureError::FrameRejected(_) => "未获取到有效的新画面，请重试",
+    }
+}
+
 impl CaptureRuntime {
     /// Construct a runtime backed by the Windows Desktop Duplication source. Construction is
     /// explicit so unsupported drivers never masquerade as a successful capture. The ordinary
@@ -1212,8 +1230,33 @@ impl Runtime {
     }
     fn handle_capture_action(&mut self, action: ShellAction, ticket: Ticket) -> String {
         let revision = Revision::new(ticket.revision);
-        if self.capture.begin_capture(revision, true).is_err() {
-            return "截图失败，请稍后重试".to_owned();
+        // Retry a failed startup only on an explicit capture command. The memory
+        // placeholder remains unreachable when no real backend can be acquired.
+        #[cfg(windows)]
+        if matches!(
+            self.capture.backend_status,
+            CaptureBackendStatus::WindowsFallback(_)
+        ) {
+            let source = match fb_win::WindowsCapture::new() {
+                Ok(source) => source,
+                Err(error) => {
+                    return capture_error_message(match error {
+                        fb_win::CaptureInitError::AccessDenied => {
+                            CaptureError::FrameRejected(fb_image::FrameRejection::ProtectedContent)
+                        }
+                        fb_win::CaptureInitError::NoOutputs => CaptureError::DisplayUnavailable,
+                        _ => CaptureError::CaptureUnavailable,
+                    })
+                    .into();
+                }
+            };
+            self.capture.topology =
+                source.topology(self.capture.topology.generation.saturating_add(1));
+            self.capture.frames = RuntimeCaptureFrames::Windows(source);
+            self.capture.backend_status = CaptureBackendStatus::WindowsDxgi;
+        }
+        if let Err(error) = self.capture.begin_capture(revision, true) {
+            return capture_error_message(error).into();
         }
         if self.capture.frozen_frame.is_some() {
             if action == ShellAction::CaptureTranslation {
@@ -1534,8 +1577,8 @@ struct RuntimeDesktopHandler {
     current_preview: Option<(CaptureId, Revision, Arc<AtomicBool>)>,
     closed_through: CaptureId,
     unsaved: bool,
-    results: Receiver<String>,
-    buffered_results: VecDeque<String>,
+    results: Receiver<Result<String, fb_ui::CaptureFailure>>,
+    buffered_results: VecDeque<Result<String, fb_ui::CaptureFailure>>,
     worker: Option<JoinHandle<()>>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
     editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
@@ -1915,6 +1958,11 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn poll(&mut self) -> Option<String> {
+        self.poll_feedback()
+            .map(|result| result.unwrap_or_else(|failure| failure.message))
+    }
+
+    fn poll_feedback(&mut self) -> Option<Result<String, fb_ui::CaptureFailure>> {
         while let Ok(status) = self.results.try_recv() {
             if self.buffered_results.len() >= MAX_RESULT_STATUSES {
                 self.buffered_results.pop_front();
@@ -1928,7 +1976,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
 fn runtime_worker(
     mut runtime: Runtime,
     commands: Receiver<(u64, RuntimeCommand)>,
-    results: SyncSender<String>,
+    results: SyncSender<Result<String, fb_ui::CaptureFailure>>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
     editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
     privacy_epoch: Arc<AtomicU64>,
@@ -1977,6 +2025,7 @@ fn runtime_worker(
                 ) {
                     suspended = false;
                 }
+                let mut failed_action = None;
                 let status = match command {
                     RuntimeCommand::Translate(input) => {
                         runtime.cancel_panel();
@@ -2012,7 +2061,7 @@ fn runtime_worker(
                     RuntimeCommand::StickerExport(export) => {
                         let status = export.execute();
                         if epoch == privacy_epoch.load(Ordering::Acquire) {
-                            let _ = results.send(status);
+                            let _ = results.send(Ok(status));
                             wake_runtime(&wake);
                         }
                         continue;
@@ -2028,7 +2077,7 @@ fn runtime_worker(
                         if action == ShellAction::TranslateSelection
                             && runtime.capture.capture_active()
                         {
-                            let _ = results.send("请先结束当前取景再划词翻译".into());
+                            let _ = results.send(Ok("请先结束当前取景再划词翻译".into()));
                             wake_runtime(&wake);
                             continue;
                         }
@@ -2040,6 +2089,7 @@ fn runtime_worker(
                                 }
                                 let status = runtime.handle_capture_action(action, ticket);
                                 if !runtime.capture.capture_active() {
+                                    failed_action = Some(action);
                                     runtime.capture.performance = None;
                                 }
                                 status
@@ -2096,7 +2146,14 @@ fn runtime_worker(
                             .is_some_and(|(_, i)| i.id == 0);
                     }
                 }
-                if results.send(status).is_err() {
+                let feedback = match failed_action {
+                    Some(action) => Err(fb_ui::CaptureFailure {
+                        action,
+                        message: status,
+                    }),
+                    None => Ok(status),
+                };
+                if results.send(feedback).is_err() {
                     return;
                 }
                 if !suspended {
@@ -2113,7 +2170,10 @@ fn runtime_worker(
                     if runtime.capture.frozen_display_changed() {
                         runtime.capture.cancel_editor();
                         publish_editor_snapshot(&runtime, &editor_snapshot, &privacy_epoch, epoch);
-                        let _ = results.try_send("显示器已变更，请重新取景".into());
+                        let _ = results.try_send(Err(fb_ui::CaptureFailure {
+                            action: ShellAction::CaptureRegion,
+                            message: "显示器已变更，请重新取景".into(),
+                        }));
                         wake_runtime(&wake);
                     }
                 }
@@ -2161,7 +2221,7 @@ fn runtime_worker(
                 }
                 RuntimeLanguageEvent::Status(status) => status,
             };
-            if results.send(status).is_err() {
+            if results.send(Ok(status)).is_err() {
                 return;
             }
             if !suspended {

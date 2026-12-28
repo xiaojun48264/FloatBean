@@ -43,7 +43,11 @@ pub struct CaptureBackendStatus {
 impl CaptureBackendStatus {
     pub const fn memory() -> Self {
         Self {
-            platform: if cfg!(windows) { CapturePlatform::Windows } else { CapturePlatform::Other },
+            platform: if cfg!(windows) {
+                CapturePlatform::Windows
+            } else {
+                CapturePlatform::Other
+            },
             backend: CaptureBackend::Memory,
             adapter: AdapterStatus::Available,
             capabilities: CaptureBackendCapabilities {
@@ -98,7 +102,11 @@ pub const fn selected_capture_backend() -> CaptureBackendStatus {
         index += 1;
     }
     CaptureBackendStatus {
-        platform: if cfg!(windows) { CapturePlatform::Windows } else { CapturePlatform::Other },
+        platform: if cfg!(windows) {
+            CapturePlatform::Windows
+        } else {
+            CapturePlatform::Other
+        },
         backend: CaptureBackend::WindowsDxgi,
         adapter: AdapterStatus::Unavailable,
         capabilities: CaptureBackendCapabilities {
@@ -319,8 +327,14 @@ mod tests {
     #[test]
     fn non_windows_registry_does_not_require_windows_types() {
         if !cfg!(windows) {
-            assert_eq!(capture_backend_candidates()[0].backend, CaptureBackend::Memory);
-            assert_eq!(capture_backend_candidates()[0].platform, CapturePlatform::Other);
+            assert_eq!(
+                capture_backend_candidates()[0].backend,
+                CaptureBackend::Memory
+            );
+            assert_eq!(
+                capture_backend_candidates()[0].platform,
+                CapturePlatform::Other
+            );
         }
     }
 }

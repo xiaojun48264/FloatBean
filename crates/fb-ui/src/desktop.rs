@@ -54,6 +54,12 @@ pub enum OverlayFocus {
     Forget,
 }
 
+#[derive(Debug, Clone)]
+pub struct CaptureFailure {
+    pub action: ShellAction,
+    pub message: String,
+}
+
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
     /// Tray and single-instance identities must agree. A separate host (such
@@ -126,6 +132,10 @@ pub trait DesktopCommandHandler: 'static {
         }
     }
     fn poll(&mut self) -> Option<String>;
+    /// Capture failures require a visible response even when the shell is hidden.
+    fn poll_feedback(&mut self) -> Option<Result<String, CaptureFailure>> {
+        self.poll().map(Ok)
+    }
     /// Dispatch a command from the visible screenshot editor. Runtime handlers can translate
     /// these into `EditorSession` operations. The default keeps older handlers source-compatible.
     fn dispatch_editor(&mut self, _command: EditorCommand) -> DesktopDispatch {
@@ -326,6 +336,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     hidden: std::collections::BTreeMap<DesktopSurface, (fb_core::CaptureId, bool)>,
     locked: bool,
     pending: std::collections::VecDeque<ShellAction>,
+    capture_failure: Option<CaptureFailure>,
     status: String,
     ticks: u64,
     shell: ShellState,
@@ -354,6 +365,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             hidden: Default::default(),
             locked: false,
             pending: std::collections::VecDeque::new(),
+            capture_failure: None,
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
@@ -399,6 +411,15 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         if self.pending.len() >= MAX_PENDING_ACTIONS {
             self.status = "操作繁忙，请稍后再试".to_owned();
+            if matches!(
+                action,
+                ShellAction::CaptureRegion | ShellAction::CaptureTranslation
+            ) {
+                self.report_capture_failure(CaptureFailure {
+                    action,
+                    message: self.status.clone(),
+                });
+            }
             return false;
         }
         self.pending.push_back(action);
@@ -573,6 +594,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 editor.clear();
             }
             self.status.clear();
+            self.capture_failure = None;
             self.selection_pending = false;
             self.panel.clear();
             self.panel.unpin();
@@ -668,6 +690,17 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     pub fn report_shortcut_error(&mut self, error: impl Display) {
         self.status = format!("快捷键不可用，请从托盘执行：{error}");
+    }
+
+    fn report_capture_failure(&mut self, failure: CaptureFailure) {
+        if self.locked {
+            return;
+        }
+        self.apply_status(failure.message.clone());
+        if !self.editor_visible() {
+            self.capture_failure = Some(failure);
+            self.restore();
+        }
     }
 
     fn apply_status(&mut self, status: String) {
@@ -869,6 +902,20 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         changed |= self.drain_sticker_events();
         while let Some(action) = self.pending.pop_front() {
             let dispatch = self.handler.dispatch_with_effect(action);
+            if matches!(
+                action,
+                ShellAction::CaptureRegion | ShellAction::CaptureTranslation
+            ) {
+                if !dispatch.committed {
+                    self.report_capture_failure(CaptureFailure {
+                        action,
+                        message: dispatch.status,
+                    });
+                    changed = true;
+                    continue;
+                }
+                self.capture_failure = None;
+            }
             self.apply_status(dispatch.status);
             if dispatch.committed && action == ShellAction::TranslateSelection {
                 self.panel.clear();
@@ -880,8 +927,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
             changed = true;
         }
-        while let Some(status) = self.handler.poll() {
-            self.apply_status(status);
+        while let Some(feedback) = self.handler.poll_feedback() {
+            match feedback {
+                Ok(status) => self.apply_status(status),
+                Err(failure) => self.report_capture_failure(failure),
+            }
             changed = true;
         }
         if let Some(view) = self.handler.take_monitor() {
@@ -1029,6 +1079,44 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
     _: &mut Cx<DesktopAppState<H>>,
 ) -> El {
+    if !state.locked
+        && let Some(failure) = &state.capture_failure
+    {
+        use rune::{Color, el, row};
+        let action = failure.action;
+        let button = |key: &'static str, label: &'static str, color| {
+            el().key(key)
+                .size(124., 38.)
+                .radius(10.)
+                .center()
+                .hit()
+                .fill(Color::srgb(color))
+                .hover_fill(Color::srgb(0x40605a))
+                .child(text(label))
+        };
+        return col()
+            .w_full()
+            .h_full()
+            .padding(24.)
+            .gap(18.)
+            .child(text("截图失败").key("capture-error-title"))
+            .child(text(&failure.message).wrap().w_full().key("capture-error"))
+            .child(
+                row()
+                    .gap(12.)
+                    .child(button("capture-retry", "重新取景", 0x17664f).on_press(
+                        move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                            s.enqueue(action);
+                            tx.request_poll();
+                        },
+                    ))
+                    .child(button("capture-dismiss", "返回", 0x303034).on_press(
+                        |s: &mut DesktopAppState<H>, _: &mut Tx| {
+                            s.capture_failure = None;
+                        },
+                    )),
+            );
+    }
     if state.preferences.open && !state.locked {
         return crate::preferences::view(state);
     }
@@ -1161,6 +1249,12 @@ pub(crate) fn desktop_on_key<H: DesktopCommandHandler>(
     if event.key != Key::Escape {
         return false;
     }
+    if state.capture_failure.take().is_some() {
+        if !state.preferences.open && !state.panel.open {
+            state.hide();
+        }
+        return true;
+    }
     if state.preferences.open {
         if !state.preferences.back() {
             state.close_preferences();
@@ -1209,8 +1303,11 @@ fn brand_tray_icon() -> TrayIcon {
         })
         .reduce(TrayIcon::with_representation)
         .unwrap_or_else(|| {
-            TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean-white.png"), 32)
-                .expect("invalid bundled FloatBean icon")
+            TrayIcon::from_png_resized(
+                include_bytes!("../../../assets/brand/FloatBean-white.png"),
+                32,
+            )
+            .expect("invalid bundled FloatBean icon")
         })
 }
 
@@ -1912,12 +2009,61 @@ mod tests {
     }
 
     #[test]
+    fn island_capture_failure_opens_hidden_shell_and_retry_preserves_action() {
+        for extract in [false, true] {
+            let mut s = DesktopAppState::new(FakeHandler::default());
+            let (_, handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+            let mut surface =
+                RuneIslandSurface::new(handle, IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)));
+            surface.show();
+            s.attach_island(surface);
+            s.hide();
+            s.monitor_event(
+                1,
+                crate::MonitorAction::Capture(extract),
+                std::time::Instant::now(),
+                &mut Tx::default(),
+            );
+            s.drain_commands();
+            let action = if extract {
+                ShellAction::CaptureTranslation
+            } else {
+                ShellAction::CaptureRegion
+            };
+            assert_eq!(s.handler.actions, [action]);
+            s.report_capture_failure(CaptureFailure {
+                action,
+                message: "截图超时".into(),
+            });
+            assert!(s.is_visible());
+            let mut rt = rune::Runtime::new(
+                s,
+                desktop_view::<FakeHandler>,
+                (480., 320.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let (x, y) = rt.find("capture-retry").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            rt.state.drain_commands();
+            assert_eq!(rt.state.handler.actions, [action, action]);
+            assert!(rt.state.capture_failure.is_none());
+        }
+    }
+
+    #[test]
     fn shell_applies_backpressure_to_pending_commands() {
         let mut state = DesktopAppState::new(FakeHandler::default());
         assert!(state.enqueue(ShellAction::ToggleIsland));
         assert!(state.enqueue(ShellAction::CaptureRegion));
         assert!(!state.enqueue(ShellAction::CaptureTranslation));
         assert_eq!(state.status(), "操作繁忙，请稍后再试");
+        assert!(state.capture_failure.is_some());
+        state.session_changed(false);
+        assert!(state.capture_failure.is_none());
+        assert!(!state.is_visible());
     }
 
     #[test]
