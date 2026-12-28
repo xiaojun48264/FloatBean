@@ -33,6 +33,13 @@ foreach ($line in $manifestRows) {
 }
 $notice = Join-Path (Split-Path -Parent $Manifest) 'NOTICE.md'
 if (!(Test-Path -LiteralPath $notice -PathType Leaf)) { throw 'Missing Marian NOTICE.md' }
+if ($ResourceRoot) {
+    foreach ($license in 'Apache-2.0.txt', 'CC-BY-4.0.txt') {
+        if (!(Test-Path -LiteralPath (Join-Path $ResourceRoot $license) -PathType Leaf)) {
+            throw "Missing Marian license text $license"
+        }
+    }
+}
 $cases = @(Import-Csv -LiteralPath $Corpus -Delimiter "`t" -Header category,en,zh,key)
 if ($cases.Count -ne 100) {throw 'Expected 100 fixed cases'}
 foreach ($category in 'normal','error','negation','number','identifier') {
