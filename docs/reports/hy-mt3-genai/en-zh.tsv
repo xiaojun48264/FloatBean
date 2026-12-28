@@ -1,0 +1,101 @@
+id	category	critical	source	reference	prediction	exact	ms
+1	normal	true	Drag the handle to resize the selection.	拖动控点调整选区大小。	拖动手柄来调整选中区域的大小。	false	536
+2	normal	true	Open the folder after saving.	保存后打开文件夹。	保存后打开文件夹。	true	445
+3	normal	true	The meeting starts after lunch.	会议在午饭后开始。	会议在午饭后开始。	true	499
+4	normal	true	Please review the latest changes.	请检查最新改动。	请查阅最新的更改。	false	442
+5	normal	false	Keep the original image.	保留原图。	保留原始图片。	false	390
+6	normal	false	Choose a different drive.	选择其他驱动器。	选择其他驱动器。	true	405
+7	normal	false	Restart the app to apply changes.	重启应用以应用更改。	重启应用程序以应用更改。	false	499
+8	normal	false	Where is the nearest station?	最近的车站在哪里？	最近的车站在哪里？	true	402
+9	normal	false	This shortcut opens the editor.	此快捷键打开编辑器。	此快捷键打开编辑器。	true	445
+10	normal	false	We received your feedback.	我们收到了你的反馈。	我们已收到您的反馈。	false	497
+11	normal	false	Switch to the previous tab.	切换到上一个标签页。	切换到上一个标签页。	true	390
+12	normal	false	The train arrives at noon.	列车在中午到站。	列车于中午抵达。	false	430
+13	normal	false	Pin the result above the window.	将结果钉在窗口上方。	将上方结果固定在窗口上方。	false	538
+14	normal	false	The backup is ready.	备份已就绪。	备份已完成。	false	355
+15	normal	false	Please send the revised draft.	请发送修订稿。	请发送修订后的草稿。	false	464
+16	normal	false	Select the correct network adapter.	选择正确的网络适配器。	选择正确的网络适配器。	true	430
+17	normal	false	The update is ready to install.	更新已准备好安装。	更新已准备好安装。	true	430
+18	normal	false	Move the window to the left.	将窗口移到左侧。	将窗口向左移动。	false	375
+19	normal	false	Show the most recent sample.	显示最近一次采样。	显示最近的样本。	false	394
+20	normal	false	The report is available offline.	报告可离线查看。	该报告可离线使用。	false	480
+21	error	true	The request timed out. Please try again later.	请求超时，请稍后重试。	请求超时。请稍后再试。	false	585
+22	error	true	The certificate has expired.	证书已过期。	该证书已过期。	false	418
+23	error	true	Failed to restore the previous session.	无法恢复上次会话。	无法恢复之前的会话。	false	459
+24	error	true	The output directory is read-only.	输出目录只读。	输出目录为只读。	false	444
+25	error	false	The server rejected the connection.	服务器拒绝了连接。	服务器拒绝了连接。	true	388
+26	error	false	The file is already in use.	文件正在使用中。	该文件已被占用。	false	450
+27	error	false	Unable to load the language pack.	无法加载语言包。	无法加载语言包。	true	477
+28	error	false	The image format is invalid.	图像格式无效。	图像格式无效。	true	404
+29	error	false	The display was disconnected.	显示器已断开连接。	显示屏已断开连接。	false	439
+30	error	false	Insufficient space on the target drive.	目标驱动器空间不足。	目标驱动器空间不足。	true	421
+31	error	false	The password is incorrect.	密码错误。	密码错误。	true	364
+32	error	false	The printer is out of paper.	打印机缺纸。	打印机纸张用完了。	false	430
+33	error	false	Unable to access the clipboard.	无法访问剪贴板。	无法访问剪贴板。	true	479
+34	error	false	This device is unavailable.	此设备不可用。	该设备不可用。	false	397
+35	error	false	An error occurred while saving.	保存时出错。	保存过程中发生错误。	false	457
+36	error	false	The selected area is empty.	选区为空。	所选区域为空。	false	383
+37	error	false	This version is no longer supported.	此版本已停止支持。	此版本已不再受支持。	false	513
+38	error	false	The archive is damaged.	压缩包已损坏。	档案损坏。	false	363
+39	error	false	The process ended unexpectedly.	进程意外结束。	该过程意外结束。	false	408
+40	error	false	The address is invalid.	地址无效。	地址无效。	true	362
+41	negation	true	Do not share your password.	请勿分享密码。	请勿分享您的密码。	false	445
+42	negation	true	Do not overwrite the original file.	请勿覆盖原文件。	请勿覆盖原始文件。	false	456
+43	negation	true	No data was uploaded.	未上传任何数据。	未上传任何数据。	true	430
+44	negation	true	This action cannot be undone.	此操作无法撤销。	此操作不可撤销。	false	443
+45	negation	false	The changes have not been saved.	更改尚未保存。	更改尚未保存。	true	425
+46	negation	false	Do not unplug the device.	请勿拔出设备。	请勿拔掉设备插头。	false	494
+47	negation	false	The user did not grant access.	用户未授予访问权限。	用户未授予访问权限。	true	481
+48	negation	false	Do not close this window yet.	请暂时不要关闭此窗口。	请勿关闭此窗口。	false	454
+49	negation	false	The task has not started.	任务尚未开始。	任务尚未开始。	true	414
+50	negation	false	No text was detected.	未检测到文字。	未检测到文本。	false	398
+51	negation	false	Do not include hidden files.	请勿包含隐藏文件。	不包含隐藏文件。	false	410
+52	negation	false	This link is not public.	此链接不公开。	此链接非公开。	false	433
+53	negation	false	There are no pending updates.	没有待处理的更新。	暂无待更新内容。	false	447
+54	negation	false	Do not delete the backup.	请勿删除备份。	请勿删除备份。	true	410
+55	negation	false	The result is not final.	结果尚未确定。	结果尚未最终确定。	false	441
+56	negation	false	Never store passwords in logs.	切勿在日志中保存密码。	切勿将密码存储在日志中。	false	512
+57	negation	false	Do not restart during installation.	安装期间请勿重启。	安装过程中请勿重启。	false	429
+58	negation	false	The account is not locked.	账户未锁定。	该账号未被锁定。	false	441
+59	negation	false	The service is not running.	服务未运行。	该服务未运行。	false	421
+60	negation	false	Do not send the screenshot.	请勿发送截图。	不要发送截图。	false	398
+61	number	true	Retry in 30 seconds.	请在 30 秒后重试。	30秒后重试。	false	416
+62	number	true	Only 3 of 12 files were copied.	只复制了 12 个文件中的 3 个。	仅复制了 12 个文件中的 3 个。	false	793
+63	number	true	The battery is at 15%.	电池电量为 15%。	电池电量还剩15%。	false	445
+64	number	true	The maximum size is 64 MiB.	大小上限为 64 MiB。	最大大小为 64 MiB。	false	518
+65	number	false	Version 2.4.1 is available.	版本 2.4.1 已可用。	版本 2.4.1 已上线。	false	680
+66	number	false	The meeting starts at 09:45.	会议于 09:45 开始。	会议于 09:45 开始。	true	611
+67	number	false	The response took 250 ms.	响应耗时 250 ms。	响应耗时 250 毫秒。	false	492
+68	number	false	The price is 19.99 USD.	价格为 19.99 USD。	价格为 19.99 美元。	false	585
+69	number	false	Keep the last 60 samples.	保留最近 60 个样本。	保留最后 60 个样本。	false	561
+70	number	false	The temperature dropped by 4 degrees.	温度下降了 4 度。	温度下降了 4 度。	true	537
+71	number	false	Page 7 is blank.	第 7 页为空白。	第7页为空。	false	429
+72	number	false	The code expires in 5 minutes.	验证码将在 5 分钟后过期。	该代码将在5分钟内过期。	false	515
+73	number	false	The speed reached 8.5 MB/s.	速度达到 8.5 MB/s。	速度达到 8.5 MB/s。	true	606
+74	number	false	There are 42 unread messages.	有 42 条未读消息。	共有 42 条未读消息。	false	597
+75	number	false	The limit is 500 requests per hour.	每小时最多 500 次请求。	每小时请求限额为 500 次。	false	590
+76	number	false	The file contains 128 lines.	文件包含 128 行。	该文件包含 128 行。	false	547
+77	number	false	The screen is scaled to 150%.	屏幕缩放比例为 150%。	屏幕缩放至 150%。	false	502
+78	number	false	The package weighs 2.5 kg.	包裹重 2.5 kg。	该包裹重 2.5 公斤。	false	663
+79	number	false	The test failed on line 87.	测试在第 87 行失败。	第87行测试失败。	false	479
+80	number	false	Set the offset to -12 pixels.	将偏移量设为 -12 像素。	将偏移量设置为 -12像素。	false	556
+81	identifier	true	Set retry_count to zero.	将 retry_count 设为零。	将 retry_count 设置为零。	false	486
+82	identifier	true	The value of userId is missing.	缺少 userId 的值。	用户ID的值缺失。	false	448
+83	identifier	true	Call close_session() before exit.	退出前调用 close_session()。	在退出前调用 close_session()。	false	548
+84	identifier	true	The API returned HTTP 403.	API 返回了 HTTP 403。	该 API 返回了 HTTP 403。	false	589
+85	identifier	false	Check the PATH variable.	检查 PATH 变量。	检查 PATH 变量。	true	421
+86	identifier	false	The config.json file is empty.	config.json 文件为空。	config.json 文件为空。	true	493
+87	identifier	false	Run cargo test again.	再次运行 cargo test。	再次运行货物测试。	false	410
+88	identifier	false	The request_id must be unique.	request_id 必须唯一。	请求 ID 必须唯一。	false	475
+89	identifier	false	Enable DEBUG_MODE for this session.	为本次会话启用 DEBUG_MODE。	为本次会话启用 DEBUG_MODE。	true	495
+90	identifier	false	The build failed in main.rs.	构建在 main.rs 中失败。	构建在 main.rs 中失败。	true	539
+91	identifier	false	The src directory is missing.	缺少 src 目录。	src 目录缺失。	false	434
+92	identifier	false	Set timeout_ms to 3000.	将 timeout_ms 设为 3000。	将 timeout_ms 设置为 3000。	false	575
+93	identifier	false	The token is stored in API_KEY.	令牌存储在 API_KEY 中。	该令牌存储在 API_KEY 中。	false	542
+94	identifier	false	The loadImage function is undefined.	loadImage 函数未定义。	loadImage函数未定义。	false	482
+95	identifier	false	Read the README.md file first.	请先阅读 README.md 文件。	请先阅读 README.md 文件。	true	542
+96	identifier	false	The result is null.	结果为 null。	结果为空。	false	347
+97	identifier	false	The server uses UTF-8 by default.	服务器默认使用 UTF-8。	服务器默认使用 UTF-8。	true	526
+98	identifier	false	The log level is WARN.	日志级别为 WARN。	日志级别为 WARN。	true	414
+99	identifier	false	Pass --offline to disable downloads.	传入 --offline 以禁用下载。	Pass --offline 以禁用下载。	false	563
+100	identifier	false	The primary key is order_id.	主键为 order_id。	主键为 order_id。	true	431

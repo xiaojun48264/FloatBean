@@ -1,6 +1,6 @@
 # 离线翻译候选模型评估
 
-本报告记录在现有 Marian 引擎质量门之前进行的候选模型检查。评估没有修改生产代码、发布门槛或固定语料，也没有提交模型权重、缓存或评测预测。
+本报告记录在现有 Marian 引擎质量门之前进行的候选模型检查。评估没有修改生产代码、发布门槛或固定语料，也没有提交模型权重或缓存。Hy-MT3 的独立 ORT CPU 预测作为审查证据归档在 [`hy-mt3-genai`](hy-mt3-genai/) 目录，未被生产服务读取。
 
 ## 判定标准
 
@@ -37,21 +37,60 @@
 
 ## Hy-MT3-1.8B
 
-官方仓库 `tencent/Hy-MT3-1.8B` 的模型卡和 `LICENSE.txt` 声明 Apache-2.0。权重为 3,582,202,056 字节的 `model.safetensors`，模型是 HunYuanDenseV1 decoder-only 架构，使用聊天模板和翻译指令生成结果。它不是现有 Marian 编码器、解码器和 SentencePiece 词表接口的替代品。
+官方仓库 `tencent/Hy-MT3-1.8B` 的模型卡和 `LICENSE.txt` 声明 Apache-2.0。固定 revision `3e6f986e50bc409f31168973183bf653b236174d` 的 `model.safetensors` 为 3,582,202,056 字节，SHA-256 为 `60f9eeed302c887606f4fee9e96a3113b751123a5132651fdcfd39f2a82bf9f6`。模型是 HunYuanDenseV1 decoder-only 架构，使用聊天模板和翻译指令生成结果。它不是现有 Marian 编码器、解码器和 SentencePiece 词表接口的替代品。
 
-已检查的可信 ONNX 产物是 `konstbet/Hy-MT3-1.8B-ONNX`，revision `bbd5b9b1774028a4da4a780fffc3826b069f8227`。该仓库继承 Apache-2.0，提供 1,074,841,600 字节的 `model_q4f16.onnx_data`。模型卡说明它由 ONNX Runtime GenAI 0.17.1 的 `webgpu` builder 生成，并依赖 `GroupQueryAttention`、`MatMulNBits`、`GatherBlockQuantized` 等融合算子。现有项目锁定 Windows x64 ONNX Runtime 1.24.2 CPU Marian 引擎，不能直接加载该图。官方 3.58 GB 权重和当前工作区均未下载或提交，因而本轮没有伪造 20 条关键项分数。该候选应保留为后续独立 decoder-only/GenAI 研究，不应接入当前生产路径。
+已检查的可信 ONNX 产物是 `konstbet/Hy-MT3-1.8B-ONNX`，revision `bbd5b9b1774028a4da4a780fffc3826b069f8227`。该仓库继承 Apache-2.0，`model_q4f16.onnx_data` 为 1,074,841,600 字节，SHA-256 为 `0d8ad84eb99cb277de265b90e0a575c5fddb34b81ab6988826b61cd56115b126`。模型卡说明它由 ONNX Runtime GenAI 0.17.1 的 `webgpu` builder 生成，并依赖 `GroupQueryAttention`、`MatMulNBits`、`GatherBlockQuantized` 等融合算子。它没有 `genai_config.json`，不能直接用 ORT GenAI Python API 打开，且没有按当前项目 CPU 运行库完成集成。
+
+### 官方 ORT GenAI CPU 转换和复测
+
+为验证它是否只是接口不兼容，使用 ONNX Runtime GenAI 0.20.0 builder 从官方权重生成了独立的 CPU INT4 包。命令如下，`hf_token=false` 只关闭登录令牌发送，不改变模型文件。
+
+```powershell
+python -m onnxruntime_genai.models.builder `
+  -m tencent/Hy-MT3-1.8B `
+  -o artifacts/hy-mt3-genai-cpu-int4-v3 `
+  -p int4 -e cpu --extra_options hf_token=false
+```
+
+生成目录包含 `genai_config.json`、`model.onnx` 和外部权重、`tokenizer.json` 及聊天模板。CPU `og.Model(...)` 加载成功，加载时间约 2.2 秒。关键产物如下，文件保留在本地评估目录，没有提交到 Git。
+
+| 文件 | 大小 | SHA-256 |
+| --- | ---: | --- |
+| `genai_config.json` | 1,717 | `56169c24a1f6e60cb30202a25f42a8c32a086b837ee4dc5cd4040c6490250c19` |
+| `model.onnx` | 356,916 | `deda3ab5a61ea84599423c0e276c911a6c7e71684bdd36a8ea6207e4ab406efe` |
+| `model.onnx.data` | 1,254,119,936 | `cb51aa6ca17315fb0ab9a3ed1c41f79d9e2ec8207d6eb22d40505eb831a3c321` |
+
+推理使用模型官方聊天模板和贪心解码，提示词只要求输出翻译结果。结果直接与固定语料参考列逐字比较，没有同义词、标点、空格或答案替换。独立 100 条双向结果如下。
+
+| 方向 | 完全匹配 | 关键匹配 | 平均推理 | P95 | 判定 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 英译中 | 31/100 | 3/20 | 472 ms | 597 ms | 未通过 |
+| 中译英 | 35/100 | 5/20 | 478 ms | 601 ms | 未通过 |
+
+失败集中在固定产品术语和格式保真，例如英译中把 `userId` 改成“用户ID”、把 `64 MiB` 改写成中文单位，中译英会增加或删减冠词并改写 `close_session()` 周围的句式。模型虽然完成了 ONNX/CPU 运行时验证，但质量远低于 95/100 与 20/20，不能接入生产翻译服务。
+
+## 其他 Apache-2.0 候选筛查
+
+| 候选 | 许可或限制 | 结果 |
+| --- | --- | --- |
+| `DALabCommunity/Haidass-Translate2.0-143M` revision `1bc13116b370051b321bb1e51874ff9bdd078a77` | Apache-2.0，decoder-only，约 588 MB | 英译中 5/100、0/20；中译英 26/100、3/20。未通过。 |
+| `DDDSSS/translation_en-zh` revision `ac57c7bf380872c581fdbebcae5b5f3fc5eeb612` | Apache-2.0，仅英译中 | 英译中 8/100、1/20。未通过，且没有对应中译英模型。 |
+| `google/madlad400-3b-mt` revision `fa184c675da0b5c9e1c8694fccd4e12e2d422094` | Apache-2.0，提供 Q4 GGUF | ORT GenAI 0.20.0 builder 明确返回 `NotImplementedError: model is not currently supported`，因此无法形成本项目要求的 ONNX/CPU 包。 |
+
+上述候选没有一个同时满足双向 95/100 和 20/20。`rikai-translate/Rikai-Chinese-English-Translation-0.5B` 虽有 Apache-2.0 文件，但模型本身受 rikai Community License 约束，商业使用存在收入门槛，排除在发布候选之外。
 
 ## 结论
 
-Neurora 两个方向都未达到 95% 整体和 20/20 关键项，且仅完成英译中手工 ONNX 转换验证。Hy-MT3-1.8B 虽有 Apache-2.0 权重和第三方 ONNX 产物，但架构、运行时和资源规模均与当前独立 Marian 引擎不兼容。本次评估不改变翻译质量门，也不恢复划词、结果卡或托盘翻译入口。下一步需要在不改变门槛的前提下，准备新的盲测语料，分别完成候选模型的双向质量、技术标识符保真、许可、转换、断网和冷启动验证。
+Neurora、Haidass、DDDSSS 和 Hy-MT3 两个方向都未达到 95% 整体和 20/20 关键项。Hy-MT3 已完成独立 ORT GenAI INT4 CPU 转换和可加载性验证，但质量仍严重不达标。MADLAD-400 的 ORT CPU builder 不支持，不能把 GGUF 文件误称为已集成的 ONNX 服务。本次评估不改变翻译质量门，也不恢复划词、结果卡或托盘翻译入口。R3/R4 实机验收继续冻结，直到出现双向均通过的模型并完成许可、断网、冷启动和桌面端到端复核。
 
 ## 复现记录
 
-实验脚本和下载缓存位于临时目录 `tmp/neurora`，未纳入 Git。核心步骤如下，命令只用于评估，不会修改发布资源。
+实验脚本和下载缓存位于临时目录和被忽略的 `artifacts/` 目录，未纳入 Git。核心步骤如下，命令只用于评估，不会修改发布资源。
 
 ```powershell
 py -3.14 -m venv tmp\neurora-venv
 tmp\neurora-venv\Scripts\pip.exe install torch transformers sentencepiece safetensors onnx onnxruntime
 tmp\neurora-venv\Scripts\python.exe tmp\eval_neurora.py
 tmp\neurora-venv\Scripts\python.exe tmp\manual_export.py
+python -m onnxruntime_genai.models.builder -m tencent/Hy-MT3-1.8B -o artifacts/hy-mt3-genai-cpu-int4-v3 -p int4 -e cpu --extra_options hf_token=false
 ```

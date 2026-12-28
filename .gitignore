@@ -7,5 +7,6 @@ docs/**/*.mp4
 /target/
 /engines/marian/target/
 /artifacts/
+/cache_dir/
 /docs/architecture/verification/target/
 metadata-first.txt
