@@ -6,12 +6,13 @@
 - execution provider: `cpu`
 - precision: `int4`
 - decode: greedy (`do_sample=false`)
+- prompts: official model-card English prompt for en-zh and Chinese prompt for zh-en
 - corpus: `crates/fb-language/evaluation/parallel.tsv`
 - comparison: ordinal exact match, no normalization
 
 | direction | exact | critical exact | p95 ms |
 | --- | ---: | ---: | ---: |
 | en-zh | 31/100 | 3/20 | 597 |
-| zh-en | 35/100 | 5/20 | 601 |
+| zh-en | 47/100 | 9/20 | 553 |
 
-The two TSV files preserve the generated prediction, reference, exact flag and per-row latency. They are evidence only and are not production model resources.
+`zh-en.tsv` is the official Chinese-prompt run. `zh-en-english-prompt.tsv` is retained to show the prompt sensitivity run (35/100, 5/20, P95 601 ms). The TSV files preserve the generated prediction, reference, exact flag and per-row latency. They are evidence only and are not production model resources.
