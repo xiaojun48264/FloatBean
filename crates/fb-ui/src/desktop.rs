@@ -1579,6 +1579,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                     if let Some(token) = token {
                         activate.activate(token);
                         state.mark_visible();
+                        state.shell.open_editor();
                     } else {
                         state.restore();
                     }
