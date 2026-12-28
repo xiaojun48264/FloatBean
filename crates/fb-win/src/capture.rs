@@ -50,6 +50,27 @@ impl Default for WindowsCapture {
 }
 
 #[cfg(windows)]
+struct PhysicalCoordinates(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+#[cfg(windows)]
+impl PhysicalCoordinates {
+    fn enter() -> Option<Self> {
+        use windows::Win32::UI::HiDpi::*;
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        (!previous.0.is_null()).then(|| Self(previous))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PhysicalCoordinates {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+        }
+    }
+}
+#[cfg(windows)]
 mod native {
     use super::{CaptureCapability, CaptureInitError};
     use fb_core::{CaptureId, MonoTime};
@@ -106,14 +127,22 @@ mod native {
     #[derive(Debug)]
     pub struct DxgiFrameSource {
         outputs: BTreeMap<u64, OutputCapture>,
+        factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+        attached: usize,
         trigger: Option<(CaptureId, i64)>,
     }
 
     impl DxgiFrameSource {
         pub fn validate_topology(&self) -> Result<(), CaptureError> {
+            let _dpi =
+                super::PhysicalCoordinates::enter().ok_or(CaptureError::CaptureUnavailable)?;
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
             let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
-            if usize::try_from(count).ok() != Some(self.outputs.len()) {
+            // An attached screen may have no D3D device. It still counts towards
+            // SM_CMONITORS, but must never be used as a capture target.
+            if !unsafe { self.factory.IsCurrent() }.as_bool()
+                || usize::try_from(count).ok() != Some(self.attached)
+            {
                 return Err(CaptureError::TopologyChanged);
             }
             for output in self.outputs.values() {
@@ -123,10 +152,13 @@ mod native {
         }
 
         pub fn discover() -> Result<Self, CaptureInitError> {
+            let _dpi =
+                super::PhysicalCoordinates::enter().ok_or(CaptureInitError::DeviceUnavailable)?;
             let factory =
                 unsafe { CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory1>() }
                     .map_err(|_| CaptureInitError::DeviceUnavailable)?;
             let mut outputs = BTreeMap::new();
+            let mut attached = std::collections::BTreeSet::new();
             let mut access_denied = false;
             let mut adapter_index = 0;
             loop {
@@ -143,6 +175,7 @@ mod native {
                     let desc =
                         unsafe { output.GetDesc() }.map_err(|_| CaptureInitError::NoOutputs)?;
                     if desc.AttachedToDesktop.as_bool() {
+                        attached.insert(desc.Monitor.0 as usize);
                         let output1: IDXGIOutput1 = match output.cast() {
                             Ok(output1) => output1,
                             Err(_) => {
@@ -209,6 +242,8 @@ mod native {
             }
             Ok(Self {
                 outputs,
+                factory,
+                attached: attached.len(),
                 trigger: None,
             })
         }
@@ -280,7 +315,7 @@ mod native {
     }
 
     #[test]
-    fn frame_metadata_rejects_mouse_protected_and_prehide_frames() {
+    fn frame_metadata_rejects_mouse_and_prehide_but_keeps_masked_frames() {
         use fb_image::FrameRejection;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let check = |info: &DXGI_OUTDUPL_FRAME_INFO| {
@@ -302,6 +337,48 @@ mod native {
         assert_eq!(check(&info), Ok((MonoTime::from_millis(55), false)));
     }
 
+    #[test]
+    fn denied_access_never_qualifies_as_a_masked_texture() {
+        assert_eq!(
+            classify_init(E_ACCESSDENIED),
+            CaptureInitError::AccessDenied
+        );
+        assert_eq!(
+            classify_capture(E_ACCESSDENIED),
+            CaptureError::FrameRejected(fb_image::FrameRejection::ProtectedContent)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires interactive Windows desktop; injects stale monitor count only"]
+    fn live_topology_invalidation_and_rediscovery() {
+        let mut source = DxgiFrameSource::discover().unwrap();
+        source.validate_topology().unwrap();
+        source.attached += 1;
+        assert_eq!(
+            source.validate_topology(),
+            Err(CaptureError::TopologyChanged)
+        );
+        let mut fresh = DxgiFrameSource::discover().unwrap();
+        fresh.validate_topology().unwrap();
+        let display = fresh.topology(2).outputs[0];
+        let id = CaptureId::new(2);
+        fresh.prepare(id).unwrap();
+        let frame = fresh
+            .acquire(
+                id,
+                PhysicalTarget {
+                    output: display.id,
+                    rect_px: fb_core::RectPx::new(display.bounds_px.x, display.bounds_px.y, 32, 32),
+                    rotation: display.rotation,
+                },
+                MonoTime::from_millis(0),
+                2,
+            )
+            .unwrap();
+        assert_eq!(frame.topology_generation, 2);
+    }
+
     impl FrameSource for DxgiFrameSource {
         fn prepare(&mut self, capture: CaptureId) -> Result<(), CaptureError> {
             let mut origin = 0;
@@ -317,6 +394,8 @@ mod native {
             started_at: MonoTime,
             topology_generation: u64,
         ) -> Result<DesktopFrame, CaptureError> {
+            let _dpi =
+                super::PhysicalCoordinates::enter().ok_or(CaptureError::CaptureUnavailable)?;
             let (_, trigger) = self
                 .trigger
                 .take()
@@ -339,18 +418,48 @@ mod native {
             output.validate()?;
             let duplication = unsafe { output.output.DuplicateOutput(&output.device) }
                 .map_err(|e| classify_capture(e.code()))?;
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource: Option<IDXGIResource> = None;
-            let acquire = unsafe { duplication.AcquireNextFrame(1_000, &mut info, &mut resource) };
-            if let Err(error) = acquire {
-                return Err(classify_capture(error.code()));
-            }
-            let result = (|| {
-                if !crate::interactive_session() {
-                    return Err(CaptureError::Cancelled);
+            // The first notification often contains only cursor metadata. Keep the
+            // same duplication alive until a new desktop presentation arrives.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let (resource, captured_at, protected_content) = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(CaptureError::TimedOut);
                 }
-                let (captured_at, protected_content) =
-                    frame_time(&info, trigger, frequency, started_at)?;
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource: Option<IDXGIResource> = None;
+                unsafe {
+                    duplication.AcquireNextFrame(
+                        remaining.as_millis().max(1) as u32,
+                        &mut info,
+                        &mut resource,
+                    )
+                }
+                .map_err(|e| classify_capture(e.code()))?;
+                let timing = if crate::interactive_session() {
+                    frame_time(&info, trigger, frequency, started_at)
+                } else {
+                    Err(CaptureError::Cancelled)
+                };
+                match timing {
+                    Ok((at, masked)) => break (resource, at, masked),
+                    Err(error) => {
+                        unsafe { duplication.ReleaseFrame() }
+                            .map_err(|e| classify_capture(e.code()))?;
+                        if !matches!(
+                            error,
+                            CaptureError::FrameRejected(
+                                fb_image::FrameRejection::CursorOnly
+                                    | fb_image::FrameRejection::Stale
+                            )
+                        ) {
+                            return Err(error);
+                        }
+                        output.validate()?;
+                    }
+                }
+            };
+            let result = (|| {
                 output.validate()?;
                 let resource = resource.ok_or(CaptureError::CaptureUnavailable)?;
                 let source: ID3D11Texture2D = resource
@@ -612,6 +721,8 @@ impl WindowsCapture {
             Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
             UI::WindowsAndMessaging::GetCursorPos,
         };
+        let _dpi =
+            PhysicalCoordinates::enter().ok_or(fb_image::CaptureError::CaptureUnavailable)?;
         let mut point = POINT::default();
         unsafe { GetCursorPos(&mut point) }
             .map_err(|_| fb_image::CaptureError::DisplayUnavailable)?;
