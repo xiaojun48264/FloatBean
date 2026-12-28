@@ -21,5 +21,16 @@ fn entries()->Result<BTreeMap<String,Entry>,ResourceError>{let mut out=BTreeMap:
 pub fn verify_package(root:&Path)->Result<(),ResourceError>{for (name,e) in entries()? {let p=root.join(&name);let m=fs::metadata(&p).map_err(|_|ResourceError::Missing(name.clone()))?;if m.len()!=e.size{return Err(ResourceError::Size(name))}let b=fs::read(&p).map_err(|_|ResourceError::Missing(name.clone()))?;if hex(&sha256(&b))!=e.digest{return Err(ResourceError::Digest(name))}}Ok(())}
 
 pub struct HyMt3 { root: PathBuf }
-impl HyMt3 { pub fn open()->Result<Self,ResourceError>{let exe=std::env::current_exe().map_err(|_|ResourceError::Missing("current_exe".into()))?;Self::open_at(exe.parent().unwrap_or(Path::new(".")).join("language/hy-mt3"))} pub fn open_at(root:impl Into<PathBuf>)->Result<Self,ResourceError>{let root=root.into();verify_package(&root)?;if !root.join("onnxruntime-genai.dll").exists(){return Err(ResourceError::RuntimeMissing)}Ok(Self{root})} pub fn root(&self)->&Path{&self.root} }
+/// Dynamically resolved ORT GenAI entry points. Keeping this table explicit avoids linking
+/// the optional runtime into the language worker and permits an offline resource audit.
+#[derive(Debug, Clone, Copy)] pub struct GenAiApi { pub create_config: usize, pub create_model: usize, pub create_tokenizer: usize, pub create_params: usize, pub create_generator: usize }
+impl GenAiApi {
+    pub fn load(root:&Path)->Result<Self,ResourceError>{
+        let path=root.join("onnxruntime-genai.dll");
+        #[cfg(windows)] { use std::os::windows::ffi::OsStrExt; let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect(); unsafe { let h=LoadLibraryW(wide.as_ptr()); if h.is_null(){return Err(ResourceError::RuntimeMissing)} let get=|n:&[u8]| GetProcAddress(h,n.as_ptr() as _).map(|p|p as usize).ok_or_else(||ResourceError::RuntimeMissing); return Ok(Self{create_config:get(b"OgaCreateConfig\0")?,create_model:get(b"OgaCreateModel\0")?,create_tokenizer:get(b"OgaCreateTokenizer\0")?,create_params:get(b"OgaCreateGeneratorParams\0")?,create_generator:get(b"OgaCreateGenerator\0")?}) } }
+        #[cfg(not(windows))] { let _=path; Err(ResourceError::RuntimeMissing) }
+    }
+}
+#[cfg(windows)] extern "system" { fn LoadLibraryW(name:*const u16)->*mut std::ffi::c_void; fn GetProcAddress(module:*mut std::ffi::c_void,name:*const i8)->Option<unsafe extern "system" fn()>; }
+impl HyMt3 { pub fn open()->Result<Self,ResourceError>{let exe=std::env::current_exe().map_err(|_|ResourceError::Missing("current_exe".into()))?;Self::open_at(exe.parent().unwrap_or(Path::new(".")).join("language/hy-mt3"))} pub fn open_at(root:impl Into<PathBuf>)->Result<Self,ResourceError>{let root=root.into();verify_package(&root)?;GenAiApi::load(&root)?;Ok(Self{root})} pub fn root(&self)->&Path{&self.root} }
 impl Translator for HyMt3 { fn translate(&mut self, source:Language,target:Language,text:&str)->Result<String,TranslationFailure>{if text.trim().is_empty(){return Err(TranslationFailure::EmptyInput)} if source==target{return Ok(text.into())} if source==Language::Auto || source.opposite()!=Some(target){return Err(TranslationFailure::UnsupportedDirection)} Err(TranslationFailure::Translator)} }
