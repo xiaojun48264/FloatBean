@@ -305,15 +305,15 @@ impl GenAiApi {
                 };
                 macro_rules! f {
                     ($n:literal, $t:ty) => {
-                        std::mem::transmute::<usize, $t>(get(concat!($n, "\\0").as_bytes())?)
+                        std::mem::transmute::<usize, $t>(get(concat!($n, "\0").as_bytes())?)
                     };
                 }
                 return Ok(Self {
-                    create_config: get(b"OgaCreateConfig\\0")?,
-                    create_model: get(b"OgaCreateModel\\0")?,
-                    create_tokenizer: get(b"OgaCreateTokenizer\\0")?,
-                    create_params: get(b"OgaCreateGeneratorParams\\0")?,
-                    create_generator: get(b"OgaCreateGenerator\\0")?,
+                    create_config: get(b"OgaCreateConfig\0")?,
+                    create_model: get(b"OgaCreateModel\0")?,
+                    create_tokenizer: get(b"OgaCreateTokenizer\0")?,
+                    create_params: get(b"OgaCreateGeneratorParams\0")?,
+                    create_generator: get(b"OgaCreateGenerator\0")?,
                     set_search_number: f!("OgaGeneratorParamsSetSearchNumber", SetSearchNumberFn),
                     set_search_bool: f!("OgaGeneratorParamsSetSearchBool", SetSearchBoolFn),
                     create_sequences: f!("OgaCreateSequences", CreateSequencesFn),
