@@ -140,7 +140,100 @@ pub fn verify_package(root: &Path) -> Result<(), ResourceError> {
 
 pub struct HyMt3 {
     root: PathBuf,
+    #[cfg(windows)]
+    api: GenAiApi,
+    #[cfg(windows)]
+    model: *mut OgaModel,
+    #[cfg(windows)]
+    tokenizer: *mut OgaTokenizer,
 }
+
+#[cfg(windows)]
+#[repr(C)]
+struct OgaConfig;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaModel;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaTokenizer;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaSequences;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaGeneratorParams;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaGenerator;
+#[cfg(windows)]
+#[repr(C)]
+struct OgaResult;
+
+#[cfg(windows)]
+type ResultFn = unsafe extern "system" fn(*const OgaResult) -> *const i8;
+#[cfg(windows)]
+type CreateConfigFn = unsafe extern "system" fn(*const i8, *mut *mut OgaConfig) -> *mut OgaResult;
+#[cfg(windows)]
+type CreateModelFn = unsafe extern "system" fn(*const i8, *mut *mut OgaModel) -> *mut OgaResult;
+#[cfg(windows)]
+type CreateTokenizerFn =
+    unsafe extern "system" fn(*const OgaModel, *mut *mut OgaTokenizer) -> *mut OgaResult;
+#[cfg(windows)]
+type CreateParamsFn =
+    unsafe extern "system" fn(*const OgaModel, *mut *mut OgaGeneratorParams) -> *mut OgaResult;
+#[cfg(windows)]
+type SetSearchNumberFn =
+    unsafe extern "system" fn(*mut OgaGeneratorParams, *const i8, f64) -> *mut OgaResult;
+type SetSearchBoolFn =
+    unsafe extern "system" fn(*mut OgaGeneratorParams, *const i8, bool) -> *mut OgaResult;
+type CreateGeneratorFn = unsafe extern "system" fn(
+    *const OgaModel,
+    *const OgaGeneratorParams,
+    *mut *mut OgaGenerator,
+) -> *mut OgaResult;
+#[cfg(windows)]
+type CreateSequencesFn = unsafe extern "system" fn(*mut *mut OgaSequences) -> *mut OgaResult;
+#[cfg(windows)]
+type EncodeFn =
+    unsafe extern "system" fn(*const OgaTokenizer, *const i8, *mut OgaSequences) -> *mut OgaResult;
+#[cfg(windows)]
+type SequenceCountFn = unsafe extern "system" fn(*const OgaSequences, usize) -> usize;
+type SequenceDataFn = unsafe extern "system" fn(*const OgaSequences, usize) -> *const i32;
+type AppendTokensFn =
+    unsafe extern "system" fn(*mut OgaGenerator, *const i32, usize) -> *mut OgaResult;
+#[cfg(windows)]
+type GenerateFn = unsafe extern "system" fn(*mut OgaGenerator) -> *mut OgaResult;
+#[cfg(windows)]
+type IsDoneFn = unsafe extern "system" fn(*mut OgaGenerator) -> bool;
+#[cfg(windows)]
+type SeqCountFn = unsafe extern "system" fn(*const OgaGenerator, usize) -> usize;
+#[cfg(windows)]
+type SeqDataFn = unsafe extern "system" fn(*const OgaGenerator, usize) -> *const i32;
+#[cfg(windows)]
+type DecodeFn = unsafe extern "system" fn(
+    *const OgaTokenizer,
+    *const i32,
+    usize,
+    *mut *const i8,
+) -> *mut OgaResult;
+#[cfg(windows)]
+type DestroyConfigFn = unsafe extern "system" fn(*mut OgaConfig);
+#[cfg(windows)]
+type DestroyModelFn = unsafe extern "system" fn(*mut OgaModel);
+#[cfg(windows)]
+type DestroyTokenizerFn = unsafe extern "system" fn(*mut OgaTokenizer);
+#[cfg(windows)]
+type DestroyParamsFn = unsafe extern "system" fn(*mut OgaGeneratorParams);
+#[cfg(windows)]
+type DestroyGeneratorFn = unsafe extern "system" fn(*mut OgaGenerator);
+#[cfg(windows)]
+type DestroySequencesFn = unsafe extern "system" fn(*mut OgaSequences);
+#[cfg(windows)]
+type DestroyResultFn = unsafe extern "system" fn(*mut OgaResult);
+#[cfg(windows)]
+type DestroyStringFn = unsafe extern "system" fn(*const i8);
+
 /// Dynamically resolved ORT GenAI entry points. Keeping this table explicit avoids linking
 /// the optional runtime into the language worker and permits an offline resource audit.
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +243,48 @@ pub struct GenAiApi {
     pub create_tokenizer: usize,
     pub create_params: usize,
     pub create_generator: usize,
+    #[cfg(windows)]
+    set_search_number: SetSearchNumberFn,
+    #[cfg(windows)]
+    set_search_bool: SetSearchBoolFn,
+    #[cfg(windows)]
+    create_sequences: CreateSequencesFn,
+    #[cfg(windows)]
+    encode: EncodeFn,
+    seqs_count: SequenceCountFn,
+    seqs_data: SequenceDataFn,
+    #[cfg(windows)]
+    append_tokens: AppendTokensFn,
+    #[cfg(windows)]
+    generate: GenerateFn,
+    #[cfg(windows)]
+    is_done: IsDoneFn,
+    #[cfg(windows)]
+    seq_count: SeqCountFn,
+    #[cfg(windows)]
+    seq_data: SeqDataFn,
+    #[cfg(windows)]
+    decode: DecodeFn,
+    #[cfg(windows)]
+    destroy_config: DestroyConfigFn,
+    #[cfg(windows)]
+    destroy_model: DestroyModelFn,
+    #[cfg(windows)]
+    destroy_tokenizer: DestroyTokenizerFn,
+    #[cfg(windows)]
+    destroy_params: DestroyParamsFn,
+    #[cfg(windows)]
+    destroy_generator: DestroyGeneratorFn,
+    #[cfg(windows)]
+    destroy_sequences: DestroySequencesFn,
+    #[cfg(windows)]
+    destroy_result: DestroyResultFn,
+    #[cfg(windows)]
+    destroy_string: DestroyStringFn,
+    #[cfg(windows)]
+    result_error: ResultFn,
+    #[cfg(windows)]
+    _library: *mut std::ffi::c_void,
 }
 impl GenAiApi {
     pub fn load(root: &Path) -> Result<Self, ResourceError> {
@@ -166,14 +301,41 @@ impl GenAiApi {
                 let get = |n: &[u8]| {
                     GetProcAddress(h, n.as_ptr() as _)
                         .map(|p| p as usize)
-                        .ok_or_else(|| ResourceError::RuntimeMissing)
+                        .ok_or(ResourceError::RuntimeMissing)
                 };
+                macro_rules! f {
+                    ($n:literal, $t:ty) => {
+                        std::mem::transmute::<usize, $t>(get(concat!($n, "\\0").as_bytes())?)
+                    };
+                }
                 return Ok(Self {
-                    create_config: get(b"OgaCreateConfig\0")?,
-                    create_model: get(b"OgaCreateModel\0")?,
-                    create_tokenizer: get(b"OgaCreateTokenizer\0")?,
-                    create_params: get(b"OgaCreateGeneratorParams\0")?,
-                    create_generator: get(b"OgaCreateGenerator\0")?,
+                    create_config: get(b"OgaCreateConfig\\0")?,
+                    create_model: get(b"OgaCreateModel\\0")?,
+                    create_tokenizer: get(b"OgaCreateTokenizer\\0")?,
+                    create_params: get(b"OgaCreateGeneratorParams\\0")?,
+                    create_generator: get(b"OgaCreateGenerator\\0")?,
+                    set_search_number: f!("OgaGeneratorParamsSetSearchNumber", SetSearchNumberFn),
+                    set_search_bool: f!("OgaGeneratorParamsSetSearchBool", SetSearchBoolFn),
+                    create_sequences: f!("OgaCreateSequences", CreateSequencesFn),
+                    encode: f!("OgaTokenizerEncode", EncodeFn),
+                    seqs_count: f!("OgaSequencesGetSequenceCount", SequenceCountFn),
+                    seqs_data: f!("OgaSequencesGetSequenceData", SequenceDataFn),
+                    append_tokens: f!("OgaGenerator_AppendTokens", AppendTokensFn),
+                    generate: f!("OgaGenerator_GenerateNextToken", GenerateFn),
+                    is_done: f!("OgaGenerator_IsDone", IsDoneFn),
+                    seq_count: f!("OgaGenerator_GetSequenceCount", SeqCountFn),
+                    seq_data: f!("OgaGenerator_GetSequenceData", SeqDataFn),
+                    decode: f!("OgaTokenizerDecode", DecodeFn),
+                    destroy_config: f!("OgaDestroyConfig", DestroyConfigFn),
+                    destroy_model: f!("OgaDestroyModel", DestroyModelFn),
+                    destroy_tokenizer: f!("OgaDestroyTokenizer", DestroyTokenizerFn),
+                    destroy_params: f!("OgaDestroyGeneratorParams", DestroyParamsFn),
+                    destroy_generator: f!("OgaDestroyGenerator", DestroyGeneratorFn),
+                    destroy_sequences: f!("OgaDestroySequences", DestroySequencesFn),
+                    destroy_result: f!("OgaDestroyResult", DestroyResultFn),
+                    destroy_string: f!("OgaDestroyString", DestroyStringFn),
+                    result_error: f!("OgaResultGetError", ResultFn),
+                    _library: h,
                 });
             }
         }
@@ -192,6 +354,32 @@ unsafe extern "system" {
         name: *const i8,
     ) -> Option<unsafe extern "system" fn()>;
 }
+
+#[cfg(windows)]
+fn oga_error(api: &GenAiApi, result: *mut OgaResult) -> String {
+    unsafe {
+        if result.is_null() {
+            return String::new();
+        }
+        let p = (api.result_error)(result);
+        let s = if p.is_null() {
+            "unknown GenAI error".into()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        };
+        (api.destroy_result)(result);
+        s
+    }
+}
+#[cfg(windows)]
+fn check(api: &GenAiApi, result: *mut OgaResult) -> Result<(), ResourceError> {
+    if result.is_null() {
+        Ok(())
+    } else {
+        Err(ResourceError::Missing(oga_error(api, result)))
+    }
+}
+
 impl HyMt3 {
     pub fn open() -> Result<Self, ResourceError> {
         let exe =
@@ -205,14 +393,61 @@ impl HyMt3 {
     pub fn open_at(root: impl Into<PathBuf>) -> Result<Self, ResourceError> {
         let root = root.into();
         verify_package(&root)?;
-        GenAiApi::load(&root)?;
-        Ok(Self { root })
+        let api = GenAiApi::load(&root)?;
+        #[cfg(windows)]
+        unsafe {
+            let config_path = std::ffi::CString::new(root.to_string_lossy().as_bytes())
+                .map_err(|_| ResourceError::RuntimeMissing)?;
+            let mut config = std::ptr::null_mut();
+            check(
+                &api,
+                (std::mem::transmute::<usize, CreateConfigFn>(api.create_config))(
+                    config_path.as_ptr(),
+                    &mut config,
+                ),
+            )?;
+            let mut model = std::ptr::null_mut();
+            let result = (std::mem::transmute::<usize, CreateModelFn>(api.create_model))(
+                config_path.as_ptr(),
+                &mut model,
+            );
+            (api.destroy_config)(config);
+            check(&api, result)?;
+            let mut tokenizer = std::ptr::null_mut();
+            check(
+                &api,
+                (std::mem::transmute::<usize, CreateTokenizerFn>(api.create_tokenizer))(
+                    model,
+                    &mut tokenizer,
+                ),
+            )?;
+            return Ok(Self {
+                root,
+                api,
+                model,
+                tokenizer,
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = api;
+            Err(ResourceError::RuntimeMissing)
+        }
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
     pub fn load(&mut self, _target: Language) -> bool {
-        GenAiApi::load(&self.root).is_ok()
+        true
+    }
+}
+#[cfg(windows)]
+impl Drop for HyMt3 {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.destroy_tokenizer)(self.tokenizer);
+            (self.api.destroy_model)(self.model);
+        }
     }
 }
 impl Translator for HyMt3 {
@@ -231,6 +466,97 @@ impl Translator for HyMt3 {
         if source == Language::Auto || source.opposite() != Some(target) {
             return Err(TranslationFailure::UnsupportedDirection);
         }
-        Err(TranslationFailure::Translator)
+        #[cfg(windows)]
+        unsafe {
+            let prompt = if source == Language::English {
+                format!("Translate the following English text to Chinese.\n{text}")
+            } else {
+                format!("将以下中文翻译成英文。\n{text}")
+            };
+            let prompt =
+                std::ffi::CString::new(prompt).map_err(|_| TranslationFailure::Translator)?;
+            let mut seq = std::ptr::null_mut();
+            check(&self.api, (self.api.create_sequences)(&mut seq))
+                .map_err(|_| TranslationFailure::Translator)?;
+            let out = (self.api.encode)(self.tokenizer, prompt.as_ptr(), seq);
+            if !out.is_null() {
+                (self.api.destroy_sequences)(seq);
+                return Err(TranslationFailure::Translator);
+            }
+            let count = (self.api.seqs_count)(seq, 0);
+            let data = (self.api.seqs_data)(seq, 0);
+            let mut params = std::ptr::null_mut();
+            if check(
+                &self.api,
+                (std::mem::transmute::<usize, CreateParamsFn>(self.api.create_params))(
+                    self.model,
+                    &mut params,
+                ),
+            )
+            .is_err()
+            {
+                (self.api.destroy_sequences)(seq);
+                return Err(TranslationFailure::Translator);
+            }
+            let max_name = std::ffi::CString::new("max_length").unwrap();
+            let sample_name = std::ffi::CString::new("do_sample").unwrap();
+            let _ = (self.api.set_search_number)(params, max_name.as_ptr(), 256.0);
+            let _ = (self.api.set_search_bool)(params, sample_name.as_ptr(), false);
+            let mut generator = std::ptr::null_mut();
+            if check(
+                &self.api,
+                (std::mem::transmute::<usize, CreateGeneratorFn>(self.api.create_generator))(
+                    self.model,
+                    params,
+                    &mut generator,
+                ),
+            )
+            .is_err()
+            {
+                (self.api.destroy_params)(params);
+                (self.api.destroy_sequences)(seq);
+                return Err(TranslationFailure::Translator);
+            }
+            let _ = (self.api.destroy_params)(params);
+            if check(&self.api, (self.api.append_tokens)(generator, data, count)).is_err() {
+                (self.api.destroy_generator)(generator);
+                (self.api.destroy_sequences)(seq);
+                return Err(TranslationFailure::Translator);
+            }
+            let mut steps = 0;
+            while !(self.api.is_done)(generator) && steps < 256 {
+                if check(&self.api, (self.api.generate)(generator)).is_err() {
+                    (self.api.destroy_generator)(generator);
+                    (self.api.destroy_sequences)(seq);
+                    return Err(TranslationFailure::Translator);
+                }
+                steps += 1;
+            }
+            let n = (self.api.seq_count)(generator, 0);
+            let ptr = (self.api.seq_data)(generator, 0);
+            let mut out_text = std::ptr::null();
+            let ok = check(
+                &self.api,
+                (self.api.decode)(self.tokenizer, ptr, n, &mut out_text),
+            )
+            .is_ok();
+            let result = if ok && !out_text.is_null() {
+                let s = std::ffi::CStr::from_ptr(out_text)
+                    .to_string_lossy()
+                    .into_owned();
+                (self.api.destroy_string)(out_text);
+                Ok(s)
+            } else {
+                Err(TranslationFailure::Translator)
+            };
+            (self.api.destroy_generator)(generator);
+            (self.api.destroy_sequences)(seq);
+            result
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (source, target, text);
+            Err(TranslationFailure::Translator)
+        }
     }
 }
