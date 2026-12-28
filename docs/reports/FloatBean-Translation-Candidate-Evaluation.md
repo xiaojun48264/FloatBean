@@ -76,6 +76,8 @@ python -m onnxruntime_genai.models.builder `
 | `DALabCommunity/Haidass-Translate2.0-143M` revision `1bc13116b370051b321bb1e51874ff9bdd078a77` | Apache-2.0，decoder-only，约 588 MB | 英译中 5/100、0/20；中译英 26/100、3/20。未通过。 |
 | `DDDSSS/translation_en-zh` revision `ac57c7bf380872c581fdbebcae5b5f3fc5eeb612` | Apache-2.0，仅英译中 | 英译中 8/100、1/20。未通过，且没有对应中译英模型。 |
 | `google/madlad400-3b-mt` revision `fa184c675da0b5c9e1c8694fccd4e12e2d422094` | Apache-2.0，提供 Q4 GGUF | ORT GenAI 0.20.0 builder 明确返回 `NotImplementedError: model is not currently supported`，因此无法形成本项目要求的 ONNX/CPU 包。 |
+| `NeuraFusionAI/meta-translation-chinese-english-model` | Apache-2.0，T5-small，仅中文到英文 | 模型卡记录 Exact Match 为 0.0，且没有英译中方向，排除。 |
+| `PatSnap/Hiro-Translation` | Apache-2.0，约 16.9 GB，模型卡只声明中文语言 | 没有双向中英规格，未进入独立语料评测。 |
 
 ### Tri-1.8B Translation
 
