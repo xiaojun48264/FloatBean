@@ -1320,7 +1320,13 @@ fn tray_uses_every_original_icon_size_without_template_tinting() {
         .chain(icon.variants.iter().map(|v| v.width))
         .collect::<Vec<_>>();
     assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]);
-    assert!(icon.rgba.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
+    // The 16px white tile has antialiased corners. The full-size representation
+    // still has fully transparent corners outside the rounded rectangle.
+    for i in [0, 15, 240, 255] {
+        assert_eq!(icon.rgba[i * 4 + 3], 56);
+    }
+    let large = icon.variants.iter().find(|v| v.width == 256).unwrap();
+    assert_eq!(large.rgba[3], 0);
     assert!(
         icon.rgba
             .as_chunks::<4>()
