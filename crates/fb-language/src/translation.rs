@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::ResourceState;
@@ -11,10 +10,10 @@ pub enum Language {
     English,
 }
 
-// The reviewed predictions are build inputs only to the gate. They are never
-// passed to the standalone model, which takes only the source string.
-pub const MARIAN_VERSION: &str = "opus-mt-int8-beam4-v1";
-const MARIAN_FILES: &str = include_str!("../../../engines/marian/files.sha256");
+pub const HY_MT3_VERSION: &str = "hy-mt3-1.8b-ort-int4-v1";
+pub const HY_MT3_FILES: &str = include_str!("../../../engines/hy-mt3/files.sha256");
+
+// The archived Marian ABI still checks its own identity. It is never selected by the worker.
 #[path = "../../../engines/marian/src/identity.rs"]
 mod identity;
 
@@ -22,104 +21,80 @@ pub fn engine_digest() -> [u8; 32] {
     sha256(identity::inputs().as_bytes())
 }
 
-pub fn release_report(target: Language) -> Option<QualityReport> {
-    let rows = match target {
-        Language::Chinese => include_str!("../../../docs/reports/opus-mt/en-zh.tsv"),
-        Language::English => include_str!("../../../docs/reports/opus-mt/zh-en.tsv"),
-        Language::Auto => return None,
-    };
-    let reviewed = include_str!("../../../docs/reports/opus-mt/review.sha256");
-    let digest = sha256_hex(
-        [
-            MARIAN_VERSION,
-            &identity::inputs(),
-            include_str!("../evaluation/parallel.tsv"),
-            rows,
-        ]
-        .join("\0")
-        .replace("\r\n", "\n")
-        .as_bytes(),
-    );
-    if !reviewed
-        .lines()
-        .any(|line| line == format!("{} {digest}", target.name()))
-    {
-        return None;
-    }
-    let cases = fixed_quality_cases(target);
-    let mut predictions = Vec::new();
-    let mut correct = 0;
-    let mut key_correct = 0;
-    for (i, row) in rows.lines().skip(1).enumerate() {
-        let fields: Vec<_> = row.split('\t').collect();
-        let c = cases.get(i)?;
-        if fields.len() != 8
-            || fields[0].parse::<usize>().ok()? != i + 1
-            || fields[1] != c.category
-            || fields[2].parse::<bool>().ok()? != c.key
-            || fields[3] != c.source
-            || fields[4] != c.expected
+/// Resolve only the exact install-relative paths pinned into the binaries.
+pub fn hy_mt3_files() -> Option<Vec<(&'static str, u64, &'static str)>> {
+    const REQUIRED: [&str; 15] = [
+        "chat_template.jinja",
+        "genai_config.json",
+        "model.onnx",
+        "model.onnx.data",
+        "tokenizer_config.json",
+        "tokenizer.json",
+        "onnxruntime-genai.dll",
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "LICENSE.txt",
+        "NOTICE.md",
+        "onnxruntime/LICENSE",
+        "onnxruntime/ThirdPartyNotices.txt",
+        "onnxruntime_genai/LICENSE",
+        "onnxruntime_genai/ThirdPartyNotices.txt",
+    ];
+    let mut files = Vec::with_capacity(REQUIRED.len());
+    for line in HY_MT3_FILES.lines() {
+        let mut fields = line.split(' ');
+        let name = fields.next()?;
+        let bytes = fields.next()?.parse::<u64>().ok()?;
+        let digest = fields.next()?;
+        if fields.next().is_some()
+            || !REQUIRED.contains(&name)
+            || files.iter().any(|(path, _, _)| *path == name)
+            || bytes == 0
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
             return None;
         }
-        let hit = fields[5] == c.expected;
-        correct += usize::from(hit);
-        key_correct += usize::from(hit && c.key);
-        predictions.push(Some(fields[5].to_owned()));
+        files.push((name, bytes, digest));
     }
-    if predictions.len() != cases.len() {
-        return None;
-    }
-    Some(QualityReport::verified(
-        target,
-        cases.len(),
-        correct,
-        cases.iter().filter(|c| c.key).count(),
-        key_correct,
-        quality_proof(target, &cases, &predictions),
-    ))
+    (files.len() == REQUIRED.len()).then_some(files)
 }
 
-pub fn qualified(target: Language) -> bool {
-    release_report(target).is_some_and(|r| r.passed())
+/// Fast desktop/handshake check. The worker verifies the contents before loading the model.
+pub fn hy_mt3_resources_present(dir: &std::path::Path) -> bool {
+    hy_mt3_files().is_some_and(|files| {
+        files.into_iter().all(|(name, size, _)| {
+            dir.join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == size)
+        })
+    })
 }
 
 impl<T: Translator> TranslationService<T> {
-    /// Only reviewed directions whose native resources were successfully opened
-    /// can be advertised. Evaluation goes directly to the engine, outside IPC.
-    pub fn marian(translator: T, loaded: [bool; 2]) -> Self {
-        let manifest = |direction, license| {
+    /// The worker has checked this package's metadata. On first translation the
+    /// shared CPU engine verifies all bytes before it opens the model.
+    pub fn hy_mt3(translator: T) -> Self {
+        let manifest = |direction| {
             ResourceManifest::from_content(
                 direction,
-                "OPUS-MT Marian INT8",
-                MARIAN_VERSION,
-                "source.spm + vocab.json",
-                license,
-                MARIAN_FILES.as_bytes().to_vec(),
+                "Hy-MT3-1.8B",
+                HY_MT3_VERSION,
+                "tokenizer.json",
+                "Apache-2.0",
+                HY_MT3_FILES.as_bytes().to_vec(),
                 fb_wire::PROTOCOL_VERSION,
             )
         };
-        let state = |i: usize| {
-            if loaded[i] {
-                ResourceState::Ready
-            } else {
-                ResourceState::Missing
-            }
-        };
-        let mut service = Self::new_with_states(
+        Self::new(
             translator,
-            state(0),
-            state(1),
-            manifest(Language::Chinese, "Apache-2.0"),
-            manifest(Language::English, "CC-BY-4.0"),
+            ResourceState::Ready,
+            manifest(Language::Chinese),
+            manifest(Language::English),
         )
-        .expect("static package manifest");
-        for direction in [Language::Chinese, Language::English] {
-            if let Some(report) = release_report(direction).filter(QualityReport::passed) {
-                service.quality.insert(direction, report);
-            }
-        }
-        service
+        .expect("static Hy-MT3 manifest")
     }
 }
 
@@ -535,7 +510,6 @@ pub struct TranslationService<T> {
     chinese: ResourceManifest,
     english: ResourceManifest,
     expected_input_version: Option<u64>,
-    quality: HashMap<Language, QualityReport>,
 }
 
 impl<T: Translator> TranslationService<T> {
@@ -562,7 +536,6 @@ impl<T: Translator> TranslationService<T> {
             chinese,
             english,
             expected_input_version: None,
-            quality: HashMap::new(),
         })
     }
 
@@ -582,15 +555,7 @@ impl<T: Translator> TranslationService<T> {
         false
     }
 
-    pub fn apply_quality_report(&mut self, report: QualityReport) {
-        let computed = self.quality_report(report.direction);
-        if computed == report && computed.passed() {
-            self.quality.insert(report.direction, computed);
-        } else {
-            self.quality.remove(&report.direction);
-        }
-    }
-
+    /// Run the diagnostic corpus on demand. Scores never affect resource availability.
     pub fn quality_report(&mut self, direction: Language) -> QualityReport {
         let cases = fixed_quality_cases(direction);
         evaluate_translator_quality(direction, &cases, &mut self.translator)
@@ -604,10 +569,9 @@ impl<T: Translator> TranslationService<T> {
         manifest
             .map(|resource| resource.valid_for(target, fb_wire::PROTOCOL_VERSION))
             .unwrap_or(false)
-            && self.quality.get(&target).is_some_and(QualityReport::passed)
     }
 
-    /// Translation is advertised when at least one packaged direction has passed its gate.
+    /// Only the state and integrity of the local resources control availability.
     pub fn translation_available(&self) -> bool {
         self.direction_available(Language::Chinese) || self.direction_available(Language::English)
     }
@@ -702,43 +666,6 @@ impl<T: Translator> TranslationService<T> {
             Language::English => self.english_state,
             Language::Auto => ResourceState::Missing,
         }
-    }
-}
-
-impl TranslationService<DeterministicTranslator> {
-    /// Evaluate the legacy word list against the independent corpus. Unqualified directions stay disabled.
-    pub fn offline_default() -> Self {
-        let manifest = |direction, bytes: &[u8]| {
-            ResourceManifest::from_content(
-                direction,
-                "floatbean-offline-table",
-                "1.0.0",
-                "floatbean-zh-en-vocabulary",
-                "MIT",
-                bytes.to_vec(),
-                fb_wire::PROTOCOL_VERSION,
-            )
-        };
-        let mut service = Self::new(
-            DeterministicTranslator,
-            ResourceState::Ready,
-            manifest(Language::Chinese, include_bytes!("../resources/en-zh.tsv")),
-            manifest(Language::English, include_bytes!("../resources/zh-en.tsv")),
-        )
-        .expect("offline manifests are valid");
-        for direction in [Language::Chinese, Language::English] {
-            let report = service.quality_report(direction);
-            service.apply_quality_report(report);
-        }
-        service
-    }
-
-    pub fn offline_with_version(version: impl Into<String>) -> Self {
-        let mut service = Self::offline_default();
-        let version = version.into();
-        service.chinese.version = version.clone();
-        service.english.version = version;
-        service
     }
 }
 

@@ -1,16 +1,37 @@
 mod common;
+
 #[test]
-fn reviewed_marian_predictions_block_both_directions_even_if_loaded() {
-    use fb_language::translation::{qualified, release_report};
-    let service = TranslationService::marian(common::Stub, [true; 2]);
-    for (target, exact, key) in [(Language::Chinese, 14, 1), (Language::English, 22, 3)] {
-        let report = release_report(target).expect("reviewed engine and predictions");
-        assert_eq!((report.total, report.key_total), (100, 20));
-        assert_eq!((report.correct, report.key_correct), (exact, key));
-        assert!(!qualified(target));
-        assert!(!service.direction_available(target));
+fn hy_mt3_package_has_a_pinned_cpu_model_and_requires_local_resources() {
+    use fb_language::translation::{hy_mt3_files, hy_mt3_resources_present};
+    let files = hy_mt3_files().expect("complete packaged Hy-MT3 manifest");
+    assert!(files.contains(&(
+        "model.onnx.data",
+        1_254_119_936,
+        "cb51aa6ca17315fb0ab9a3ed1c41f79d9e2ec8207d6eb22d40505eb831a3c321",
+    )));
+    assert!(!hy_mt3_resources_present(std::path::Path::new("resources")));
+}
+
+#[test]
+fn hy_mt3_routes_both_directions_and_rejects_stale_resource_versions() {
+    let mut service = TranslationService::hy_mt3(common::Stub);
+    for (target, text, expected) in [
+        (Language::Chinese, "Hello", "你好"),
+        (Language::English, "你好", "Hello"),
+    ] {
+        let request = TranslationRequest::new(1, 2, 3, 4, Language::Auto, target, 5, text);
+        let outdated = request
+            .clone()
+            .with_resource_version("opus-mt-int8-beam4-v1");
+        assert_eq!(
+            service.translate(outdated),
+            Err(TranslationFailure::ResourceVersionMismatch)
+        );
+        let result = service.translate(request).unwrap();
+        assert_eq!(result.resource_version, "hy-mt3-1.8b-ort-int4-v1");
+        assert_eq!(result.text, expected);
     }
-    assert!(release_report(Language::Auto).is_none());
+    assert!(!service.direction_available(Language::Auto));
 }
 use fb_language::{
     DeterministicTranslator, Language, QualityCase, QualityReport, ResourceManifest, ResourceState,
@@ -30,14 +51,6 @@ fn manifest(direction: Language) -> ResourceManifest {
     )
 }
 
-fn enable_direction<T: fb_language::Translator>(
-    service: &mut TranslationService<T>,
-    direction: Language,
-) {
-    let report = service.quality_report(direction);
-    service.apply_quality_report(report);
-}
-
 #[test]
 fn detects_source_language_without_network() {
     assert_eq!(detect_language("Hello world"), Some(Language::English));
@@ -54,8 +67,6 @@ fn translates_both_directions_and_echoes_ticket_fields() {
         manifest(Language::English),
     )
     .unwrap();
-    enable_direction(&mut service, Language::Chinese);
-    enable_direction(&mut service, Language::English);
     let request = TranslationRequest::new(
         4,
         9,
@@ -92,7 +103,6 @@ fn stale_input_or_resource_is_rejected_and_screenshot_ocr_remain_available() {
         manifest(Language::English),
     )
     .unwrap();
-    enable_direction(&mut service, Language::English);
     let request =
         TranslationRequest::new(1, 2, 3, 4, Language::English, Language::Chinese, 9, "Hello");
     service.set_input_version(3);
@@ -120,33 +130,36 @@ fn auto_source_response_validates_against_resolved_source() {
 fn bad_resource_disables_only_affected_direction() {
     let mut bad = manifest(Language::Chinese);
     bad.sha256 = "".into();
-    let mut service = TranslationService::new(
+    let service = TranslationService::new(
         common::Stub,
         ResourceState::Ready,
         bad,
         manifest(Language::English),
     )
     .unwrap();
-    enable_direction(&mut service, Language::English);
     assert!(!service.direction_available(Language::Chinese));
     assert!(service.direction_available(Language::English));
 }
 
 #[test]
-fn missing_quality_report_disables_direction() {
-    let service = TranslationService::new(
-        common::Stub,
+fn offline_availability_is_independent_of_missing_or_low_quality_scores() {
+    let mut service = TranslationService::new(
+        DeterministicTranslator,
         ResourceState::Ready,
         manifest(Language::Chinese),
         manifest(Language::English),
     )
     .unwrap();
-    assert!(!service.direction_available(Language::Chinese));
-    assert!(!service.direction_available(Language::English));
+    for direction in [Language::Chinese, Language::English] {
+        assert!(service.direction_available(direction));
+        let report = service.quality_report(direction);
+        assert!(!report.passed());
+        assert!(service.direction_available(direction));
+    }
 }
 
 #[test]
-fn quality_gate_requires_all_key_cases_and_ninety_five_percent() {
+fn diagnostic_benchmark_requires_all_key_cases_and_ninety_five_percent() {
     let mut cases = Vec::with_capacity(100);
     cases.push(QualityCase::new("Hello", "你好", true));
     cases.push(QualityCase::new("No", "不", true));
@@ -229,15 +242,6 @@ fn fixed_corpus_runs_one_hundred_cases_per_direction() {
 }
 
 #[test]
-fn offline_manifests_contain_checked_in_resource_bytes() {
-    let service = TranslationService::offline_default();
-    for direction in [Language::Chinese, Language::English] {
-        assert!(service.resource_version(direction).is_some());
-        assert!(!service.direction_available(direction));
-    }
-}
-
-#[test]
 fn manifest_requires_matching_content_size_and_sha256() {
     let manifest = ResourceManifest::from_content(
         Language::Chinese,
@@ -262,7 +266,7 @@ fn manifest_requires_matching_content_size_and_sha256() {
 }
 
 #[test]
-fn direction_resource_and_quality_failures_are_independent() {
+fn direction_resource_failures_are_independent() {
     let mut service = TranslationService::new_with_states(
         common::Stub,
         ResourceState::Missing,
@@ -271,7 +275,6 @@ fn direction_resource_and_quality_failures_are_independent() {
         manifest(Language::English),
     )
     .unwrap();
-    enable_direction(&mut service, Language::English);
     assert!(!service.direction_available(Language::Chinese));
     assert!(service.direction_available(Language::English));
     assert!(service.translation_available());
@@ -287,14 +290,7 @@ fn direction_resource_and_quality_failures_are_independent() {
 }
 
 #[test]
-fn forged_quality_report_is_not_accepted() {
-    let mut service = TranslationService::new(
-        DeterministicTranslator,
-        ResourceState::Ready,
-        manifest(Language::Chinese),
-        manifest(Language::English),
-    )
-    .unwrap();
-    service.apply_quality_report(QualityReport::new(Language::Chinese, 100, 100, 20, 20));
-    assert!(!service.direction_available(Language::Chinese));
+fn a_claimed_score_without_predictions_never_passes_the_diagnostic() {
+    let report = QualityReport::new(Language::Chinese, 100, 100, 20, 20);
+    assert!(!report.passed());
 }

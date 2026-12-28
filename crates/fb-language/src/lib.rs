@@ -581,7 +581,7 @@ fn write_error<W: Write>(writer: &mut W, frame: &WireFrame, code: u16) -> Result
     )
 }
 
-/// Run the language process over stdin/stdout using the explicit framed protocol.
+/// Run an OCR-only worker without an installed translation engine.
 pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
     reader: R,
     writer: W,
@@ -591,7 +591,7 @@ pub fn run_language_process<R: Read, W: Write, G: Recognizer>(
         reader,
         writer,
         recognizer,
-        Some(TranslationService::offline_default()),
+        None::<TranslationService<DeterministicTranslator>>,
     )
 }
 
@@ -765,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn process_does_not_advertise_translation_without_resources_or_quality() {
+    fn process_does_not_advertise_translation_without_resources() {
         let handshake = HandshakePayload::new(PROTOCOL_VERSION, 9, true, true).encode();
         let header = FrameHeader::routed(
             MessageType::Handshake,

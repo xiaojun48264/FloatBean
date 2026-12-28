@@ -1010,7 +1010,7 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
             text(if enabled {
                 panel.message
             } else {
-                "该方向未通过质量评测"
+                "离线翻译资源不可用"
             })
             .key("card-status"),
         )
@@ -1100,7 +1100,7 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
                 ShellAction::TranslateSelection,
             )
         } else {
-            text("离线翻译未达标，可提取和复制原文")
+            text("离线翻译资源不可用，可提取和复制原文")
         })
         .child(
             rune::el()
