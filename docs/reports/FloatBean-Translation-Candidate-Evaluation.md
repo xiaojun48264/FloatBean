@@ -77,11 +77,24 @@ python -m onnxruntime_genai.models.builder `
 | `DDDSSS/translation_en-zh` revision `ac57c7bf380872c581fdbebcae5b5f3fc5eeb612` | Apache-2.0，仅英译中 | 英译中 8/100、1/20。未通过，且没有对应中译英模型。 |
 | `google/madlad400-3b-mt` revision `fa184c675da0b5c9e1c8694fccd4e12e2d422094` | Apache-2.0，提供 Q4 GGUF | ORT GenAI 0.20.0 builder 明确返回 `NotImplementedError: model is not currently supported`，因此无法形成本项目要求的 ONNX/CPU 包。 |
 
+### Tri-1.8B Translation
+
+`trillionlabs/Tri-1.8B-Translation` revision `7f64c04dbd69381a8c240a8afa7e6b51ddcd661e` 的模型卡声明 Apache-2.0，支持英、韩、日、中互译。第三方 `Q4_K_M` GGUF 为 1,143,790,432 字节，但 ORT GenAI 导入时出现 `shape '[2048, 2048]' is invalid for input of size 2359296`，没有把该 GGUF 当作可运行产物。随后使用官方 7.23GB safetensors 权重生成了独立 INT4 CPU 包，`genai_config.json`、`model.onnx` 和 `model.onnx.data` 的 SHA-256 分别为 `e5e7209cc7676a0d37783fd1e8e19576a3d706ef62b18ebb6a8b16c78ed337ed`、`23222ef5fdd3ca722c5f2a9a430c65433b212b193396eb2d48010124d0468cff` 和 `0b75e9d9e270016d874618dbe1081395a3e08887baa2fe0647e1fce8a90d2e54`。
+
+按模型卡要求在提示词末尾加入 `<zh>` 或 `<en>` 目标标签，CPU 运行和独立语料复测结果如下。
+
+| 方向 | 完全匹配 | 关键匹配 | 推理 P95 | 判定 |
+| --- | ---: | ---: | ---: | --- |
+| 英译中 | 9/100 | 1/20 | 518 ms | 未通过 |
+| 中译英 | 27/100 | 1/20 | 522 ms | 未通过 |
+
+Tri 的 ONNX/CPU 转换成功，但质量远低于发布门槛，不能接入生产服务。
+
 上述候选没有一个同时满足双向 95/100 和 20/20。`rikai-translate/Rikai-Chinese-English-Translation-0.5B` 虽有 Apache-2.0 文件，但模型本身受 rikai Community License 约束，商业使用存在收入门槛，排除在发布候选之外。
 
 ## 结论
 
-Neurora、Haidass、DDDSSS 和 Hy-MT3 两个方向都未达到 95% 整体和 20/20 关键项。Hy-MT3 已完成独立 ORT GenAI INT4 CPU 转换和可加载性验证，但质量仍严重不达标。MADLAD-400 的 ORT CPU builder 不支持，不能把 GGUF 文件误称为已集成的 ONNX 服务。本次评估不改变翻译质量门，也不恢复划词、结果卡或托盘翻译入口。R3/R4 实机验收继续冻结，直到出现双向均通过的模型并完成许可、断网、冷启动和桌面端到端复核。
+Neurora、Haidass、DDDSSS、Tri 和 Hy-MT3 两个方向都未达到 95% 整体和 20/20 关键项。Hy-MT3 和 Tri 已完成独立 ORT GenAI INT4 CPU 转换和可加载性验证，但质量仍严重不达标。MADLAD-400 的 ORT CPU builder 不支持，不能把 GGUF 文件误称为已集成的 ONNX 服务。本次评估不改变翻译质量门，也不恢复划词、结果卡或托盘翻译入口。R3/R4 实机验收继续冻结，直到出现双向均通过的模型并完成许可、断网、冷启动和桌面端到端复核。
 
 ## 复现记录
 
