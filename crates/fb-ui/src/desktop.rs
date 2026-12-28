@@ -1195,7 +1195,7 @@ fn enqueue_tray_action<H: DesktopCommandHandler>(
 fn brand_tray_icon() -> TrayIcon {
     // The supplied ICO contains PNG frames. Give Rune the original sizes so
     // Windows can select the closest match for its small-icon DPI.
-    let ico = include_bytes!("../../../assets/brand/FloatBean.ico");
+    let ico = include_bytes!("../../../assets/brand/FloatBean-white.ico");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
     ico[6..]
         .as_chunks::<16>()
@@ -1209,7 +1209,7 @@ fn brand_tray_icon() -> TrayIcon {
         })
         .reduce(TrayIcon::with_representation)
         .unwrap_or_else(|| {
-            TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean.png"), 32)
+            TrayIcon::from_png_resized(include_bytes!("../../../assets/brand/FloatBean-white.png"), 32)
                 .expect("invalid bundled FloatBean icon")
         })
 }

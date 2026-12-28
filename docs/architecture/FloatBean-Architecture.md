@@ -663,7 +663,7 @@ rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
 
 ### 随附材料
 
-[产品设计文档](../FloatBean.md)记录需求与原始用例。[原始设计稿](../reference/浮豆FloatBean-产品定位.pdf)和[动效原片](../reference/浮豆FloatBean-灵动岛动效.mp4)提供视觉基线。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与 [ICO](../../assets/brand/FloatBean.ico)。
+[产品设计文档](../FloatBean.md)记录需求与原始用例。[原始设计稿](../reference/浮豆FloatBean-产品定位.pdf)和[动效原片](../reference/浮豆FloatBean-灵动岛动效.mp4)提供视觉基线。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面白底 [ICO](../../assets/brand/FloatBean-white.ico)。
 
 [验证工程说明](./verification/README.md)列出源码、执行命令与证据边界。[构建汇总](./verification/results/summary.csv)可对照六组原始数据。[测试记录](./verification/results/tests.txt)列出实际执行的用例。
 
