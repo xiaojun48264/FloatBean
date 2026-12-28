@@ -298,13 +298,13 @@ impl SecureCapture {
     }
 }
 
-pub struct CaptureCoordinator<'a, C, O, F> {
+pub struct CaptureCoordinator<'a, C, O: ?Sized, F: ?Sized> {
     clock: C,
     overlays: &'a mut O,
     frames: &'a mut F,
 }
 
-impl<'a, C, O, F> CaptureCoordinator<'a, C, O, F>
+impl<'a, C, O: ?Sized, F: ?Sized> CaptureCoordinator<'a, C, O, F>
 where
     C: MonotonicClock,
     O: OverlayController,
