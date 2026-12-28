@@ -621,3 +621,36 @@ impl fb_image::FrameSource for WindowsCapture {
             .acquire(capture, target, started_at, topology_generation)
     }
 }
+
+#[cfg(windows)]
+impl fb_image::CaptureBackend for WindowsCapture {
+    fn kind(&self) -> fb_image::BackendKind {
+        fb_image::BackendKind::Dxgi
+    }
+
+    fn capabilities(&self) -> fb_image::BackendCapabilities {
+        fb_image::BackendCapabilities {
+            frame_capture: true,
+            multi_monitor: true,
+            topology: true,
+            protected_content_reporting: true,
+            permission_required: false,
+        }
+    }
+
+    fn topology(
+        &self,
+        generation: u64,
+    ) -> Result<fb_image::DisplayTopology, fb_image::BackendError> {
+        Ok(self.topology(generation))
+    }
+
+    fn probe(&self) -> Result<(), fb_image::BackendError> {
+        self.source
+            .validate_topology()
+            .map_err(|error| match error {
+                fb_image::CaptureError::TopologyChanged => fb_image::BackendError::TopologyChanged,
+                _ => fb_image::BackendError::DeviceUnavailable,
+            })
+    }
+}
