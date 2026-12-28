@@ -4,6 +4,8 @@ use fb_core::api_version;
 
 mod capture;
 pub use capture::*;
+mod backend;
+pub use backend::*;
 mod editor;
 pub use editor::*;
 mod submit;
