@@ -127,6 +127,7 @@ mod native {
                 unsafe { CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory1>() }
                     .map_err(|_| CaptureInitError::DeviceUnavailable)?;
             let mut outputs = BTreeMap::new();
+            let mut access_denied = false;
             let mut adapter_index = 0;
             loop {
                 let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
@@ -142,13 +143,17 @@ mod native {
                     let desc =
                         unsafe { output.GetDesc() }.map_err(|_| CaptureInitError::NoOutputs)?;
                     if desc.AttachedToDesktop.as_bool() {
-                        let output1: IDXGIOutput1 = output
-                            .cast()
-                            .map_err(|_| CaptureInitError::DeviceUnavailable)?;
+                        let output1: IDXGIOutput1 = match output.cast() {
+                            Ok(output1) => output1,
+                            Err(_) => {
+                                output_index += 1;
+                                continue;
+                            }
+                        };
                         let mut device = None;
                         let mut context = None;
                         let mut level = D3D_FEATURE_LEVEL(0);
-                        unsafe {
+                        let device_result = unsafe {
                             D3D11CreateDevice(
                                 &adapter,
                                 D3D_DRIVER_TYPE_UNKNOWN,
@@ -160,8 +165,17 @@ mod native {
                                 Some(&mut level),
                                 Some(&mut context),
                             )
+                        };
+                        if let Err(error) = device_result {
+                            let code = error.code();
+                            if classify_init(code) == CaptureInitError::AccessDenied {
+                                access_denied = true;
+                            }
+                            // Headless and software adapters can expose outputs but cannot
+                            // create a duplication device. Keep enumerating real adapters.
+                            output_index += 1;
+                            continue;
                         }
-                        .map_err(|error| classify_init(error.code()))?;
                         let device = device.ok_or(CaptureInitError::DeviceUnavailable)?;
                         let context = context.ok_or(CaptureInitError::DeviceUnavailable)?;
                         let id = desc.Monitor.0 as usize as u64;
@@ -184,7 +198,11 @@ mod native {
                 adapter_index += 1;
             }
             if outputs.is_empty() {
-                return Err(CaptureInitError::NoOutputs);
+                return Err(if access_denied {
+                    CaptureInitError::AccessDenied
+                } else {
+                    CaptureInitError::NoOutputs
+                });
             }
             Ok(Self {
                 outputs,
