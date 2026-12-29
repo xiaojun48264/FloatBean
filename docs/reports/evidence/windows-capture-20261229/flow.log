@@ -1,0 +1,90 @@
+rune: GPU "NVIDIA GeForce GTX 1650 SUPER" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+ack MainWindow visible=false 221.7µs
+ack Island visible=false 32.1439ms
+ack Editor visible=false 228.9µs
+ack Stickers visible=false 136.7µs
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 118.1µs
+ack Island visible=true 11.661ms
+ack Editor visible=true 132.5µs
+ack Stickers visible=true 141.8µs
+ack MainWindow visible=false 72.5µs
+ack Island visible=false 3.0505ms
+ack Editor visible=false 148.5µs
+ack Stickers visible=false 126.2µs
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 285.3µs
+ack Island visible=true 106.7µs
+ack Editor visible=true 97.3µs
+ack Stickers visible=true 109.9µs
+ack MainWindow visible=false 168.6µs
+ack Island visible=false 3.9618ms
+ack Editor visible=false 161.4µs
+ack Stickers visible=false 125.8µs
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 215.8µs
+ack Island visible=true 124.1µs
+ack Editor visible=true 93.9µs
+ack Stickers visible=true 123.7µs
+ack MainWindow visible=false 109.8µs
+ack Island visible=false 2.8608ms
+ack Editor visible=false 134µs
+ack Stickers visible=false 3.6472ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 218.4µs
+ack Island visible=true 90.1µs
+ack Editor visible=true 72.1µs
+ack Stickers visible=true 96.8µs
+ack MainWindow visible=false 257.7µs
+ack Island visible=false 2.5324ms
+ack Editor visible=false 105.3µs
+ack Stickers visible=false 4.2756ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 233.2µs
+ack Island visible=true 110.4µs
+ack Editor visible=true 108.5µs
+ack Stickers visible=true 101.6µs
+ack MainWindow visible=false 109.6µs
+ack Island visible=false 2.5138ms
+ack Editor visible=false 107.2µs
+ack Stickers visible=false 5.0993ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 180.1µs
+ack Island visible=true 113µs
+ack Editor visible=true 77.1µs
+ack Stickers visible=true 113µs
+ack MainWindow visible=false 228.1µs
+ack Island visible=false 2.9428ms
+ack Editor visible=false 110.6µs
+ack Stickers visible=false 6.1417ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 178.9µs
+ack Island visible=true 116.6µs
+ack Editor visible=true 102.9µs
+ack Stickers visible=true 104.9µs
+ack MainWindow visible=false 271.3µs
+ack Island visible=false 2.7918ms
+ack Editor visible=false 105.6µs
+ack Stickers visible=false 7.1084ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 170.1µs
+ack Island visible=true 85.9µs
+ack Editor visible=true 70.5µs
+ack Stickers visible=true 93.2µs
+rune: an `update` closure blocked 11 ms (CPU 1 ms) on the main thread: move IO off it with `rune::Latest` or a thread. (debug builds only; RUNE_PERF_WARN=0 silences)

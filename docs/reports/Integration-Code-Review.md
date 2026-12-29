@@ -16,9 +16,9 @@
 
 ## Spec
 
-### P0 — 离线翻译质量门仍未达到设计要求
+### 历史 P0 — Marian 准确度（已转专项）
 
-`docs/reports/FloatBean-Offline-Translation.md` 的最新独立语料结果为英译中 14/100、关键项 1/20，中译英 22/100、关键项 3/20。设计要求为双向整体至少 95% 且关键项 20/20。翻译入口和结果卡因此继续降级或隐藏，I04/Q2 主流程不能签署发布。
+`docs/reports/FloatBean-Offline-Translation.md` 的历史 Marian 独立语料结果为英译中 14/100、关键项 1/20，中译英 22/100、关键项 3/20。设计要求为双向整体至少 95% 且关键项 20/20。当时降级已解除。[Hy-MT3 双向实测](Windows-Translation-Phase2.md)后按资源启用入口，准确度另验。I04 和发布结论见 [T23](T23-release-candidate.md)。
 
 ### P1 — I06/I07 真实硬件验收仍未完成
 

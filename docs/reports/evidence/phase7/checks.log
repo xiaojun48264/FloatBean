@@ -1,0 +1,109 @@
+fmt exit=0
+check exit=0
+tests exit=0
+Architecture exit=0
+AffectedPackages exit=0
+R0 exit=0
+R1 exit=0
+MeasureBuild exit=0
+BuildGate exit=0
+OfflineBundle exit=0
+RuntimeHarness exit=0
+ReleaseEvidence exit=0
+comparison exit=0
+
+check-AffectedPackages
+PASS image adapter
+PASS embedded inputs
+PASS core reverse dependencies
+PASS ui desktop entry
+PASS language protocol
+PASS workspace change is full
+PASS scope core
+
+check-Architecture
+Rust results passed=173 failed=0 ignored=6
+
+
+check-BuildGate
+PASS rune-hot
+PASS rune-edit
+PASS cold-rune-missing
+PASS invalid-units
+PASS invalid-rune-units
+PASS rune-exceeds-units
+PASS edit-without-compilation
+PASS command-identity
+PASS metadata-mismatch
+PASS q6 dual threshold and report preservation
+PASS Language scope comparison scene
+PASS all-phase-metrics-invalid
+PASS missing-phase-reason
+PASS unknown-phase-reason
+PASS zero-link-terminal-reason
+PASS positive-link-no-link-reason
+PASS README production build script entrypoints
+PASS explicit build input mismatch override
+PASS sample and recheck build input metadata must match
+PASS build gate override keeps scope and affected packages strict
+PASS core affected build without Rune
+PASS ui-affected-without-rune
+PASS missing-phase-metric
+PASS fabricated-zero-phase-metric
+PASS cache-pollution
+PASS affected-package-mismatch
+PASS missing-affected-rows
+
+check-check
+
+
+check-comparison
+PASS empty
+PASS miss
+PASS exit
+PASS unused
+PASS rune
+PASS zero
+PASS slow
+PASS jobs
+PASS repeated
+PASS check
+PASS command
+PASS metadata
+PASS toolchain
+PASS rounds
+PASS wrong preset
+PASS wrong jobs
+PASS production Language comparison scene
+
+check-fmt
+
+
+check-MeasureBuild
+PASS timing-missing metrics remain explicitly invalid
+PASS timing-available metrics are measured from Cargo and command timing
+PASS no-link phases are measured zero with an explicit reason
+PASS test units with null sections remain compile work
+PASS Cargo check targets exclude terminal links while build bins retain them
+PASS empty Cargo timing reports measure cache restore from command timing
+
+check-OfflineBundle
+PASS offline bundle manifest and tamper rejection
+
+check-R0
+Rust results passed=247 failed=0 ignored=10
+
+
+check-R1
+Rust results passed=390 failed=0 ignored=17
+
+
+check-ReleaseEvidence
+PASS release evidence aggregation
+
+check-RuntimeHarness
+PASS runtime and stability harness contracts
+
+check-tests
+Rust results passed=370 failed=0 ignored=17
+

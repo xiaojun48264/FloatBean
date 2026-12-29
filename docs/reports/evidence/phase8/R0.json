@@ -1,0 +1,103 @@
+{
+  "layer": "R0",
+  "passed": true,
+  "commands": [
+    {
+      "name": "pwsh",
+      "arguments": [
+        "-NoProfile",
+        "-File",
+        "G:\\FloatBean\\scripts\\Test-Architecture.ps1",
+        "-Scope",
+        "Core",
+        "-Workers",
+        "4",
+        "-Offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cargo",
+      "arguments": [
+        "test",
+        "-p",
+        "fb-core",
+        "--lib",
+        "--locked",
+        "-j",
+        "4",
+        "--offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cargo",
+      "arguments": [
+        "test",
+        "-p",
+        "fb-metrics",
+        "--lib",
+        "--locked",
+        "-j",
+        "4",
+        "--offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cargo",
+      "arguments": [
+        "test",
+        "-p",
+        "fb-image",
+        "--lib",
+        "--locked",
+        "-j",
+        "4",
+        "--offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cargo",
+      "arguments": [
+        "test",
+        "-p",
+        "fb-win",
+        "--lib",
+        "--locked",
+        "-j",
+        "4",
+        "--offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "cargo",
+      "arguments": [
+        "test",
+        "-p",
+        "fb-wire",
+        "--lib",
+        "--locked",
+        "-j",
+        "4",
+        "--offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "pwsh",
+      "arguments": [
+        "-NoProfile",
+        "-File",
+        "G:\\FloatBean\\docs\\architecture\\verification\\Test-Architecture.ps1",
+        "-Scope",
+        "Core",
+        "-Workers",
+        "4"
+      ],
+      "exit": 0
+    }
+  ]
+}

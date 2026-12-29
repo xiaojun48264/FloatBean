@@ -362,6 +362,22 @@ where
         snapshot: Snapshot,
         target: PhysicalTarget,
     ) -> Result<SecureCapture, CaptureError> {
+        self.capture_selected(generation, capture, snapshot, |frames, started_at| {
+            frames
+                .acquire(capture, target, started_at, generation)
+                .map(|frame| (target, frame))
+        })
+    }
+
+    /// For system pickers whose physical stream dimensions become known only
+    /// after authorization. Never open the pixel stream until surfaces are hidden.
+    pub fn capture_selected(
+        &mut self,
+        generation: u64,
+        capture: CaptureId,
+        snapshot: Snapshot,
+        acquire: impl FnOnce(&mut F, MonoTime) -> Result<(PhysicalTarget, DesktopFrame), CaptureError>,
+    ) -> Result<SecureCapture, CaptureError> {
         let started_at = self.clock.now();
         self.frames.prepare(capture)?;
         let mut hidden = Vec::new();
@@ -384,8 +400,8 @@ where
             hidden.push(receipt.surface);
         }
 
-        let result = self.frames.acquire(capture, target, started_at, generation);
-        let frame = match result {
+        let result = acquire(self.frames, started_at);
+        let (target, frame) = match result {
             Ok(frame) => frame,
             Err(error) => {
                 self.restore_hidden(capture, &hidden)?;

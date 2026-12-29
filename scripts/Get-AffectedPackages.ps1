@@ -51,6 +51,8 @@ if ($Scope -ne 'Changed') {
     } else {
         $packages = [Collections.Generic.List[string]]::new()
         foreach ($path in $normalized) {
+            if ($path -like 'assets/brand/*') { $path = 'crates/fb-ui' }
+            if ($path -like 'engines/hy-mt3/*' -or $path -like 'engines/marian/*') { $path = 'crates/fb-language' }
             if ($path -match '^crates/([^/]+)(?:/|$)') {
                 $name = $Matches[1]
                 switch ($name) {
@@ -58,11 +60,11 @@ if ($Scope -ne 'Changed') {
                         foreach ($item in @('fb-core','fb-metrics','fb-image','fb-win','fb-ui','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } }
                     }
                     'fb-metrics' { foreach ($item in @('fb-metrics','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
-                    'fb-image' { foreach ($item in @('fb-image','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
+                    'fb-image' { foreach ($item in @('fb-image','fb-win','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
                     'fb-win' { foreach ($item in @('fb-win','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
                     'fb-ui' { foreach ($item in @('fb-ui','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
                     'fb-wire' { foreach ($item in @('fb-wire','fb-language','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
-                    'fb-language' { if ($packages -notcontains 'fb-language') { $packages.Add('fb-language') } }
+                    'fb-language' { foreach ($item in @('fb-language','floatbean')) { if ($packages -notcontains $item) { $packages.Add($item) } } }
                     'floatbean' { if ($packages -notcontains 'floatbean') { $packages.Add('floatbean') } }
                 }
             }

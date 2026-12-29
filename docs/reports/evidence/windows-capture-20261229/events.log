@@ -1,0 +1,91 @@
+initial status=浮豆已启动，等待快捷键或托盘命令 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+island-start status=正在取景截图 editor=false island=false hidden=4 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+island-end status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+crop status=编辑器未打开 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray1 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray2 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray3 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray4 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray5 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray6 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray7 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+tray8 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+selected status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=0 revision=Revision(3) selecting=false choices=[] len=2052000 safe=false
+annotation status=标注已添加 editor=true island=true hidden=0 stickers=0 revision=Revision(6) selecting=false choices=[] len=2052000 safe=false
+undone status=已撤销 editor=true island=true hidden=0 stickers=0 revision=Revision(7) selecting=false choices=[] len=2052000 safe=false
+redone status=已重做 editor=true island=true hidden=0 stickers=0 revision=Revision(8) selecting=false choices=[] len=2052000 safe=false
+failed status=未保存，请换个位置，图片仍在 editor=true island=true hidden=0 stickers=0 revision=Revision(8) selecting=false choices=[] len=2052000 safe=false
+saved status=PNG 已保存 editor=true island=true hidden=0 stickers=0 revision=Revision(8) selecting=false choices=[] len=2052000 safe=false
+copied status=已复制图片到剪贴板 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+island-reentry status=正在取景截图 editor=false island=false hidden=4 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+crop2 status=编辑器未打开 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+sticker status=编辑器未打开 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-reentry status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-result status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+first status=未能隐藏浮豆窗口，已停止截图，请重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+second status=正在取景截图 editor=false island=false hidden=4 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+first status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-fixed status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+during status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+again status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+hotkey status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+wake status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+display-awake status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+awake2 status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+animated status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+hotkey2 status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+observed status=截图超时，请稍后重试 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+first status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(1) selecting=true choices=[] len=33177600 safe=false
+escape status=编辑器已取消 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-after status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+selected-after status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=0 revision=Revision(3) selecting=false choices=[] len=2052000 safe=true
+annotated status=标注已添加 editor=true island=true hidden=0 stickers=0 revision=Revision(6) selecting=false choices=[] len=2052000 safe=true
+fail-result status=未保存，请换个位置，图片仍在 editor=true island=true hidden=0 stickers=0 revision=Revision(10) selecting=false choices=[] len=2052000 safe=true
+saved-again status=PNG 已保存 editor=true island=true hidden=0 stickers=0 revision=Revision(10) selecting=false choices=[] len=2052000 safe=true
+copy-result status=已复制图片到剪贴板 editor=false island=true hidden=0 stickers=0 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+hotkey-after status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(3) selecting=true choices=[] len=33177600 safe=false
+hotkey-crop status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=0 revision=Revision(4) selecting=false choices=[] len=2052000 safe=true
+annotated status=标注已添加 editor=true island=true hidden=0 stickers=0 revision=Revision(7) selecting=false choices=[] len=2052000 safe=true
+pin-result status=贴图已创建：1 editor=false island=true hidden=0 stickers=1 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+export-result status=贴图已保存 editor=false island=true hidden=0 stickers=1 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+next status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=1 revision=Revision(4) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=1 revision=Revision(5) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：2 editor=false island=true hidden=0 stickers=2 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-pin3 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=2 revision=Revision(5) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=2 revision=Revision(6) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：3 editor=false island=true hidden=0 stickers=3 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-pin4 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=3 revision=Revision(6) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=3 revision=Revision(7) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：4 editor=false island=true hidden=0 stickers=4 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-pin5 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=4 revision=Revision(7) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=4 revision=Revision(8) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：5 editor=false island=true hidden=0 stickers=5 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-pin6 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=5 revision=Revision(8) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=5 revision=Revision(9) selecting=false choices=[] len=2052000 safe=true
+pinned status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=5 revision=Revision(9) selecting=false choices=[1, 2, 3, 4, 5] len=2052000 safe=true
+closed status=可继续创建新贴图 editor=true island=true hidden=0 stickers=4 revision=Revision(9) selecting=false choices=[] len=2052000 safe=true
+replaced status=贴图已创建：6 editor=false island=true hidden=0 stickers=5 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+first status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=0 revision=Revision(1) selecting=true choices=[] len=33177600 safe=false
+enter-result status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=0 revision=Revision(2) selecting=false choices=[] len=2052000 safe=true
+annotated status=标注已添加 editor=true island=true hidden=0 stickers=0 revision=Revision(5) selecting=false choices=[] len=2052000 safe=true
+pin-fixed status=贴图已创建：1 editor=false island=true hidden=0 stickers=1 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-fix2 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=1 revision=Revision(2) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=1 revision=Revision(3) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：2 editor=false island=true hidden=0 stickers=2 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-fix3 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=2 revision=Revision(3) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=2 revision=Revision(4) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：3 editor=false island=true hidden=0 stickers=3 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-fix4 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=3 revision=Revision(4) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=3 revision=Revision(5) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：4 editor=false island=true hidden=0 stickers=4 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+tray-fix5 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=4 revision=Revision(5) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=4 revision=Revision(6) selecting=false choices=[] len=2052000 safe=false
+reset status=编辑器已取消 editor=false island=true hidden=0 stickers=4 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+retry5 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=4 revision=Revision(6) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=4 revision=Revision(7) selecting=false choices=[] len=2052000 safe=true
+pinned status=贴图已创建：5 editor=false island=true hidden=0 stickers=5 revision=Revision(0) selecting=false choices=[] len=0 safe=false
+retry6 status=请拖动框选需要的区域 editor=true island=false hidden=4 stickers=5 revision=Revision(7) selecting=true choices=[] len=33177600 safe=false
+chosen status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=5 revision=Revision(8) selecting=false choices=[] len=2052000 safe=true
+pinned status=已选择 1140×450 像素区域 editor=true island=true hidden=0 stickers=5 revision=Revision(8) selecting=false choices=[1, 2, 3, 4, 5] len=2052000 safe=true
+closed-final status=可继续创建新贴图 editor=true island=true hidden=0 stickers=4 revision=Revision(8) selecting=false choices=[] len=2052000 safe=true
+final status=贴图已创建：6 editor=false island=true hidden=0 stickers=5 revision=Revision(0) selecting=false choices=[] len=0 safe=false

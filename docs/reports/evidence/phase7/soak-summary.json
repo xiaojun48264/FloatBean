@@ -1,0 +1,40 @@
+{
+  "windows_sampler_memory_frame": {
+    "hourly_median_mib": [
+      7.62109375,
+      2.7734375,
+      2.75390625,
+      2.75390625,
+      2.8203125,
+      2.810546875,
+      2.81640625,
+      2.8046875
+    ],
+    "growth_mib": -4.81640625,
+    "peak_mib": 8.296875,
+    "resource": "handles",
+    "first": 252,
+    "last": 250,
+    "peak": 252
+  },
+  "x11_capture": {
+    "hourly_median_mib": [
+      22.98046875,
+      22.98046875,
+      22.98046875,
+      22.98046875,
+      22.98046875,
+      22.98046875,
+      22.98046875,
+      22.98046875
+    ],
+    "growth_mib": 0.0,
+    "peak_mib": 22.98046875,
+    "resource": "fd_count",
+    "first": 5,
+    "last": 5,
+    "peak": 5
+  },
+  "sampler_read_p95_us": 8558,
+  "x11_cycle_p95_ms": 107
+}

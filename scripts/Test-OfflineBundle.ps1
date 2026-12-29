@@ -22,6 +22,15 @@ try {
   & pwsh -NoProfile -File (Join-Path $root 'scripts/Verify-OfflineBundle.ps1') -BundleDirectory $bundle -TrustedSignature 'test-signature' -ReportPath $verification
   $verificationData = Get-Content $verification -Raw | ConvertFrom-Json
   if ($verificationData.signature_verified -ne $false -or $verificationData.signature_status -ne 'declared-signature-unverified') { throw 'bundle verification overstated signature evidence' }
+  $extra = Join-Path $bundle '.unexpected.dll'
+  Set-Content -LiteralPath $extra -Value 'unlisted'
+  if ($IsWindows) { [IO.File]::SetAttributes($extra, [IO.FileAttributes]::Hidden) }
+  try {
+    & "$PSScriptRoot/Verify-OfflineBundle.ps1" -BundleDirectory $bundle -TrustedSignature 'test-signature'
+    throw 'hidden file accepted'
+  } catch {
+    if ($_.Exception.Message -notlike 'Unexpected bundle files:*') { throw }
+  } finally { Remove-Item -LiteralPath $extra -Force }
   Add-Content -LiteralPath (Join-Path $bundle 'floatbean.exe') -Value 'tamper'
   & pwsh -NoProfile -File (Join-Path $root 'scripts/Verify-OfflineBundle.ps1') -BundleDirectory $bundle -TrustedSignature 'test-signature' 2>$null
   if ($LASTEXITCODE -eq 0) { throw 'tampered bundle accepted' }

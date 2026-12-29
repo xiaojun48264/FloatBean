@@ -722,7 +722,7 @@ fn draw_annotations(
         let color = match annotation.kind {
             AnnotationKind::Rectangle => [255, 96, 96, 255],
             AnnotationKind::Ellipse => [255, 190, 80, 255],
-            AnnotationKind::Arrow => [100, 180, 255, 255],
+            AnnotationKind::Arrow => [255, 71, 65, 255],
             AnnotationKind::Brush => [100, 240, 150, 255],
             AnnotationKind::Text(_) => [230, 54, 30, 255],
         };
@@ -776,29 +776,27 @@ fn draw_annotations(
                 let y1 = rect
                     .y
                     .saturating_add(i32::try_from(rect.height).unwrap_or(1) - 1);
-                draw_line(out, row, extent, x0, y0, x1, y1, color);
                 if matches!(annotation.kind, AnnotationKind::Arrow) {
-                    draw_line(
-                        out,
-                        row,
-                        extent,
-                        x1,
-                        y1,
-                        x1.saturating_sub(3),
-                        y1.saturating_sub(1),
-                        color,
-                    );
-                    draw_line(
-                        out,
-                        row,
-                        extent,
-                        x1,
-                        y1,
-                        x1.saturating_sub(1),
-                        y1.saturating_sub(3),
-                        color,
-                    );
+                    let dx = f64::from(x1 - x0);
+                    let dy = f64::from(y1 - y0);
+                    let length = dx.hypot(dy).max(1.0);
+                    let head = (length * 0.22).clamp(1.0, 22.0);
+                    let (ux, uy) = (dx / length, dy / length);
+                    let stroke = |out: &mut [u8], x: i32, y: i32, ink| {
+                        for offset in -1..=1 {
+                            let ox = if ux < uy { offset } else { 0 };
+                            let oy = if ux < uy { 0 } else { offset };
+                            draw_line(out, row, extent, x + ox, y + oy, x1 + ox, y1 + oy, ink);
+                        }
+                    };
+                    stroke(out, x0, y0, color);
+                    for side in [-1.0, 1.0] {
+                        let x = f64::from(x1) - head * (ux + side * uy * 0.5);
+                        let y = f64::from(y1) - head * (uy - side * ux * 0.5);
+                        stroke(out, x.round() as i32, y.round() as i32, color);
+                    }
                 } else {
+                    draw_line(out, row, extent, x0, y0, x1, y1, color);
                     draw_line(
                         out,
                         row,

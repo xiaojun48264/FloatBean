@@ -117,8 +117,12 @@ impl Panel {
         if let Some(handle) = &self.pin {
             let close = self.close_pin.clone();
             handle.update(move |s, _| *s = Pin { value, close });
+            let was_pinned = self.pinned;
             self.pinned = true;
             self.pinned_from = owner;
+            if !was_pinned {
+                handle.place(rune::ScreenEdge::Top, 88.);
+            }
             handle.show();
         }
     }

@@ -19,6 +19,21 @@ foreach ($item in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','crates','.c
     $sourceItem = Join-Path $source $item
     if (Test-Path -LiteralPath $sourceItem) { Copy-Item -LiteralPath $sourceItem -Destination $work -Recurse }
 }
+# Copy only compile-time inputs. Never stage the installed models or engine targets.
+foreach ($item in @('assets/brand/FloatBean-white.ico','assets/brand/FloatBean-white.png',
+    'assets/brand/FloatBean.svg','assets/brand/IslandPreview.png','engines/hy-mt3/files.sha256',
+    'engines/marian/Cargo.toml','engines/marian/Cargo.lock','engines/marian/files.sha256',
+    'engines/marian/src/lib.rs','engines/marian/src/identity.rs')) {
+    $dest = Join-Path $work $item
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+    Copy-Item -LiteralPath (Join-Path $source $item) -Destination $dest
+}
+# Git can check out manifests as LF or CRLF. Hash the exact normalized files Cargo reads.
+foreach ($file in Get-ChildItem -LiteralPath $work -File -Recurse -Force) {
+    if ($file.Name -in @('Cargo.toml','Cargo.lock','rust-toolchain.toml')) {
+        [IO.File]::WriteAllText($file.FullName, [IO.File]::ReadAllText($file.FullName).Replace("`r`n","`n"))
+    }
+}
 $out = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { $base }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $csv = Join-Path $out 'samples.csv'
@@ -39,9 +54,8 @@ $scopePackagesByName = @{
 $scopePackages = @($scopePackagesByName[$Scope])
 $detector = Join-Path $PSScriptRoot 'Get-AffectedPackages.ps1'
 $detectorScope = if ($ChangedPath.Count -gt 0) { 'Changed' } else { $Scope }
-$detectorArgs = @('-NoProfile','-File',$detector,'-Root',$source,'-Scope',$detectorScope)
-if ($ChangedPath.Count -gt 0) { $detectorArgs += '-ChangedPath'; $detectorArgs += $ChangedPath }
-$affected = (@(& pwsh @detectorArgs) -join "`n" | ConvertFrom-Json)
+
+$affected = (@(& $detector -Root $source -Scope $detectorScope -ChangedPath $ChangedPath) -join "`n" | ConvertFrom-Json)
 $detectedPackages = @($affected.packages | ForEach-Object { [string]$_ } | Sort-Object -Unique)
 $affectedPackages = if ($ChangedPath.Count -gt 0) { @($detectedPackages | Where-Object { $_ -in $scopePackages }) } else { @($scopePackages) }
 if ($affectedPackages.Count -eq 0) { $affectedPackages = @($scopePackages) }
@@ -54,9 +68,9 @@ function Get-RelativePath {
 }
 
 function Get-InputHashes {
-    $files = @(Get-ChildItem -LiteralPath $work -Recurse -File | Where-Object {
+    $files = @(Get-ChildItem -LiteralPath $work -Recurse -Force -File | Where-Object {
         $_.Name -in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','build.rs') -or
-        $_.FullName -match '[\\/]\.cargo[\\/]' -or $_.Extension -eq '.rs'
+        $_.FullName -match '[\\/]\.cargo[\\/]' -or $_.Extension -in @('.rs','.py','.swift','.rc','.tsv','.sha256','.ico','.png','.svg')
     } | Sort-Object FullName)
     $entries = @($files | ForEach-Object {
         [pscustomobject]@{ path = Get-RelativePath $_.FullName; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
@@ -211,6 +225,12 @@ function Invoke-BuildCommand {
     }
     $rows.Add($record); $record | Export-Csv -LiteralPath $csv -Encoding utf8 -Append
     Write-Output "$Scene #$Trial $elapsed ms Rune=$runeUnits"
+    if ($Scene -like '*_core_test' -and @($units | Where-Object { $_ -match '^\s*(Compiling|Checking)\s+(rune|windows|fb-win|fb-language)(-|\s)' }).Count) {
+        throw "Unexpected platform, UI or language dependency in $Scene"
+    }
+    if ($Scene -eq 'edit_ui_dev' -and !($units -match '^\s*Compiling\s+floatbean\s')) {
+        throw "UI edit did not rebuild the desktop entry: $log"
+    }
     if ($exitCode -ne 0) { throw "构建失败，请检查 $log" }
     if ($Scene -like 'edit_*' -and $units.Count -eq 0) { throw "源码变更未触发编译，请检查 $log" }
 }
@@ -237,14 +257,18 @@ try {
     $toolchain = @(Get-Content (Join-Path $base 'toolchain.txt')); $lockHash = (Get-FileHash (Join-Path $work 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant()
     $inputHashes = Get-InputHashes; $manifestEntries = @($inputHashes.files | Where-Object { $_.path -match '(^|/)Cargo\.toml$|(^|/)Cargo\.lock$|(^|/)rust-toolchain\.toml$' })
     $manifestLines = @($manifestEntries | ForEach-Object { "$($_.path)=$($_.sha256)" }); $manifestSha = [Convert]::ToHexString(([Security.Cryptography.SHA256]::HashData($utf8.GetBytes(($manifestLines -join "`n"))))).ToLowerInvariant()
-    $cacheKey = "windows-msvc|$($toolchain | Where-Object { $_ -match '^rustc ' } | Select-Object -First 1)|$preset|$Workers|$lockHash|$($inputHashes.digest)"
-    $stamp = [ordered]@{ format=2; preset=$preset; scope=$Scope; scope_packages=$scopePackages; jobs=$Workers; rounds=$Rounds; affected_packages=$affectedPackages; cache_key=$cacheKey; toolchain=$toolchain; lock_sha256=$lockHash; manifest_sha256=$manifestSha; build_input_sha256=$inputHashes.digest; input_files=$inputHashes.files }
+    $flags = @('RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET','CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS','CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER','CARGO_INCREMENTAL','RUSTC_WRAPPER','LINK') |
+        ForEach-Object { "$_=$([Environment]::GetEnvironmentVariable($_))" }
+    $flagsHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes(($flags -join "`n"))))
+    $cacheKey = "windows-msvc|$($toolchain | Where-Object { $_ -match '^rustc ' } | Select-Object -First 1)|$preset|$Workers|$lockHash|$flagsHash|$($inputHashes.digest)"
+    $stamp = [ordered]@{ format=2; flags_sha256=$flagsHash; preset=$preset; scope=$Scope; scope_packages=$scopePackages; jobs=$Workers; rounds=$Rounds; affected_packages=$affectedPackages; cache_key=$cacheKey; toolchain=$toolchain; lock_sha256=$lockHash; manifest_sha256=$manifestSha; build_input_sha256=$inputHashes.digest; input_files=$inputHashes.files }
     $stamp | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $stampPath -Encoding utf8
     $runCore = $Scope -in @('Core','Full'); $runDesktop = $Scope -in @('UI','Windows','Full'); $runLanguage = $Scope -in @('Language','Full')
     if ($runCore) {
-        $env:CARGO_TARGET_DIR = Join-Path $base 'core-target'; Invoke-BuildCommand 'cold_core_test' 1 $scopeTest
-        foreach ($i in 1..$Rounds) { Invoke-BuildCommand 'warm_core_test' $i $scopeTest }
-        foreach ($i in 1..$Rounds) { $replacement = if ($i % 2 -eq 1) { '// architecture-check-alt' } else { '// architecture-check' }; Set-BuildVariant $core $coreText '// architecture-check' $replacement; Invoke-BuildCommand 'edit_core_test' $i $scopeTest; [IO.File]::WriteAllText($core,$coreText,$utf8) }
+        $coreTest = Add-PackageArguments @('test','--all-targets') @('fb-core','fb-metrics','fb-image','fb-wire')
+        $env:CARGO_TARGET_DIR = Join-Path $base 'core-target'; Invoke-BuildCommand 'cold_core_test' 1 $coreTest
+        foreach ($i in 1..$Rounds) { Invoke-BuildCommand 'warm_core_test' $i $coreTest }
+        foreach ($i in 1..$Rounds) { $replacement = if ($i % 2 -eq 1) { '// architecture-check-alt' } else { '// architecture-check' }; Set-BuildVariant $core $coreText '// architecture-check' $replacement; Invoke-BuildCommand 'edit_core_test' $i $coreTest; [IO.File]::WriteAllText($core,$coreText,$utf8) }
     }
     $env:CARGO_TARGET_DIR = Join-Path $base 'affected-target'; Invoke-BuildCommand 'cold_affected' 1 $affectedArgs
     foreach ($i in 1..$Rounds) { Invoke-BuildCommand 'warm_affected' $i $affectedArgs }

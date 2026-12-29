@@ -1,0 +1,654 @@
+{
+  "format": 1,
+  "generated_at_utc": "2026-12-29T13:17:19.3614055Z",
+  "status": "failed",
+  "release_allowed": false,
+  "reports": [
+    "G:\\FloatBean\\docs\\reports\\T18-install-lifecycle.md",
+    "G:\\FloatBean\\docs\\reports\\T19-desktop-r3.md",
+    "G:\\FloatBean\\docs\\reports\\T20-language-privacy-r4.md",
+    "G:\\FloatBean\\docs\\reports\\T21-runtime-performance.md",
+    "G:\\FloatBean\\docs\\reports\\T23-release-candidate.md"
+  ],
+  "records": [
+    {
+      "report": "T18-install-lifecycle.md",
+      "item": "Debug 隔离安装与恢复",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[安装日志](evidence/windows-install-20261229.txt)，同字节包目录切换"
+    },
+    {
+      "report": "T18-install-lifecycle.md",
+      "item": "正式生命周期",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "未签名，缺真实跨版本升级回退、设置迁移、系统卸载及重装"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "I01–I07 桌面入口",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "三入口有实机画面，通知点击、改绑、重启和混合 DPI 待验"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "M01–M06 监控",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "五类真实计数器、90 秒暂停切频通过，缺跨卷和设备矩阵"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "C01–C04 截图编辑导出",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "[4K、150% 实机截图及像素核对](Windows-Capture-Phase1.md)。缺混合 DPI、跨屏、物理热插拔和部分异常场景"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "S01–S02 性能曲线",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "勾选、取消、16 秒预览一致，指定峰值与延迟导出待验"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "A01 辅助功能",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "UI accessibility 测试通过，缺真实高对比和 200% 会话证据"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "划词受保护输入与空选区",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "`fb-core/tests/selection.rs`、Windows UIA worker 流程"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "任务取消、迟到回包和重启票据",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "`fb-language/tests/tasks.rs` 11 项队列与离线桥测试"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "出站标志和诊断脱敏",
+      "status": "blocked",
+      "status_raw": "组件通过",
+      "evidence": "TranslationService `network_accessed == false` 与诊断测试"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "标准安装后真实断网会话",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "当前环境没有可留存的标准安装包和独立 Windows 断网会话"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "本地 Q6",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[基线](../architecture/verification/results/production-baseline.csv) · [首轮](evidence/phase7/sample.csv) · [复测](evidence/phase7/recheck.csv) · [比较报告](evidence/phase7/q6.json)"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "Windows 语言服务延迟基线",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "真实 Release 子进程，冷、热分列，保留内容检查失败"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "英文 OCR 首尾词校验",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "三组各 51 次均未同时命中 garden 和 soon"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "英译中 3 秒目标",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "两轮热 P95 为 5.133 s、4.505 s。延迟作为优化基线，不代替正确性判断"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "Windows 监控与内存帧长稳",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "28800.01 秒，28800 条计数器记录，240 轮，缺组 0，崩溃 0"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "X11 隔离原生取景长稳",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "28800.00 秒，240 轮，失败 0，崩溃 0"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "Windows 正式安装物全进程及桌面入口",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "缺指定基准机、受控交互桌面、相同签名候选及多设备验证"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[悬停总览](evidence/windows-desktop-20261229/before.png)与 250 ms 回归，冷启动前台连续输入和焦点待验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[动效采样](FloatBean-Island-Visual.md)及定时器回归，缺新版 300/200/450 ms 返回序列逐帧复核"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[桌面](Windows-Desktop-Phase3.md)两种 Esc 回归，缺真实前台接收与主动逐层退出联合验证"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[通知](Windows-Desktop-Phase3.md)修复过期点击，截止时间回归通过，缺实机点击、忽略与聚焦"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I05",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[设置](Windows-Desktop-Phase3.md)六项顺序、重载有测试，缺磁盘和内存选择后真实重启动效"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I06",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[20 次单屏探针](evidence/windows-desktop-20261229/native.log)，缺三种多屏模式、全屏隐藏和拔屏恢复"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I07",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[托盘](evidence/windows-desktop-20261229/menu.png)可用，缺预占、改键只触发一次与二次启动组合"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[CPU 详情](evidence/windows-desktop-20261229/cpu.png)可翻页，八核 12.5% 和内存 62.5% 仅注入回归，缺同屏核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[监控](Windows-Desktop-Phase3.md)双卡注入与显存分列，缺实卡切换、缺温度和历史隔离核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[五类计数器](evidence/windows-desktop-20261229/live.log)已读，缺跨盘卷去重与 12/3 MB/s、75% 详情联验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[监控](Windows-Desktop-Phase3.md)重置注入回归，缺 2 MB/s 后切真实网卡断点核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M05",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[90.64 秒](evidence/windows-desktop-20261229/long.log)暂停 8 秒并切频，五类各 42 点有缺口，未调系统时钟"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M06",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[换盘](Windows-Desktop-Phase3.md)同号替换仅注入，缺外接盘实插和温度权限降级"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[超时后取景成功](Windows-Capture-Phase1.md)，缺左副屏 150% 与主屏 100% 标尺四角和边界"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C02",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[单屏编辑](Windows-Capture-Phase1.md)撤销重做后同版保存和复制，513000 像素一致。[阶段八复核](evidence/phase8/c02.txt)保存、剪贴板和另次贴图 PNG 字节一致"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[取消与重试](Windows-Capture-Phase1.md)剪贴板不变，错误路径后换路径成功，只读文件回归通过，缺只读目录 ACL"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C04",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "[首贴失败、重试出现](Windows-Desktop-Phase3.md)，150% 初始尺寸异常，换算修复仅单测，未确认双击复位及跨屏。五张上限与第六张选择有实测"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[双向与钉住](Windows-Translation-Phase2.md)、[隔离安装推理](T20-language-privacy-r4.md)，缺签名候选整机断网连续审计，英文长句失败见 Q01"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[受保护输入与手输](Windows-Translation-Phase2.md)通过，缺真实切窗及剪贴板序号对照"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[撤权](T20-language-privacy-r4.md)补编码后复核，临时文件、剪贴板和贴图回滚通过，缺系统调用中竞态及连续改语言联验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[空白、损坏、取消](Windows-Translation-Phase2.md)及[中断恢复](T20-language-privacy-r4.md)有覆盖，缺运行中换包及全程出站观察"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "S01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[16 秒预览相同](Windows-Desktop-Phase3.md)，缺 T 前后指定峰值与 20 秒换设备、改文后导出"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "S02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[取消曲线](evidence/windows-desktop-20261229/off.png)与 18 秒冻结分开测，缺译文联动及暂停至空历史实机检查"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "P01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[容器 94 次采样无命中](T20-language-privacy-r4.md)，缺整机零发送、真锁屏解锁、异常退出重启和文件留存"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "A01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[键盘语义及双倍布局回归](Windows-Desktop-Phase3.md)，缺系统高对比、200%、读屏和纯键盘翻译"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "Q01",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "[性能原始记录](T21-runtime-performance.md)三组各 51 次英文 OCR 首尾词未同时命中，英译中热 P95 5.133→4.505 秒仍超 3 秒。两组各 8 小时 240 轮仅组件覆盖"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R0",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[规则回归](evidence/phase8/R0.json)"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R1",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[Full 与验证工程](evidence/phase8/R1.json)"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R2",
+      "status": "passed",
+      "status_raw": "通过",
+      "evidence": "[工作区默认测试](evidence/phase8/tests.log)，忽略项不计通过，另见 T20 故障注入"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R3",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[Windows 单屏](T19-desktop-r3.md) GTX 1650 SUPER、3840×2160、150%。首帧超时修复待冷启动复测，托盘系统面板残留、首贴、多屏和辅助功能未关闭"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R4",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[安装](T18-install-lifecycle.md)、[隐私](T20-language-privacy-r4.md)、[性能](T21-runtime-performance.md)分环境执行，缺同一正式安装物全流程及兼容性证明"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "U01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "无有效试用记录，三个任务均未执行，误分享次数未知"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "V01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[原片对照](FloatBean-Island-Visual.md)为验证宿主，横滑旧底色、曲线图例及修复后新版实机录制待复核"
+    }
+  ],
+  "blockers": [
+    {
+      "report": "T18-install-lifecycle.md",
+      "item": "正式生命周期",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "未签名，缺真实跨版本升级回退、设置迁移、系统卸载及重装"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "I01–I07 桌面入口",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "三入口有实机画面，通知点击、改绑、重启和混合 DPI 待验"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "M01–M06 监控",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "五类真实计数器、90 秒暂停切频通过，缺跨卷和设备矩阵"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "C01–C04 截图编辑导出",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "[4K、150% 实机截图及像素核对](Windows-Capture-Phase1.md)。缺混合 DPI、跨屏、物理热插拔和部分异常场景"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "S01–S02 性能曲线",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "勾选、取消、16 秒预览一致，指定峰值与延迟导出待验"
+    },
+    {
+      "report": "T19-desktop-r3.md",
+      "item": "A01 辅助功能",
+      "status": "blocked",
+      "status_raw": "部分通过",
+      "evidence": "UI accessibility 测试通过，缺真实高对比和 200% 会话证据"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "出站标志和诊断脱敏",
+      "status": "blocked",
+      "status_raw": "组件通过",
+      "evidence": "TranslationService `network_accessed == false` 与诊断测试"
+    },
+    {
+      "report": "T20-language-privacy-r4.md",
+      "item": "标准安装后真实断网会话",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "当前环境没有可留存的标准安装包和独立 Windows 断网会话"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "Windows 正式安装物全进程及桌面入口",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "缺指定基准机、受控交互桌面、相同签名候选及多设备验证"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[悬停总览](evidence/windows-desktop-20261229/before.png)与 250 ms 回归，冷启动前台连续输入和焦点待验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[动效采样](FloatBean-Island-Visual.md)及定时器回归，缺新版 300/200/450 ms 返回序列逐帧复核"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[桌面](Windows-Desktop-Phase3.md)两种 Esc 回归，缺真实前台接收与主动逐层退出联合验证"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[通知](Windows-Desktop-Phase3.md)修复过期点击，截止时间回归通过，缺实机点击、忽略与聚焦"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I05",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[设置](Windows-Desktop-Phase3.md)六项顺序、重载有测试，缺磁盘和内存选择后真实重启动效"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I06",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[20 次单屏探针](evidence/windows-desktop-20261229/native.log)，缺三种多屏模式、全屏隐藏和拔屏恢复"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "I07",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[托盘](evidence/windows-desktop-20261229/menu.png)可用，缺预占、改键只触发一次与二次启动组合"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[CPU 详情](evidence/windows-desktop-20261229/cpu.png)可翻页，八核 12.5% 和内存 62.5% 仅注入回归，缺同屏核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[监控](Windows-Desktop-Phase3.md)双卡注入与显存分列，缺实卡切换、缺温度和历史隔离核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[五类计数器](evidence/windows-desktop-20261229/live.log)已读，缺跨盘卷去重与 12/3 MB/s、75% 详情联验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[监控](Windows-Desktop-Phase3.md)重置注入回归，缺 2 MB/s 后切真实网卡断点核对"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M05",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[90.64 秒](evidence/windows-desktop-20261229/long.log)暂停 8 秒并切频，五类各 42 点有缺口，未调系统时钟"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "M06",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[换盘](Windows-Desktop-Phase3.md)同号替换仅注入，缺外接盘实插和温度权限降级"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[超时后取景成功](Windows-Capture-Phase1.md)，缺左副屏 150% 与主屏 100% 标尺四角和边界"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[取消与重试](Windows-Capture-Phase1.md)剪贴板不变，错误路径后换路径成功，只读文件回归通过，缺只读目录 ACL"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[双向与钉住](Windows-Translation-Phase2.md)、[隔离安装推理](T20-language-privacy-r4.md)，缺签名候选整机断网连续审计，英文长句失败见 Q01"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[受保护输入与手输](Windows-Translation-Phase2.md)通过，缺真实切窗及剪贴板序号对照"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L03",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[撤权](T20-language-privacy-r4.md)补编码后复核，临时文件、剪贴板和贴图回滚通过，缺系统调用中竞态及连续改语言联验"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "L04",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[空白、损坏、取消](Windows-Translation-Phase2.md)及[中断恢复](T20-language-privacy-r4.md)有覆盖，缺运行中换包及全程出站观察"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "S01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[16 秒预览相同](Windows-Desktop-Phase3.md)，缺 T 前后指定峰值与 20 秒换设备、改文后导出"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "S02",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[取消曲线](evidence/windows-desktop-20261229/off.png)与 18 秒冻结分开测，缺译文联动及暂停至空历史实机检查"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "P01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[容器 94 次采样无命中](T20-language-privacy-r4.md)，缺整机零发送、真锁屏解锁、异常退出重启和文件留存"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "A01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[键盘语义及双倍布局回归](Windows-Desktop-Phase3.md)，缺系统高对比、200%、读屏和纯键盘翻译"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R3",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[Windows 单屏](T19-desktop-r3.md) GTX 1650 SUPER、3840×2160、150%。首帧超时修复待冷启动复测，托盘系统面板残留、首贴、多屏和辅助功能未关闭"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "R4",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[安装](T18-install-lifecycle.md)、[隐私](T20-language-privacy-r4.md)、[性能](T21-runtime-performance.md)分环境执行，缺同一正式安装物全流程及兼容性证明"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "U01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "无有效试用记录，三个任务均未执行，误分享次数未知"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "V01",
+      "status": "blocked",
+      "status_raw": "受阻",
+      "evidence": "[原片对照](FloatBean-Island-Visual.md)为验证宿主，横滑旧底色、曲线图例及修复后新版实机录制待复核"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "英文 OCR 首尾词校验",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "三组各 51 次均未同时命中 garden 和 soon"
+    },
+    {
+      "report": "T21-runtime-performance.md",
+      "item": "英译中 3 秒目标",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "两轮热 P95 为 5.133 s、4.505 s。延迟作为优化基线，不代替正确性判断"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "C04",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "[首贴失败、重试出现](Windows-Desktop-Phase3.md)，150% 初始尺寸异常，换算修复仅单测，未确认双击复位及跨屏。五张上限与第六张选择有实测"
+    },
+    {
+      "report": "T23-release-candidate.md",
+      "item": "Q01",
+      "status": "failed",
+      "status_raw": "失败",
+      "evidence": "[性能原始记录](T21-runtime-performance.md)三组各 51 次英文 OCR 首尾词未同时命中，英译中热 P95 5.133→4.505 秒仍超 3 秒。两组各 8 小时 240 轮仅组件覆盖"
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # 离线翻译候选模型评估
 
-本报告记录在现有 Marian 引擎质量门之前进行的候选模型检查。评估没有修改生产代码、发布门槛或固定语料，也没有提交模型权重或缓存。Hy-MT3 的独立 ORT CPU 预测作为审查证据归档在 [`hy-mt3-genai`](hy-mt3-genai/) 目录，未被生产服务读取。
+本报告记录历史 Marian 阶段的候选模型检查。当前生产路径见[Windows 双向实测](Windows-Translation-Phase2.md)。评估没有修改生产代码、发布门槛或固定语料，也没有提交模型权重或缓存。Hy-MT3 的独立 ORT CPU 预测作为审查证据归档在 [`hy-mt3-genai`](hy-mt3-genai/) 目录，未被生产服务读取。
 
 ## 判定标准
 
@@ -96,7 +96,7 @@ Tri 的 ONNX/CPU 转换成功，但质量远低于发布门槛，不能接入生
 
 ## 结论
 
-Neurora、Haidass、DDDSSS、Tri 和 Hy-MT3 两个方向都未达到 95% 整体和 20/20 关键项。Hy-MT3 和 Tri 已完成独立 ORT GenAI INT4 CPU 转换和可加载性验证，但质量仍严重不达标。MADLAD-400 的 ORT CPU builder 不支持，不能把 GGUF 文件误称为已集成的 ONNX 服务。本次评估不改变翻译质量门，也不恢复划词、结果卡或托盘翻译入口。R3/R4 实机验收继续冻结，直到出现双向均通过的模型并完成许可、断网、冷启动和桌面端到端复核。
+Neurora、Haidass、DDDSSS、Tri 和 Hy-MT3 两个方向都未达到 95% 整体和 20/20 关键项。Hy-MT3 和 Tri 已完成独立 ORT GenAI INT4 CPU 转换和可加载性验证，但质量仍严重不达标。MADLAD-400 的 ORT CPU builder 不支持，不能把 GGUF 文件误称为已集成的 ONNX 服务。当时的入口关闭决定已被阶段二取代。当前 Hy-MT3 入口按资源可用性启用，准确度单独复测，R3/R4 继续推进。
 
 ## 复现记录
 

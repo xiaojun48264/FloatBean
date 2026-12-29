@@ -25,6 +25,34 @@ mod key_tests {
         assert!(editor_key(s, &event, &mut Tx::default()));
     }
     #[test]
+    fn translated_portrait_is_centered_and_keeps_actions_inside_editor() {
+        let mut s = EditorSnapshot::new(240, 640, Revision::new(1));
+        s.set_screenshot_available(true);
+        s.set_original(Revision::new(1), "Retry.");
+        s.set_translation("请重试。".repeat(80));
+        s.can_translate = true;
+        s.chart_available = [true; 5];
+        let mut rt = rune::Runtime::new(
+            s,
+            editor_overlay_view,
+            (900., 680.),
+            rune::Env::new(false, 2.),
+        );
+        rt.frame(0.);
+        let bounds = |key: &str| rt.presented(key).unwrap().0;
+        let [x, y, w, h] = bounds("editor-pixel-grid");
+        let [cx, cy, cw, _] = bounds("screenshot-translation-card");
+        assert!((x + w / 2. - cx - cw / 2.).abs() < 1.);
+        assert!(y + h <= cy);
+        assert_eq!(
+            bounds("editor-close-language")[0],
+            bounds("copy-language")[0]
+        );
+        let [_, top, _, height] = bounds("editor-copy");
+        assert!(top + height <= 680.);
+    }
+
+    #[test]
     fn screenshot_result_exposes_direct_actions_only_for_valid_pixels() {
         let mut s = EditorSnapshot::new(1920, 1080, Revision::new(1));
         s.set_screenshot_available(true);
@@ -612,10 +640,15 @@ pub struct RuneEditorSurface {
     handle: rune::OverlayHandle<EditorOverlayState>,
     snapshot: EditorSnapshot,
     visible: bool,
+    hidden: Arc<AtomicBool>,
 }
 
 impl RuneEditorSurface {
     pub(crate) fn hide_confirmed(&mut self, done: impl FnOnce() + Send + 'static) {
+        if self.hidden.load(Ordering::Acquire) {
+            done();
+            return;
+        }
         self.hide();
         self.handle.after_hidden(move |_, _| done());
     }
@@ -625,6 +658,7 @@ impl RuneEditorSurface {
             handle,
             snapshot,
             visible: false,
+            hidden: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -637,14 +671,21 @@ impl RuneEditorSurface {
     }
 
     pub fn show(&mut self) {
+        // A late acknowledgement from a previous presentation must not clear this one.
+        self.hidden = Arc::new(AtomicBool::new(false));
         self.handle.show();
         self.handle.request_keys();
         self.visible = true;
     }
 
     pub fn hide(&mut self) {
-        self.handle.hide();
-        self.visible = false;
+        if self.visible {
+            self.handle.hide();
+            let hidden = self.hidden.clone();
+            self.handle
+                .after_hidden(move |_, _| hidden.store(true, Ordering::Release));
+            self.visible = false;
+        }
     }
 
     pub fn set_status(&mut self, status: String) {
@@ -707,16 +748,36 @@ impl RuneEditorSurface {
     }
 }
 
-fn tool_button(key: &'static str, label: &'static str, tool: EditorTool) -> El {
+fn editor_button(key: &'static str, label: &str, width: f32, active: bool) -> El {
     el().key(key)
-        .w(81.0)
-        .h(32.0)
+        .role("button")
+        .label(label.to_owned())
+        .size(width, 32.)
+        .radius(8.)
+        .center()
+        .fill(Color::srgb(if active { 0x98f6a1 } else { 0x414b58 }))
         .hit()
-        .on_press(move |state: &mut EditorOverlayState, _tx: &mut Tx| {
+        .child(text(label.to_owned()).color(if active { Color::BLACK } else { Color::WHITE }))
+}
+
+fn tool_button(
+    current: EditorTool,
+    key: &'static str,
+    label: &'static str,
+    tool: EditorTool,
+) -> El {
+    let active = current == tool;
+    let title = if active {
+        format!("✓ {label}")
+    } else {
+        label.to_owned()
+    };
+    editor_button(key, &title, 81., active).on_press(
+        move |state: &mut EditorOverlayState, _tx: &mut Tx| {
             state.set_tool(tool);
             state.queue(EditorCommand::SetTool(tool));
-        })
-        .child(text(label))
+        },
+    )
 }
 
 fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &mut Tx) {
@@ -853,14 +914,11 @@ fn text_el(value: &str) -> El {
 }
 
 fn action_button(key: &'static str, label: &'static str, command: EditorCommand) -> El {
-    el().key(key)
-        .w(100.0)
-        .h(32.0)
-        .hit()
-        .on_press(move |state: &mut EditorOverlayState, tx: &mut Tx| {
+    editor_button(key, label, 100., command == EditorCommand::CopyPng).on_press(
+        move |state: &mut EditorOverlayState, tx: &mut Tx| {
             perform(state, command.clone(), tx);
-        })
-        .child(text(label))
+        },
+    )
 }
 
 fn shift_rect(r: RectPx, dx: i32, dy: i32, size: (u32, u32)) -> RectPx {
@@ -891,21 +949,18 @@ fn screenshot_translation(state: &EditorSnapshot, value: &str) -> El {
     } else {
         "英文 → 中文"
     };
-    let blue = Color {
-        r: 0.05,
-        g: 0.32,
-        b: 0.82,
-        a: 1.,
-    };
+    let blue = Color::srgb(0x1555b6);
     let button =
         |key: &'static str, title: &'static str, action: fn(&mut EditorSnapshot, &mut Tx)| {
             let primary = key == "copy-language";
             el().key(key)
+                .role("button")
+                .label(title)
                 .w(96.)
                 .h(30.)
                 .hit()
                 .radius(6.)
-                .padding(5.)
+                .center()
                 .fill(if primary { blue } else { blue.alpha(0.08) })
                 .child(text(title).color(if primary { Color::WHITE } else { blue }))
                 .on_press(move |s: &mut EditorSnapshot, tx: &mut Tx| {
@@ -960,7 +1015,7 @@ fn screenshot_translation(state: &EditorSnapshot, value: &str) -> El {
                     },
                     |s, _| s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone())),
                 ))
-                .child(el().w(224.))
+                .child(el().w(228.))
                 .child(button("editor-pin", "钉住", |s, _| {
                     s.queue(EditorCommand::PinTranslation)
                 }))
@@ -1136,6 +1191,20 @@ fn preview_grid(state: &EditorSnapshot) -> El {
                 )
             }
         }
+        let blue = Color {
+            r: 0.10,
+            g: 0.55,
+            b: 1.0,
+            a: 1.0,
+        };
+        for (left, top, width, height) in [
+            (x, y, w, 2.0),
+            (x, y + h - 2.0, w, 2.0),
+            (x, y, 2.0, h),
+            (x + w - 2.0, y, 2.0, h),
+        ] {
+            grid = grid.child(el().absolute(left, top).size(width, height).fill(blue));
+        }
         for (i, (a, b)) in GRIPS.iter().enumerate() {
             grid = grid.child(
                 el().key(format!("crop-grip-{i}"))
@@ -1161,6 +1230,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
     let canvas = el()
         .key("editor-canvas")
         .size(CANVAS_WIDTH, CANVAS_HEIGHT)
+        .radius(12.)
         .hit()
         .fill(Color {
             r: 0.055,
@@ -1182,7 +1252,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                     "{} × {} px",
                     source_extent.0, source_extent.1
                 )))
-                .child(preview_grid(state))
+                .child(row().w(668.).center().child(preview_grid(state)))
                 .child(
                     if let Some(value) = state.translation()
                         && state.can_translate
@@ -1222,10 +1292,24 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
             let name = format!("{} {}", if state.charts[index] { "✓" } else { "○" }, label);
             charts = charts.child(
                 el().key(format!("chart-{index}"))
+                    .role("button")
+                    .label(format!(
+                        "{label}曲线，{}",
+                        if state.charts[index] {
+                            "已附加"
+                        } else {
+                            "未附加"
+                        }
+                    ))
                     .w(74.0)
-                    .h(26.0)
+                    .h(32.0)
+                    .center()
                     .hit()
-                    .child(text(name))
+                    .child(text(name).color(if state.charts[index] {
+                        Color::srgb(0x98f6a1)
+                    } else {
+                        Color::WHITE
+                    }))
                     .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
                         s.queue(EditorCommand::ToggleChart(index))
                     }),
@@ -1236,19 +1320,37 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
         .key("editor-toolbar")
         .gap(6.0)
         .child(tool_button(
+            state.tool(),
             "editor-tool-select",
             "选择",
             EditorTool::Select,
         ))
         .child(tool_button(
+            state.tool(),
             "editor-tool-rectangle",
             "矩形",
             EditorTool::Rectangle,
         ))
-        .child(tool_button("editor-tool-arrow", "箭头", EditorTool::Arrow))
-        .child(tool_button("editor-tool-text", "文字", EditorTool::Text))
-        .child(tool_button("editor-tool-brush", "画笔", EditorTool::Brush))
         .child(tool_button(
+            state.tool(),
+            "editor-tool-arrow",
+            "箭头",
+            EditorTool::Arrow,
+        ))
+        .child(tool_button(
+            state.tool(),
+            "editor-tool-text",
+            "文字",
+            EditorTool::Text,
+        ))
+        .child(tool_button(
+            state.tool(),
+            "editor-tool-brush",
+            "画笔",
+            EditorTool::Brush,
+        ))
+        .child(tool_button(
+            state.tool(),
             "editor-tool-occlusion",
             "实色遮挡",
             EditorTool::Occlusion,
@@ -1295,12 +1397,13 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
         .w_full()
         .h_full()
         .padding(18.0)
-        .gap(10.0)
+        .gap(8.0)
         .fill(Color {
             r: 0.025,
             g: 0.03,
             b: 0.04,
-            a: 0.985,
+            // Do not blend the previous translation into a masked revision.
+            a: 1.0,
         })
         .child(text("截图编辑器").key("editor-title"))
         .child(if state.selecting {
@@ -1370,12 +1473,8 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                 language = language
                     .child(result)
                     .child(
-                        el().key("copy-language")
-                            .w(88.0)
-                            .h(32.0)
-                            .hit()
-                            .child(text("复制文字"))
-                            .on_press(|s: &mut EditorSnapshot, tx: &mut Tx| {
+                        editor_button("copy-language", "复制文字", 88., false).on_press(
+                            |s: &mut EditorSnapshot, tx: &mut Tx| {
                                 if !s.text_valid.load(Ordering::Acquire) {
                                     return;
                                 }
@@ -1384,34 +1483,33 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                                 }) {
                                     tx.copy(value.to_owned());
                                 }
-                            }),
+                            },
+                        ),
                     )
                     .child(
-                        el().key("attach-language")
-                            .w(90.0)
-                            .h(32.0)
-                            .hit()
-                            .child(text(if state.attached_language {
+                        editor_button(
+                            "attach-language",
+                            if state.attached_language {
                                 "移除附文"
                             } else {
                                 "附加文字"
-                            }))
-                            .on_press(|s: &mut EditorSnapshot, _: &mut Tx| {
-                                s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone()))
-                            }),
+                            },
+                            90.,
+                            false,
+                        )
+                        .on_press(|s: &mut EditorSnapshot, _: &mut Tx| {
+                            s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone()))
+                        }),
                     );
                 if state.can_translate {
                     language = language.child(
-                        el().key("editor-card")
-                            .w(76.)
-                            .h(32.)
-                            .hit()
-                            .child(text("结果卡"))
-                            .on_press(|s: &mut EditorSnapshot, _: &mut Tx| {
+                        editor_button("editor-card", "结果卡", 76., false).on_press(
+                            |s: &mut EditorSnapshot, _: &mut Tx| {
                                 if s.text_valid.load(Ordering::Acquire) {
                                     s.queue(EditorCommand::OpenResult(s.correction.text.clone()))
                                 }
-                            }),
+                            },
+                        ),
                     );
                 }
                 language = language.child(action_button(
@@ -1437,14 +1535,11 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
             let mut actions = row().gap(12.0);
             if let Some(rect) = state.crop {
                 actions = actions.child(
-                    el().key("confirm-crop")
-                        .w(124.0)
-                        .h(32.0)
-                        .hit()
-                        .child(text("确认选区"))
-                        .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
+                    editor_button("confirm-crop", "确认选区", 124., false).on_press(
+                        move |s: &mut EditorSnapshot, _: &mut Tx| {
                             s.queue(EditorCommand::Select(rect))
-                        }),
+                        },
+                    ),
                 );
             }
             actions.child(action_button(

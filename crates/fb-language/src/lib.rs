@@ -9,9 +9,9 @@ use std::io::{self, Read, Write};
 
 use fb_wire::{
     FrameError, FrameHeader, HEADER_LEN, HandshakePayload, MAX_OCR_DIMENSION, MAX_OCR_RGBA_BYTES,
-    MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_ocr_payload,
-    decode_translate_payload, encode_translate_result_payload, validate_payload,
-    validate_payload_length, validate_payload_prefix,
+    MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_translate_payload,
+    encode_translate_result_payload, validate_payload, validate_payload_length,
+    validate_payload_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,11 +44,10 @@ impl MaskedCrop {
         if rgba8.len() != expected {
             return Err(CropError::InvalidPixelBuffer);
         }
-        let mut payload = Vec::with_capacity(8 + rgba8.len());
-        payload.extend_from_slice(&width.to_le_bytes());
-        payload.extend_from_slice(&height.to_le_bytes());
-        payload.extend_from_slice(&rgba8);
-        validate_payload_prefix(MessageType::Ocr, &payload[..8], payload.len())
+        let mut prefix = [0; 8];
+        prefix[..4].copy_from_slice(&width.to_le_bytes());
+        prefix[4..].copy_from_slice(&height.to_le_bytes());
+        validate_payload_prefix(MessageType::Ocr, &prefix, 8 + rgba8.len())
             .map_err(map_payload_error)?;
         Ok(Self {
             width,
@@ -495,6 +494,18 @@ fn read_frame<R: Read>(
     expected: Option<u32>,
     reply: bool,
 ) -> Result<Option<WireFrame>, ProcessError> {
+    let Some(header) = read_header(reader, expected, reply)? else {
+        return Ok(None);
+    };
+    let payload = read_control_payload(reader, &header)?;
+    Ok(Some(WireFrame { header, payload }))
+}
+
+fn read_header<R: Read>(
+    reader: &mut R,
+    expected: Option<u32>,
+    reply: bool,
+) -> Result<Option<FrameHeader>, ProcessError> {
     let mut encoded = [0u8; HEADER_LEN];
     let mut first = [0u8; 1];
     if reader.read(&mut first)? == 0 {
@@ -530,24 +541,40 @@ fn read_frame<R: Read>(
     if !allowed {
         return Err(ProcessError::Protocol("unexpected_message"));
     }
-    let mut payload = Vec::new();
+    Ok(Some(header))
+}
+
+// Handshake, replies and non-image commands have bounded control payloads.
+fn read_control_payload(
+    reader: &mut impl Read,
+    header: &FrameHeader,
+) -> Result<Vec<u8>, ProcessError> {
     if header.message_type == MessageType::Ocr {
-        let mut prefix = [0u8; 8];
-        if payload_len < prefix.len() {
-            return Err(ProcessError::Payload(PayloadError::TooShort));
-        }
-        reader.read_exact(&mut prefix)?;
-        validate_payload_prefix(MessageType::Ocr, &prefix, payload_len)?;
-        payload.reserve(payload_len);
-        payload.extend_from_slice(&prefix);
-        payload.resize(payload_len, 0);
-        reader.read_exact(&mut payload[prefix.len()..])?;
-    } else {
-        payload.resize(payload_len, 0);
-        reader.read_exact(&mut payload)?;
+        return Err(ProcessError::Protocol("unexpected_image"));
     }
+    let mut payload = vec![0; header.payload_len as usize];
+    reader.read_exact(&mut payload)?;
     validate_payload(header.message_type, &payload)?;
-    Ok(Some(WireFrame { header, payload }))
+    Ok(payload)
+}
+
+fn read_crop(reader: &mut impl Read, payload_len: usize) -> Result<MaskedCrop, ProcessError> {
+    let mut prefix = [0; 8];
+    if payload_len < prefix.len() {
+        return Err(ProcessError::Payload(PayloadError::TooShort));
+    }
+    reader.read_exact(&mut prefix)?;
+    // Validate before allocating. Read directly into the crop's final storage.
+    validate_payload_prefix(MessageType::Ocr, &prefix, payload_len)?;
+    let width = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(prefix[4..].try_into().unwrap());
+    let mut rgba8 = vec![0; payload_len - prefix.len()];
+    reader.read_exact(&mut rgba8)?;
+    Ok(MaskedCrop {
+        width,
+        height,
+        rgba8,
+    })
 }
 
 fn write_frame<W: Write>(
@@ -569,14 +596,18 @@ fn write_frame<W: Write>(
     Ok(())
 }
 
-fn write_error<W: Write>(writer: &mut W, frame: &WireFrame, code: u16) -> Result<(), ProcessError> {
+fn write_error<W: Write>(
+    writer: &mut W,
+    header: &FrameHeader,
+    code: u16,
+) -> Result<(), ProcessError> {
     write_frame(
         writer,
         MessageType::Error,
-        frame.header.epoch,
-        frame.header.session,
-        frame.header.revision,
-        frame.header.job,
+        header.epoch,
+        header.session,
+        header.revision,
+        header.job,
         &code.to_le_bytes(),
     )
 }
@@ -648,28 +679,27 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
         &response,
     )?;
 
-    while let Some(frame) = read_frame(&mut reader, Some(epoch), false)? {
-        match frame.header.message_type {
+    while let Some(header) = read_header(&mut reader, Some(epoch), false)? {
+        match header.message_type {
             MessageType::Ocr => {
-                let payload = decode_ocr_payload(&frame.payload)?;
-                let crop = MaskedCrop::new(payload.width, payload.height, payload.rgba8.to_vec())
-                    .map_err(|_| ProcessError::Protocol("invalid_ocr_crop"))?;
+                let crop = read_crop(&mut reader, header.payload_len as usize)?;
                 match recognizer.recognize(&crop) {
                     Ok(text) if text.len() <= MAX_TEXT_PAYLOAD => write_frame(
                         &mut writer,
                         MessageType::Result,
-                        frame.header.epoch,
-                        frame.header.session,
-                        frame.header.revision,
-                        frame.header.job,
+                        header.epoch,
+                        header.session,
+                        header.revision,
+                        header.job,
                         text.as_bytes(),
                     )?,
-                    Ok(_) => write_error(&mut writer, &frame, 3)?,
-                    Err(_) => write_error(&mut writer, &frame, 1)?,
+                    Ok(_) => write_error(&mut writer, &header, 3)?,
+                    Err(_) => write_error(&mut writer, &header, 1)?,
                 }
             }
             MessageType::Translate => {
-                let payload = decode_translate_payload(&frame.payload)?;
+                let bytes = read_control_payload(&mut reader, &header)?;
+                let payload = decode_translate_payload(&bytes)?;
                 let source = match payload.source {
                     0 => Language::Auto,
                     1 => Language::Chinese,
@@ -682,14 +712,14 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                     _ => return Err(ProcessError::Protocol("invalid_target_language")),
                 };
                 let Some(service) = translation_service.as_mut() else {
-                    write_error(&mut writer, &frame, 4)?;
+                    write_error(&mut writer, &header, 4)?;
                     continue;
                 };
                 let request = TranslationRequest::new(
-                    frame.header.epoch,
-                    frame.header.session,
-                    frame.header.revision,
-                    frame.header.job,
+                    header.epoch,
+                    header.session,
+                    header.revision,
+                    header.job,
                     source,
                     target,
                     payload.input_version,
@@ -711,17 +741,17 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                             write_frame(
                                 &mut writer,
                                 MessageType::Result,
-                                frame.header.epoch,
-                                frame.header.session,
-                                frame.header.revision,
-                                frame.header.job,
+                                header.epoch,
+                                header.session,
+                                header.revision,
+                                header.job,
                                 &result,
                             )?;
                         } else {
-                            write_error(&mut writer, &frame, 3)?;
+                            write_error(&mut writer, &header, 3)?;
                         }
                     }
-                    Ok(_) => write_error(&mut writer, &frame, 5)?,
+                    Ok(_) => write_error(&mut writer, &header, 5)?,
                     Err(error) => {
                         let code = match error {
                             TranslationFailure::ResourceMissing
@@ -731,19 +761,22 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                             | TranslationFailure::ResourceVersionMismatch => 5,
                             _ => 4,
                         };
-                        write_error(&mut writer, &frame, code)?;
+                        write_error(&mut writer, &header, code)?;
                     }
                 }
             }
-            MessageType::Cancel => write_frame(
-                &mut writer,
-                MessageType::CancelAck,
-                epoch,
-                frame.header.session,
-                frame.header.revision,
-                frame.header.job,
-                &[],
-            )?,
+            MessageType::Cancel => {
+                read_control_payload(&mut reader, &header)?;
+                write_frame(
+                    &mut writer,
+                    MessageType::CancelAck,
+                    epoch,
+                    header.session,
+                    header.revision,
+                    header.job,
+                    &[],
+                )?
+            }
             _ => return Err(ProcessError::Protocol("unsupported_message")),
         }
     }
@@ -754,6 +787,25 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn crop_reads_exactly_one_body_and_rejects_bad_lengths_before_pixels() {
+        let data = [1, 0, 0, 0, 1, 0, 0, 0, 11, 22, 33, 255, 99];
+        let mut reader = Cursor::new(data);
+        let crop = read_crop(&mut reader, 12).unwrap();
+        assert_eq!(crop, MaskedCrop::new(1, 1, vec![11, 22, 33, 255]).unwrap());
+        assert_eq!(reader.position(), 12);
+        reader.set_position(0);
+        assert!(matches!(
+            read_crop(&mut reader, 13),
+            Err(ProcessError::Payload(PayloadError::LengthMismatch))
+        ));
+        assert_eq!(reader.position(), 8);
+        assert!(matches!(
+            read_crop(&mut &data[..11], 12),
+            Err(ProcessError::Io(_))
+        ));
+    }
 
     #[test]
     fn crop_uses_wire_dimensions_and_bytes() {

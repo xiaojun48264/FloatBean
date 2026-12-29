@@ -2,6 +2,31 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "../fb-win/src/capture_macos.swift";
+        println!("cargo::rerun-if-changed={source}");
+        if cfg!(target_os = "macos") {
+            let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+                "aarch64" => "arm64",
+                "x86_64" => "x86_64",
+                _ => panic!("unsupported macOS architecture"),
+            };
+            let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+            let helper = out.ancestors().nth(3).unwrap().join("floatbean-sck");
+            let status = Command::new("xcrun")
+                .args(["swiftc", "-O", "-parse-as-library", "-target"])
+                .arg(format!("{arch}-apple-macosx14.0"))
+                .args([source, "-o"])
+                .arg(helper)
+                .status()
+                .expect("macOS capture requires Xcode with the macOS 14 SDK or newer");
+            assert!(status.success(), "ScreenCaptureKit helper failed to build");
+        } else {
+            println!(
+                "cargo::warning=Cross-check only. Build floatbean-sck on macOS before packaging."
+            );
+        }
+    }
     // The unoptimized Rune/Win32 overlay presentation path overflowed the
     // default 1 MiB UI-thread stack. Reserve address space, commit on demand.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

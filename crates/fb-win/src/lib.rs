@@ -1,5 +1,8 @@
 //! Operating-system adapters live behind this package boundary.
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub mod unix_capture;
+
 use fb_core::api_version;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

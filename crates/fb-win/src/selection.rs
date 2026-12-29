@@ -313,3 +313,37 @@ impl SelectionAutomation for WindowsSelectionAutomation {
         self.adapter.query_selection()
     }
 }
+
+/// Numeric focus identity only. No selection is read on the event thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SelectionFocus(usize, usize, u32, u32);
+
+impl SelectionFocus {
+    #[cfg(windows)]
+    pub fn current() -> Option<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+        };
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+        if info.hwndActive.is_invalid() || info.hwndFocus.is_invalid() {
+            return None;
+        }
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(info.hwndFocus, Some(&mut pid)) };
+        (tid != 0 && pid != 0).then_some(Self(
+            info.hwndActive.0 as usize,
+            info.hwndFocus.0 as usize,
+            pid,
+            tid,
+        ))
+    }
+
+    #[cfg(not(windows))]
+    pub fn current() -> Option<Self> {
+        None
+    }
+}

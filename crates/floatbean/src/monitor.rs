@@ -158,6 +158,7 @@ impl Data {
                         }
                         _ => gb(M::GpuDedicatedUsed),
                     };
+                    view.shared_gpu_memory = gb(M::GpuSharedUsed);
                     view.extra[i] = last(M::GpuTemperature)
                         .map_or("不可用".into(), |v| format!("{v:.0} °C"));
                 }
@@ -529,6 +530,7 @@ mod tests {
             c.sample_formatted(gpu(n), M::GpuUtilization, Some(load));
         }
         c.sample_formatted(gpu(1), M::GpuDedicatedUsed, Some(3.1e9));
+        c.sample_formatted(gpu(1), M::GpuSharedUsed, Some(0.8e9));
         let data = Data {
             logical: vec![],
             free_gib: Default::default(),
@@ -542,7 +544,70 @@ mod tests {
         assert_eq!(view.devices[2], [22, 23]);
         assert_eq!(view.trends[2], vec![(0, Some(0.08))]);
         assert_eq!(view.details[2], "3.1 GB");
+        assert_eq!(view.shared_gpu_memory, "0.8 GB");
         assert_eq!(view.extra[2], "不可用");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "controlled Windows sampler soak, no desktop capture"]
+    fn sampler_soak() {
+        use std::io::Write;
+        let mut log =
+            std::fs::File::create_new(std::env::var_os("FB_SAMPLER_CSV").unwrap()).unwrap();
+        writeln!(log, "second,elapsed_ms,read_us,groups,cycle_ms").unwrap();
+        let clock = RuntimeClock::default();
+        let mut sampler = Sampler::new(clock.clone());
+        let mut runtime = CaptureRuntime::default();
+        assert!(matches!(runtime.frames, RuntimeCaptureFrames::Memory(_)));
+        let start = std::time::Instant::now();
+        let mut cycles = 0;
+        let mut missing = 0;
+        for second in 0..28800 {
+            let tick = start.elapsed();
+            assert!(tick.as_secs() < second + 2, "missed sampler deadline");
+            let data = sampler.read();
+            let read_us = (start.elapsed() - tick).as_micros();
+            let mut groups = 0;
+            let mut cycle_ms = 0;
+            if second % 120 == 30 {
+                let now = clock.now();
+                let frozen = data.freeze(now, &[None; 5]);
+                let view = data.view(&[None; 5], 0, now);
+                groups = (0..5)
+                    .filter(|&i| {
+                        !view.trends[i].is_empty()
+                            && frozen.series().iter().any(|s| group(s.metric()) == Some(i))
+                    })
+                    .count();
+                missing += usize::from(groups != 5);
+                runtime.performance = Some(frozen);
+                let before = start.elapsed();
+                runtime.capture(Revision::new(second)).unwrap();
+                assert!(runtime.editor().is_some());
+                runtime.cancel_editor();
+                assert!(
+                    !runtime.capture_active()
+                        && runtime.editor().is_none()
+                        && runtime.performance.is_none()
+                );
+                cycle_ms = (start.elapsed() - before).as_millis();
+                cycles += 1;
+            }
+            writeln!(
+                log,
+                "{second},{},{read_us},{groups},{cycle_ms}",
+                tick.as_millis()
+            )
+            .unwrap();
+            thread::sleep(Duration::from_secs(second + 1).saturating_sub(start.elapsed()));
+        }
+        println!(
+            "elapsed_ms={} cycles={cycles} incomplete_groups={missing}",
+            start.elapsed().as_millis()
+        );
+        assert_eq!(cycles, 240);
+        assert_eq!(missing, 0);
     }
 
     #[test]
@@ -565,6 +630,61 @@ mod tests {
             assert!(!view.trends[i].is_empty());
         }
     }
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "90 seconds of local Windows counters, no desktop input"]
+    fn live_pause_keeps_a_bounded_window_and_immutable_capture() {
+        let clock = RuntimeClock::default();
+        let mut sampler = Sampler::new(clock.clone());
+        let start = std::time::Instant::now();
+        let mut captured = None;
+        let mut paused = false;
+        let mut resumed = false;
+        loop {
+            let elapsed = start.elapsed().as_secs();
+            if !paused && elapsed >= 45 {
+                sampler.collector.pause();
+                paused = true;
+                thread::sleep(Duration::from_secs(8));
+                sampler.collector.resume();
+                resumed = true;
+            }
+            let data = sampler.read();
+            let at = clock.now();
+            if elapsed >= 18 && captured.is_none() {
+                let frozen = data.freeze(at, &[None; 5]);
+                assert!(!frozen.series().is_empty());
+                captured = Some((at, frozen));
+            }
+            if elapsed >= 90 {
+                assert!(resumed);
+                let view = data.view(&[None; 5], 0, at);
+                for (index, line) in view.trends.iter().enumerate() {
+                    let gap = line
+                        .windows(2)
+                        .any(|w| w[0].0.saturating_sub(w[1].0) >= 8_000);
+                    println!("group {index}: {} points, pause gap {gap}", line.len());
+                    assert!(gap && line.iter().all(|(age, _)| *age < 60_000));
+                }
+                let (trigger, frozen) = captured.unwrap();
+                assert!(
+                    frozen
+                        .series()
+                        .iter()
+                        .all(|s| s.points().iter().all(|p| p.at() <= trigger))
+                );
+                assert!(
+                    data.freeze(MonoTime::from_millis(at.as_millis() + 60_001), &[None; 5])
+                        .series()
+                        .is_empty()
+                );
+                break;
+            }
+            let interval = if elapsed < 60 { 1000 } else { 1500 };
+            thread::sleep(Duration::from_millis(interval));
+        }
+    }
+
     #[test]
     fn chart_roundtrip_has_no_effect_after_deselection() {
         let mut runtime = startup();

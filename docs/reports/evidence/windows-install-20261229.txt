@@ -1,0 +1,37 @@
+Offline bundle created: <isolated> (18 resources)
+B9B181CAE93BB49F8D74BF36A5F630F3D104A27B73E4BED059BC482B35FF6394
+Install OK (isolated=True)
+    Finished `test` profile [unoptimized] target(s) in 0.22s
+     Running tests\child_client.rs (target\debug\deps\child_client-5d98c278dc9a46cd.exe)
+
+running 1 test
+test installed_hy_mt3_translates_both_directions_over_the_real_pipe ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 4.92s
+
+PASS rejected Manifest digest mismatch
+PASS rejected SHA-256 mismatch
+Recover OK (isolated=True)
+Install OK (isolated=True)
+Rollback OK (isolated=True)
+Uninstall OK (isolated=True)
+PASS settings and export preserved
+    Finished `test` profile [unoptimized] target(s) in 0.19s
+     Running tests\install.rs (target\debug\deps\install-cd4ab8d64363669a.exe)
+
+running 6 tests
+test clean_install_validates_resources_and_keeps_settings ... ok
+test package_manifest_public_verifier_checks_signature_and_bytes ... ok
+test interrupted_upgrade_rolls_back_without_losing_active_settings ... ok
+test tampered_resource_blocks_install ... ok
+test committed_upgrade_changes_version_and_uninstall_can_preserve_settings ... ok
+test resource_material_computes_sha256_from_bytes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Install-WindowsBundle.ps1 NotSigned
+Verify-OfflineBundle.ps1 NotSigned
+floatbean.exe NotSigned
+fb-language.exe NotSigned
+fb_win.dll NotSigned
+Production check: Untrusted publisher

@@ -10,8 +10,8 @@ function Assert-Affected {
         [string[]]$Expected,
         [string]$Scope = 'Changed'
     )
-    $json = @(& pwsh -NoProfile -File $detector -Root $root -Scope $Scope -ChangedPath $ChangedPath 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "$Name detector failed: $($json -join ' ')" }
+    $json = @(& $detector -Root $root -Scope $Scope -ChangedPath $ChangedPath 2>&1)
+
     $result = $json -join "`n" | ConvertFrom-Json
     $actual = @($result.packages | Sort-Object)
     $want = @($Expected | Sort-Object)
@@ -21,6 +21,8 @@ function Assert-Affected {
     Write-Output "PASS $Name"
 }
 
+Assert-Affected 'image adapter' @('crates/fb-image/src/lib.rs') @('fb-image','fb-win','floatbean')
+Assert-Affected 'embedded inputs' @('assets/brand/FloatBean.svg','engines/hy-mt3/files.sha256') @('fb-ui','fb-language','floatbean')
 Assert-Affected 'core reverse dependencies' @('crates/fb-core/src/lib.rs') @('fb-core','fb-image','fb-metrics','fb-ui','fb-win','floatbean')
 Assert-Affected 'ui desktop entry' @('crates/fb-ui/src/lib.rs') @('fb-ui','floatbean')
 Assert-Affected 'language protocol' @('crates/fb-wire/src/lib.rs') @('fb-language','fb-wire','floatbean')

@@ -1,145 +1,131 @@
 //! Native Hy-MT3 backend.  The package is deliberately discovered at runtime so a
 //! development checkout never accidentally embeds model bytes.
 use fb_language::translation::{Language, TranslationFailure, Translator};
+use fb_language::translation::{hy_mt3_files, hy_mt3_resources_present};
 use std::{
-    collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
-pub const VERSION: &str = "hy-mt3-1.8b-int4-genai-0.20.0";
-const MANIFEST: &str = include_str!("../../../engines/hy-mt3/files.sha256");
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptCreateHash(
+        alg: usize,
+        handle: *mut usize,
+        object: *mut u8,
+        size: u32,
+        secret: *const u8,
+        len: u32,
+        flags: u32,
+    ) -> i32;
+    fn BCryptHashData(handle: usize, data: *const u8, len: u32, flags: u32) -> i32;
+    fn BCryptFinishHash(handle: usize, out: *mut u8, len: u32, flags: u32) -> i32;
+    fn BCryptDestroyHash(handle: usize) -> i32;
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn sha256(mut reader: impl Read) -> std::io::Result<String> {
+    struct Hash(usize);
+    impl Drop for Hash {
+        fn drop(&mut self) {
+            unsafe {
+                BCryptDestroyHash(self.0);
+            }
+        }
+    }
+    fn check(status: i32) -> std::io::Result<()> {
+        if status < 0 {
+            Err(std::io::Error::other("CNG hash failed"))
+        } else {
+            Ok(())
+        }
+    }
+    // Windows 10+ BCRYPT_SHA256_ALG_HANDLE pseudo-handle from bcrypt.h.
+    const SHA256: usize = 0x41;
+    let mut handle = 0;
+    unsafe {
+        check(BCryptCreateHash(
+            SHA256,
+            &mut handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+        ))?;
+    }
+    let hash = Hash(handle);
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        unsafe {
+            check(BCryptHashData(hash.0, buf.as_ptr(), n as u32, 0))?;
+        }
+    }
+    let mut digest = [0u8; 32];
+    unsafe {
+        check(BCryptFinishHash(hash.0, digest.as_mut_ptr(), 32, 0))?;
+    }
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Debug)]
 pub enum ResourceError {
-    Missing(String),
+    Missing,
     InvalidManifest,
-    Size(String),
-    Digest(String),
-    UnsafePath(String),
+    Digest,
     RuntimeMissing,
 }
-#[derive(Debug, Clone)]
-struct Entry {
-    size: u64,
-    digest: String,
-}
-
-fn sha256(mut data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let n = data.len();
-    let mut v = data.to_vec();
-    v.push(128);
-    while v.len() % 64 != 56 {
-        v.push(0)
+fn verify_package(root: &Path) -> Result<(), ResourceError> {
+    if !hy_mt3_resources_present(root) {
+        return Err(ResourceError::InvalidManifest);
     }
-    v.extend_from_slice(&((n as u64) * 8).to_be_bytes());
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    for b in v.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1)
-        }
-        let (mut a, mut c, mut d, mut e, mut f, mut g, mut hh, mut i) =
-            (h[0], h[2], h[3], h[4], h[5], h[6], h[7], h[1]);
-        for j in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[j])
-                .wrapping_add(w[j]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & c) ^ (a & d) ^ (c & d);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = a;
-            a = t1.wrapping_add(t2)
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(i);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = [0; 32];
-    for (i, x) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes())
-    }
-    out
-}
-fn hex(x: &[u8]) -> String {
-    x.iter().map(|b| format!("{b:02x}")).collect()
-}
-fn entries() -> Result<BTreeMap<String, Entry>, ResourceError> {
-    let mut out = BTreeMap::new();
-    for l in MANIFEST.lines() {
-        let p: Vec<_> = l.split_ascii_whitespace().collect();
-        if p.len() != 3 || p[0].starts_with('/') || p[0].contains("..") || p[2].len() != 64 {
-            return Err(ResourceError::InvalidManifest);
-        };
-        if out
-            .insert(
-                p[0].into(),
-                Entry {
-                    size: p[1].parse().map_err(|_| ResourceError::InvalidManifest)?,
-                    digest: p[2].into(),
-                },
-            )
-            .is_some()
-        {
-            return Err(ResourceError::InvalidManifest);
-        }
-    }
-    Ok(out)
-}
-pub fn verify_package(root: &Path) -> Result<(), ResourceError> {
-    for (name, e) in entries()? {
-        let p = root.join(&name);
-        let m = fs::metadata(&p).map_err(|_| ResourceError::Missing(name.clone()))?;
-        if m.len() != e.size {
-            return Err(ResourceError::Size(name));
-        }
-        let b = fs::read(&p).map_err(|_| ResourceError::Missing(name.clone()))?;
-        if hex(&sha256(&b)) != e.digest {
-            return Err(ResourceError::Digest(name));
+    for (name, _, expected) in hy_mt3_files().ok_or(ResourceError::InvalidManifest)? {
+        let digest = fs::File::open(root.join(name))
+            .and_then(sha256)
+            .map_err(|_| ResourceError::Missing)?;
+        if digest != expected {
+            return Err(ResourceError::Digest);
         }
     }
     Ok(())
 }
 
-pub struct HyMt3 {
+pub struct LazyModel {
     root: PathBuf,
+    engine: Option<HyMt3>,
+}
+impl LazyModel {
+    pub fn installed() -> Option<Self> {
+        let root = std::env::current_exe()
+            .ok()?
+            .with_file_name("language")
+            .join("hy-mt3");
+        hy_mt3_resources_present(&root).then_some(Self { root, engine: None })
+    }
+}
+impl Translator for LazyModel {
+    fn translate(
+        &mut self,
+        source: Language,
+        target: Language,
+        text: &str,
+    ) -> Result<String, TranslationFailure> {
+        if self.engine.is_none() {
+            self.engine =
+                Some(HyMt3::open_at(&self.root).map_err(|_| TranslationFailure::ResourceCorrupt)?);
+        }
+        self.engine
+            .as_mut()
+            .unwrap()
+            .translate(source, target, text)
+    }
+}
+
+pub struct HyMt3 {
     #[cfg(windows)]
     api: GenAiApi,
     #[cfg(windows)]
@@ -170,8 +156,6 @@ struct OgaGenerator;
 #[repr(C)]
 struct OgaResult;
 
-#[cfg(windows)]
-type ResultFn = unsafe extern "system" fn(*const OgaResult) -> *const i8;
 #[cfg(windows)]
 type CreateConfigFn = unsafe extern "system" fn(*const i8, *mut *mut OgaConfig) -> *mut OgaResult;
 #[cfg(windows)]
@@ -282,8 +266,6 @@ pub struct GenAiApi {
     #[cfg(windows)]
     destroy_string: DestroyStringFn,
     #[cfg(windows)]
-    result_error: ResultFn,
-    #[cfg(windows)]
     _library: *mut std::ffi::c_void,
 }
 impl GenAiApi {
@@ -294,13 +276,13 @@ impl GenAiApi {
             use std::os::windows::ffi::OsStrExt;
             let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             unsafe {
-                let h = LoadLibraryW(wide.as_ptr());
+                let h = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x900);
                 if h.is_null() {
                     return Err(ResourceError::RuntimeMissing);
                 }
                 let get = |n: &[u8]| {
-                    GetProcAddress(h, n.as_ptr() as _)
-                        .map(|p| p as usize)
+                    std::ptr::NonNull::new(GetProcAddress(h, n.as_ptr()))
+                        .map(|p| p.as_ptr() as usize)
                         .ok_or(ResourceError::RuntimeMissing)
                 };
                 macro_rules! f {
@@ -308,7 +290,7 @@ impl GenAiApi {
                         std::mem::transmute::<usize, $t>(get(concat!($n, "\0").as_bytes())?)
                     };
                 }
-                return Ok(Self {
+                Ok(Self {
                     create_config: get(b"OgaCreateConfig\0")?,
                     create_model: get(b"OgaCreateModel\0")?,
                     create_tokenizer: get(b"OgaCreateTokenizer\0")?,
@@ -334,9 +316,8 @@ impl GenAiApi {
                     destroy_sequences: f!("OgaDestroySequences", DestroySequencesFn),
                     destroy_result: f!("OgaDestroyResult", DestroyResultFn),
                     destroy_string: f!("OgaDestroyString", DestroyStringFn),
-                    result_error: f!("OgaResultGetError", ResultFn),
                     _library: h,
-                });
+                })
             }
         }
         #[cfg(not(windows))]
@@ -348,42 +329,29 @@ impl GenAiApi {
 }
 #[cfg(windows)]
 unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
-    fn GetProcAddress(
-        module: *mut std::ffi::c_void,
-        name: *const i8,
-    ) -> Option<unsafe extern "system" fn()>;
+    fn LoadLibraryExW(
+        name: *const u16,
+        file: *mut std::ffi::c_void,
+        flags: u32,
+    ) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
 }
 
-#[cfg(windows)]
-fn oga_error(api: &GenAiApi, result: *mut OgaResult) -> String {
-    unsafe {
-        if result.is_null() {
-            return String::new();
-        }
-        let p = (api.result_error)(result);
-        let s = if p.is_null() {
-            "unknown GenAI error".into()
-        } else {
-            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-        };
-        (api.destroy_result)(result);
-        s
-    }
-}
 #[cfg(windows)]
 fn check(api: &GenAiApi, result: *mut OgaResult) -> Result<(), ResourceError> {
     if result.is_null() {
         Ok(())
     } else {
-        Err(ResourceError::Missing(oga_error(api, result)))
+        unsafe {
+            (api.destroy_result)(result);
+        }
+        Err(ResourceError::RuntimeMissing)
     }
 }
 
 impl HyMt3 {
     pub fn open() -> Result<Self, ResourceError> {
-        let exe =
-            std::env::current_exe().map_err(|_| ResourceError::Missing("current_exe".into()))?;
+        let exe = std::env::current_exe().map_err(|_| ResourceError::Missing)?;
         Self::open_at(
             exe.parent()
                 .unwrap_or(Path::new("."))
@@ -414,31 +382,27 @@ impl HyMt3 {
             (api.destroy_config)(config);
             check(&api, result)?;
             let mut tokenizer = std::ptr::null_mut();
-            check(
+            if let Err(error) = check(
                 &api,
                 (std::mem::transmute::<usize, CreateTokenizerFn>(api.create_tokenizer))(
                     model,
                     &mut tokenizer,
                 ),
-            )?;
-            return Ok(Self {
-                root,
+            ) {
+                (api.destroy_model)(model);
+                return Err(error);
+            }
+            Ok(Self {
                 api,
                 model,
                 tokenizer,
-            });
+            })
         }
         #[cfg(not(windows))]
         {
             let _ = api;
             Err(ResourceError::RuntimeMissing)
         }
-    }
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-    pub fn load(&mut self, _target: Language) -> bool {
-        true
     }
 }
 #[cfg(windows)]
@@ -466,20 +430,36 @@ impl Translator for HyMt3 {
         if source == Language::Auto || source.opposite() != Some(target) {
             return Err(TranslationFailure::UnsupportedDirection);
         }
+        if target == Language::Chinese {
+            return crate::technical::translate(text, |s| self.infer(target, s));
+        }
+        self.infer(target, text)
+    }
+}
+
+impl HyMt3 {
+    fn infer(&mut self, target: Language, text: &str) -> Result<String, TranslationFailure> {
         #[cfg(windows)]
         unsafe {
-            let prompt = if source == Language::English {
-                format!("Translate the following English text to Chinese.\n{text}")
+            let lang = if target == Language::Chinese {
+                "中文"
             } else {
-                format!("将以下中文翻译成英文。\n{text}")
+                "英语"
             };
+            let prompt = format!(
+                "<｜hy_begin▁of▁sentence｜><｜hy_User｜>将以下文本翻译为{lang}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}<｜hy_Assistant｜>"
+            );
             let prompt =
                 std::ffi::CString::new(prompt).map_err(|_| TranslationFailure::Translator)?;
             let mut seq = std::ptr::null_mut();
             check(&self.api, (self.api.create_sequences)(&mut seq))
                 .map_err(|_| TranslationFailure::Translator)?;
-            let out = (self.api.encode)(self.tokenizer, prompt.as_ptr(), seq);
-            if !out.is_null() {
+            if check(
+                &self.api,
+                (self.api.encode)(self.tokenizer, prompt.as_ptr(), seq),
+            )
+            .is_err()
+            {
                 (self.api.destroy_sequences)(seq);
                 return Err(TranslationFailure::Translator);
             }
@@ -500,8 +480,21 @@ impl Translator for HyMt3 {
             }
             let max_name = std::ffi::CString::new("max_length").unwrap();
             let sample_name = std::ffi::CString::new("do_sample").unwrap();
-            let _ = (self.api.set_search_number)(params, max_name.as_ptr(), 256.0);
-            let _ = (self.api.set_search_bool)(params, sample_name.as_ptr(), false);
+            if check(
+                &self.api,
+                (self.api.set_search_number)(params, max_name.as_ptr(), (count + 256) as f64),
+            )
+            .is_err()
+                || check(
+                    &self.api,
+                    (self.api.set_search_bool)(params, sample_name.as_ptr(), false),
+                )
+                .is_err()
+            {
+                (self.api.destroy_params)(params);
+                (self.api.destroy_sequences)(seq);
+                return Err(TranslationFailure::Translator);
+            }
             let mut generator = std::ptr::null_mut();
             if check(
                 &self.api,
@@ -517,7 +510,7 @@ impl Translator for HyMt3 {
                 (self.api.destroy_sequences)(seq);
                 return Err(TranslationFailure::Translator);
             }
-            let _ = (self.api.destroy_params)(params);
+            (self.api.destroy_params)(params);
             if check(&self.api, (self.api.append_tokens)(generator, data, count)).is_err() {
                 (self.api.destroy_generator)(generator);
                 (self.api.destroy_sequences)(seq);
@@ -535,17 +528,28 @@ impl Translator for HyMt3 {
             let n = (self.api.seq_count)(generator, 0);
             let ptr = (self.api.seq_data)(generator, 0);
             let mut out_text = std::ptr::null();
-            let ok = check(
-                &self.api,
-                (self.api.decode)(self.tokenizer, ptr, n, &mut out_text),
-            )
-            .is_ok();
+            // GenAI returns the prompt followed by generated tokens.
+            let ok = n > count
+                && !ptr.is_null()
+                && check(
+                    &self.api,
+                    (self.api.decode)(self.tokenizer, ptr.add(count), n - count, &mut out_text),
+                )
+                .is_ok();
             let result = if ok && !out_text.is_null() {
                 let s = std::ffi::CStr::from_ptr(out_text)
                     .to_string_lossy()
                     .into_owned();
                 (self.api.destroy_string)(out_text);
-                Ok(s)
+                let s = s
+                    .trim()
+                    .trim_end_matches("<｜hy_place▁holder▁no▁2｜>")
+                    .trim();
+                if s.is_empty() {
+                    Err(TranslationFailure::Translator)
+                } else {
+                    Ok(s.to_owned())
+                }
             } else {
                 Err(TranslationFailure::Translator)
             };
@@ -559,4 +563,12 @@ impl Translator for HyMt3 {
             Err(TranslationFailure::Translator)
         }
     }
+}
+
+#[test]
+fn standard_digest() {
+    assert_eq!(
+        sha256(&b"abc"[..]).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 }

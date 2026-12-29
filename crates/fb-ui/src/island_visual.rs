@@ -95,7 +95,7 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
     if pair {
         body = body.child(
             el().key("island-divider")
-                .absolute(128., 12.)
+                .absolute(133., 12.)
                 .size(1., 13.)
                 .fill(Color::WHITE.alpha(0.24)),
         );
@@ -320,7 +320,8 @@ fn monitor_page(s: &IslandOverlayState, page: El) -> El {
             .transition_motion(slide, slide)
             .transition_opacity_motion(
                 Curve::tween(0.39, Easing::EASE_OUT),
-                Curve::tween(0.39, Easing::EASE_IN),
+                // Dim the outgoing hover tint early while keeping the full slide duration.
+                Curve::tween(0.39, Easing::EASE_OUT),
             )
     };
     el().key("monitor-pages")
@@ -407,6 +408,7 @@ fn overview(s: &IslandOverlayState) -> El {
         panel = panel.child(metric);
     }
     let capture = action("monitor-capture", 212., 36., MonitorAction::Capture(false))
+        .label("截图")
         .radius(18.)
         .fill(Color::srgb(0x242426))
         .hover_fill(Color::srgb(0x333335))
@@ -426,7 +428,7 @@ fn overview(s: &IslandOverlayState) -> El {
     } else {
         "截图提取文字"
     };
-    let extraction=action("monitor-extract",212.,36.,MonitorAction::Capture(true)).radius(18.)
+    let extraction=action("monitor-extract",212.,36.,MonitorAction::Capture(true)).label(title).radius(18.)
         .fill(mint()).hover_fill(Color::srgb(0xbbffc1))
         .child(row().gap(8.).center_y()
             .child(stroke("M7 14 H2 V2 H13 V6 M4 6 H9 M6 4 V6 M8 6 Q7 9 4 11 M5 8 L7 10 M8 7 H19 V18 H8 Z M11 15 L13.5 10 L16 15 M12 13.5 H15",Color::BLACK,21.))
@@ -466,6 +468,11 @@ fn device_menu(s: &IslandOverlayState, i: usize) -> El {
         menu = menu.child(
             el().key(format!("monitor-device-{index}"))
                 .role("button")
+                .label(format!(
+                    "{}{}",
+                    device_title(i, index),
+                    if selected { "，已选中" } else { "" }
+                ))
                 .size(156., 32.)
                 .hit()
                 .center()
@@ -583,6 +590,11 @@ fn details(s: &IslandOverlayState, i: usize) -> El {
     if i >= 2 {
         head = head
             .role("button")
+            .label(format!(
+                "{}，{}设备列表",
+                title,
+                if s.device_menu { "收起" } else { "展开" }
+            ))
             .hit()
             .child(stroke("M3 7 L10 14 L17 7", secondary(), 14.))
             .on_press(|s: &mut IslandOverlayState, _: &mut Tx| s.device_menu = !s.device_menu);
@@ -654,7 +666,9 @@ fn detail_readings(s: &IslandOverlayState, i: usize) -> El {
     }
     panel = panel.child(plot(s, i, 430., 92., true).absolute(30., 144.));
     let value = |v: &str| {
-        if v.is_empty() {
+        if m.paused {
+            "已暂停".to_owned()
+        } else if v.is_empty() {
             "不可用".to_owned()
         } else {
             v.to_owned()
@@ -665,6 +679,7 @@ fn detail_readings(s: &IslandOverlayState, i: usize) -> El {
     if i == 0 {
         panel = panel.child(
             action("monitor-cpu-next", 432., 32., MonitorAction::Cycle(0))
+                .label(format!("{extra}，{detail}，查看下一组逻辑处理器"))
                 .absolute(29., 247.)
                 .child(
                     row()
@@ -675,10 +690,32 @@ fn detail_readings(s: &IslandOverlayState, i: usize) -> El {
                         .child(stroke("M7 4 L13 10 L7 16", secondary(), 14.)),
                 ),
         );
+    } else if i == 2 {
+        // Keep both memory classes independent even when only one counter is available.
+        let shared = value(&m.shared_gpu_memory);
+        for (x, name, reading, key) in [
+            (30., "专用显存", detail, "gpu-dedicated"),
+            (222., "共享显存", shared, "gpu-shared"),
+            (375., "温度", extra, "gpu-temperature"),
+        ] {
+            panel = panel.child(
+                row()
+                    .key(key)
+                    .absolute(x, 250.)
+                    .h(28.)
+                    .center_y()
+                    .gap(7.)
+                    .child(label(name, 13., 430., secondary()))
+                    .child(reading_label(
+                        &reading,
+                        if reading.len() > 14 { 11. } else { 13.5 },
+                        700.,
+                    )),
+            );
+        }
     } else {
         let (a, b) = match i {
             1 => ("已用 / 总计", "可用"),
-            2 => ("专用显存", "温度"),
             3 => ("活动时间", ""),
             _ => ("下载峰值", "上传峰值"),
         };
@@ -797,6 +834,7 @@ fn completion(message: &str) -> El {
                     34.,
                     MonitorAction::ViewTranslation,
                 )
+                .label("查看译文")
                 .absolute(149., 6.)
                 .child(
                     row()
@@ -998,6 +1036,10 @@ mod tests {
         state.monitor.values[0] = "100%".into();
         state.monitor.values[2] = "100%".into();
         let (reference, _) = render(state.clone());
+        let [left, _, width, _] = reference.presented("island-cpu-value").unwrap().0;
+        let [divider, _, line, _] = reference.presented("island-divider").unwrap().0;
+        let right = reference.presented("island-gpu").unwrap().0[0];
+        assert!(divider - left - width >= 6. && right - divider - line >= 6.);
         for width in [240., 251.5, 273.] {
             state.frame = Some((width, 37.));
             state.opacity = 0.2;
@@ -1141,6 +1183,24 @@ mod tests {
     }
 
     #[test]
+    fn gpu_detail_exposes_both_memory_classes_and_temperature_at_double_scale() {
+        let mut state = IslandOverlayState {
+            expanded: true,
+            detail: Some(2),
+            ..Default::default()
+        };
+        state.monitor.details[2] = "3.1 / 8.0 GB".into();
+        state.monitor.shared_gpu_memory = "0.8 GB".into();
+        state.monitor.extra[2] = "不可用".into();
+        let mut rt = Runtime::new(state, island_overlay_view, (492., 297.), Env::new(true, 2.));
+        advance(&mut rt, 30);
+        for key in ["gpu-dedicated", "gpu-shared", "gpu-temperature"] {
+            let (x, y) = rt.find(key).unwrap();
+            assert!((0.0..492.).contains(&x) && (0.0..297.).contains(&y));
+        }
+    }
+
+    #[test]
     fn switching_tabs_never_paints_two_device_titles_on_top_of_each_other() {
         let (mut rt, _) = render(IslandOverlayState {
             expanded: true,
@@ -1193,7 +1253,11 @@ mod tests {
         assert_eq!(rt.state.detail, Some(2));
         advance(&mut rt, 11);
         let sheet_x = rt.presented("monitor-detail-sheet").unwrap().0[0];
-        let overview_x = rt.presented("monitor-overview").unwrap().0[0];
+        let ([overview_x, ..], opacity) = rt.presented("monitor-overview").unwrap();
+        assert!(
+            opacity > 0.2 && opacity < 0.4,
+            "mid-slide opacity {opacity}"
+        );
         assert!((190.0..290.0).contains(&sheet_x));
         assert!((-110.0..-65.0).contains(&overview_x));
         assert_eq!(rt.presented("island-body").unwrap().0, [0., 0., 492., 297.]);

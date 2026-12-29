@@ -1,0 +1,33 @@
+{
+  "layer": "R1",
+  "passed": true,
+  "commands": [
+    {
+      "name": "pwsh",
+      "arguments": [
+        "-NoProfile",
+        "-File",
+        "G:\\FloatBean\\scripts\\Test-Architecture.ps1",
+        "-Scope",
+        "Full",
+        "-Workers",
+        "4",
+        "-Offline"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "pwsh",
+      "arguments": [
+        "-NoProfile",
+        "-File",
+        "G:\\FloatBean\\docs\\architecture\\verification\\Test-Architecture.ps1",
+        "-Scope",
+        "Full",
+        "-Workers",
+        "4"
+      ],
+      "exit": 0
+    }
+  ]
+}

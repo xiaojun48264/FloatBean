@@ -1,0 +1,19 @@
+   Compiling fb-win v0.1.0 (G:\FloatBean\crates\fb-win)
+    Finished `test` profile [unoptimized] target(s) in 1.94s
+     Running unittests src\lib.rs (target\debug\deps\fb_win-7df80aa3a8ab3ac6.exe)
+
+running 1 test
+
+running 1 test
+capture 1 PixelExtent { width: 3840, height: 2160 } 347.2983ms
+capture 2 PixelExtent { width: 3840, height: 2160 } 352.2499ms
+capture 3 PixelExtent { width: 3840, height: 2160 } 387.342ms
+test live_capture_select_encode_and_reopen ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+
+CF_UNICODETEXT unchanged after three capture/select/encode/cancel cycles
+test clipboard::phase1_cancel_text ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 1.32s
+

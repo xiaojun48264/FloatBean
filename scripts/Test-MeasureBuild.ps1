@@ -17,7 +17,7 @@ if "%1"=="-V" (
   echo cargo 1.99.1
   exit /b 0
 )
-if not "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" echo Compiling rune v0.0.0
+if not "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" echo Compiling fb-core v0.0.0
 if not "%FLOATBEAN_FAKE_TIMING%"=="1" goto done
 if not exist "%CARGO_TARGET_DIR%\cargo-timings" mkdir "%CARGO_TARGET_DIR%\cargo-timings"
 if "%FLOATBEAN_FAKE_EMPTY_UNITS%"=="1" goto empty_units

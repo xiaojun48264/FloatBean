@@ -1,5 +1,6 @@
 {
   "format": 2,
+  "flags_sha256": "06CD2C59A26476A626D8C35CFB88F95B6F65510DCC4CEA3D5F1DCA497AFD55C0",
   "preset": "default",
   "scope": "Full",
   "scope_packages": [
@@ -24,7 +25,7 @@
     "floatbean",
     "fb-language"
   ],
-  "cache_key": "windows-msvc|rustc 1.99.1 (58cf8f9c3 2026-10-13)|default|1|1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c|1daa957f5b3262e68735287bef4bfa85c57712f8db1a85e3b94c16164ca7ae64",
+  "cache_key": "windows-msvc|rustc 1.99.1 (58cf8f9c3 2026-10-13)|default|1|fddbfe8afc3267058fc40190350e64ecf759350cd10c536c3c8c06d0578ca76e|06CD2C59A26476A626D8C35CFB88F95B6F65510DCC4CEA3D5F1DCA497AFD55C0|afe071dc6485367b6f8f9c97e13783d7cefdd35111ab69611d81d9ca3985295a",
   "toolchain": [
     "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
     "binary: rustc",
@@ -35,121 +36,449 @@
     "LLVM version: 23.1.1",
     "cargo 1.99.1 (5f94df478 2026-08-27)"
   ],
-  "lock_sha256": "1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c",
-  "manifest_sha256": "eaede5bb7abcb5f7085afa54f45c1584dd19c284c4357bde8daf0c9cd2b8401b",
-  "build_input_sha256": "1daa957f5b3262e68735287bef4bfa85c57712f8db1a85e3b94c16164ca7ae64",
+  "lock_sha256": "fddbfe8afc3267058fc40190350e64ecf759350cd10c536c3c8c06d0578ca76e",
+  "manifest_sha256": "5c59ed5dd745a800d2948d8631a8ba8d21c822d055ebc36e5f11f5797a99debe",
+  "build_input_sha256": "afe071dc6485367b6f8f9c97e13783d7cefdd35111ab69611d81d9ca3985295a",
   "input_files": [
     {
+      "path": "assets/brand/FloatBean-white.ico",
+      "sha256": "1feb4cfe9f2a8f6ccb89f30e116dfb46effe82e8de73541e494a5cb17e683ec9"
+    },
+    {
+      "path": "assets/brand/FloatBean-white.png",
+      "sha256": "6e88bf2210a829631fee88e2a65d1f35cffa6ced7b54733976a4df856acc5560"
+    },
+    {
+      "path": "assets/brand/FloatBean.svg",
+      "sha256": "9749d0fce02da788700f3acedfc1ccb20caf2ca2ec29cde48f1b1e3df05a19b8"
+    },
+    {
+      "path": "assets/brand/IslandPreview.png",
+      "sha256": "28832ae1b45d22f3a4c726846e08f8891855b5a091bac4a020348850643098ba"
+    },
+    {
       "path": "Cargo.lock",
-      "sha256": "1eb1ec11c8b2b1eaa971c7a02fb33a99e08ab9f3c66e1c946f32a508d54a358c"
+      "sha256": "fddbfe8afc3267058fc40190350e64ecf759350cd10c536c3c8c06d0578ca76e"
     },
     {
       "path": "Cargo.toml",
-      "sha256": "8c912fd9b3965461e7a30f28ffbaf28e28b3a27c37f981110747e147dbb61718"
+      "sha256": "c68e1b603d8e66c7cd9755f815ba3a96a7ecef50e37cd73dd1f5121a93c20d85"
     },
     {
       "path": "crates/fb-core/Cargo.toml",
-      "sha256": "d392040f3e61337ec075afa8caa906e0bff7ff4f686bf2b3f91a220e78024925"
+      "sha256": "162337e073f77d3c354cf2530adf0776cb552047856199efd423e7b3b66dbbb8"
+    },
+    {
+      "path": "crates/fb-core/src/acceptance.rs",
+      "sha256": "c6c2bd56c438bcb8df67f96a6268c3c2140c1db5020ae2a9eeb3b6bf93130af1"
     },
     {
       "path": "crates/fb-core/src/contracts.rs",
-      "sha256": "9da4fe494d160aa1b8da6b6457ee3db104b040143b0517963e9ef880153c0cc7"
+      "sha256": "c887078e49bf6bfc0d5b21c0151fc94956f178e39c352206d1cf1bd07b158811"
+    },
+    {
+      "path": "crates/fb-core/src/install.rs",
+      "sha256": "88832c5cec8e3ea7db3f80a194bed2da1f6b8eed9f426b77725275e2fc0f97b6"
     },
     {
       "path": "crates/fb-core/src/island.rs",
-      "sha256": "007f728409be97e4876f44292ac85a9f7d20fc6ef9d068ca2caff3280e2d72fa"
+      "sha256": "ce6a6553de8606ef2699d37b8fde83a7495d9ba5c776e324da7affc73a065075"
     },
     {
       "path": "crates/fb-core/src/lib.rs",
-      "sha256": "9a914c90e22dd8afdbac72d87b71af7c0e872def233bbe222602d1aaa924a715"
+      "sha256": "f255edf52f7b65f17c19a4493cd9aa90a8154795590750a0c06dec3646e41afa"
+    },
+    {
+      "path": "crates/fb-core/src/selection.rs",
+      "sha256": "7530ec28b59bbec00881792e881da25b1b132485acdee0a537cdbf91e1357d7b"
+    },
+    {
+      "path": "crates/fb-core/src/settings.rs",
+      "sha256": "44195184487e8975d543e108a4373ee98573ac0e1bce7e93841d22b6e36b4438"
+    },
+    {
+      "path": "crates/fb-core/tests/acceptance.rs",
+      "sha256": "7f73283d01346f5e77d248a023dcc21ec279129ee6b808482b0379f4f92eb54d"
     },
     {
       "path": "crates/fb-core/tests/contracts.rs",
-      "sha256": "e09af1cdde1158ad849983a58e7a44f5328eccb33fb3221f45d91125572e775f"
+      "sha256": "90a2a158457d182b312eb7f41493fe381d74b392a3a8bbbe47a2e2306800a046"
+    },
+    {
+      "path": "crates/fb-core/tests/install.rs",
+      "sha256": "1c71cf4371047487e08061ea1e7736f9071639fd3ae92acf6d2aa06831c0147d"
     },
     {
       "path": "crates/fb-core/tests/island.rs",
-      "sha256": "26ed02f48c23fa4df901130ce4735e4f6899dc9d59951f0cee96403a920830a1"
+      "sha256": "f9dff7e48e058e85f80e145860bef9bc0201c820e717730403ad1306ccc8496e"
+    },
+    {
+      "path": "crates/fb-core/tests/selection.rs",
+      "sha256": "fbf1f84446ef0d492bbb003fe8517dd97aa64a29a6599fb4abb66e0eeafb26ef"
+    },
+    {
+      "path": "crates/fb-core/tests/settings.rs",
+      "sha256": "1db5b41f7de16464a50b60b064ecbef13f9a4bb03100b0dd85b9fad6cece980c"
     },
     {
       "path": "crates/fb-image/Cargo.toml",
-      "sha256": "6695e9152de361a0f9f0bb410558ef619c47889afac0cb20e019c44c15287974"
+      "sha256": "552bb6ef8d6b642ce06a0cac455f2aca155c133e5dbc005367be913510aa19b3"
+    },
+    {
+      "path": "crates/fb-image/src/backend.rs",
+      "sha256": "d964f1d1827aca327ad8a714a1f6cccf4253d25647bd459093fa678d15de84d8"
+    },
+    {
+      "path": "crates/fb-image/src/capture.rs",
+      "sha256": "78362b3a779ec3a8cbf82c5497c81c38e41d2990de50b4491e170a329c2d8bcc"
+    },
+    {
+      "path": "crates/fb-image/src/compose.rs",
+      "sha256": "d0d44dbf3cc2b4acd2db4f733171b75a4994dd5c42c8bc621f1555c61eb4a586"
+    },
+    {
+      "path": "crates/fb-image/src/editor.rs",
+      "sha256": "305de72602c38e61d6c3b08292661067851e9906bbe3c180bb48b3166d900293"
     },
     {
       "path": "crates/fb-image/src/lib.rs",
-      "sha256": "4a2e051221563956f905893e13631b906384b0cbb53e679793f20d84300d05fe"
+      "sha256": "a8ad8e98f7eebe60df53976a22ff003f026327ddbe668a5d4c3dd2537a77b3ff"
+    },
+    {
+      "path": "crates/fb-image/src/submit.rs",
+      "sha256": "5208e6b76ffb3f1f1d42c1d037632f4b3943214614448b9fdbcf5ea1cda7b870"
+    },
+    {
+      "path": "crates/fb-image/tests/capture.rs",
+      "sha256": "6c0b60034bd336ce7fafbd4ebdcaf9933a1652f1cebc4298b34c5dff7341c129"
+    },
+    {
+      "path": "crates/fb-image/tests/compose.rs",
+      "sha256": "4e115da0dcff4967a67d6f61e7a043f1165817c4d3ed4c9a1244d9602284717c"
+    },
+    {
+      "path": "crates/fb-image/tests/editor.rs",
+      "sha256": "527e8bf093e4bf538aa51600e88ada8e0e329209aa5f909417b27c36dc91716b"
+    },
+    {
+      "path": "crates/fb-image/tests/submit.rs",
+      "sha256": "acabbdd2768e7df8a0ed39b0691ca7aef82cce8fb2ddd7293619660a037353fb"
     },
     {
       "path": "crates/fb-language/Cargo.toml",
-      "sha256": "691388248114da45521e8a7a922bd10d743bd3c9cfbbfd6c22cbbed68f2ab20b"
+      "sha256": "4a3ae5360798ebe87e1bf50e2a251ef9514ca07f8be1b28638e0df3780759d03"
+    },
+    {
+      "path": "crates/fb-language/evaluation/parallel.tsv",
+      "sha256": "ca2613dcfeaafb846e00476c1ab030fd2506860c941e10e91093bde6d060a38f"
+    },
+    {
+      "path": "crates/fb-language/resources/en-zh.tsv",
+      "sha256": "6e8b171b8047cd12fa7ae6a4f6d2ad05d50672b6f11b97a238353c5a2ec2e2dc"
+    },
+    {
+      "path": "crates/fb-language/resources/zh-en.tsv",
+      "sha256": "7fad83cd82f297ac65c1f6edc87d677da721f6e4047f6570af7300672147fa8f"
+    },
+    {
+      "path": "crates/fb-language/src/client.rs",
+      "sha256": "e08a5db607c69768b4cc5b9a49e7f46fa5ab993545c713e7089b65b70730be8b"
+    },
+    {
+      "path": "crates/fb-language/src/evaluate.rs",
+      "sha256": "50d2b6896490aea24484d67cdf1057a0785984a39b84d114f2f2b6c9cb635242"
+    },
+    {
+      "path": "crates/fb-language/src/hy_mt3.rs",
+      "sha256": "fbe40e070b55d412b7ab6821eaf00d29ab6913c1afb88667cb05c97bab2ed3e3"
+    },
+    {
+      "path": "crates/fb-language/src/lib.rs",
+      "sha256": "0b15a318ebb4c12decc63e8dcba7f5bc79cecce0151790433a94db98657ec738"
     },
     {
       "path": "crates/fb-language/src/main.rs",
-      "sha256": "ce3297adb2a2f9bafc76195bcd70c223a8df2f225530383bc1075725c145ce69"
+      "sha256": "deab8a1e48e0fe8309051574d563946ef0af97b7bcd3c2b6440396fee0182bab"
+    },
+    {
+      "path": "crates/fb-language/src/native.rs",
+      "sha256": "68cee0b412855e82623318490deb5476d6b5188aaeeb45c5c44f2dacae64c4dc"
+    },
+    {
+      "path": "crates/fb-language/src/task.rs",
+      "sha256": "344b7d8894557e854df74824a94ba435b9d1231438263655b5f0df7a2161e5ae"
+    },
+    {
+      "path": "crates/fb-language/src/translation.rs",
+      "sha256": "fa1320fa7706d2d0fb1f68787559c20a208311916efa28ba3ce23a362f7cb38a"
+    },
+    {
+      "path": "crates/fb-language/tests/child_client.rs",
+      "sha256": "19d9628ab5fdcc8ffa040c62f53e093b17eef10c97826fa88319f12f3709417c"
+    },
+    {
+      "path": "crates/fb-language/tests/common/mod.rs",
+      "sha256": "3408167140cd82565ed97a1675c98fa91db1963a0c6d4e9d47254cd6e7b5973c"
+    },
+    {
+      "path": "crates/fb-language/tests/ocr.rs",
+      "sha256": "ce0b4f6f73aa5480c2b2fbcec76a14d1a95cb909cb405d2426e6f5c093541499"
+    },
+    {
+      "path": "crates/fb-language/tests/process.rs",
+      "sha256": "e400bc0a0a81287e0b994093fc51fb838d6d1069404d25258859ddf51ffc576e"
+    },
+    {
+      "path": "crates/fb-language/tests/tasks.rs",
+      "sha256": "b8aa80c6c79ca02c2d00d3e99cca1584ffcb057c33d32f045556fb065927b409"
+    },
+    {
+      "path": "crates/fb-language/tests/translation.rs",
+      "sha256": "a023976a169cb41add3f3ad062d06e0caf9d5644ba5d611587759f73bc2299a4"
     },
     {
       "path": "crates/fb-metrics/Cargo.toml",
-      "sha256": "2de6b82f973b7a3615242b714ecf7d8877891fc390fb91467adbe3b6cca31074"
+      "sha256": "e0e8727176b1080ffcd22420e8430b9074b8715be09bb03140067170ff7fb09b"
     },
     {
       "path": "crates/fb-metrics/src/lib.rs",
-      "sha256": "fe3755d976a4df3522af43ee479bd496036b8c4c2ee21d1ba61387cca4ab5ac3"
+      "sha256": "7b95890c481ad30f66bba8a67f1ea1411ce85bfc8fb639e6d4c966f7101108fe"
+    },
+    {
+      "path": "crates/fb-metrics/tests/t08.rs",
+      "sha256": "93ad3ab22d136650930c16ceb4ce480ffcabb78ee99bd5f22e7914fbfb84ffe5"
+    },
+    {
+      "path": "crates/fb-metrics/tests/t09.rs",
+      "sha256": "4800fb1e2e42ad30a2c39b65851d6c4cfeef9cf3de63c45a1771c5bc009997ac"
     },
     {
       "path": "crates/fb-ui/Cargo.toml",
-      "sha256": "11ff3a5e1eb271dce42342fa474e2eb8b5d6fb04159486db4129309d8da60fe9"
+      "sha256": "38decc91ea5435556482a2d0567b5c7fe85e69f50d46339459f6104d1ee0dc85"
+    },
+    {
+      "path": "crates/fb-ui/examples/island_preview.rs",
+      "sha256": "c1d1b2eb8a00a549c7e3c1c686a539266ed20ab5e477d585280666dbfbef8f4a"
+    },
+    {
+      "path": "crates/fb-ui/src/accessibility.rs",
+      "sha256": "95f01d988453d0e2ab65f2373b65190de716d1bcc4ad35a776b803445f1d7d5d"
+    },
+    {
+      "path": "crates/fb-ui/src/desktop.rs",
+      "sha256": "10f7bca807ca9c0593f4535d27a59004bb7af2f6f38c9f757b539218343dd3ef"
+    },
+    {
+      "path": "crates/fb-ui/src/desktop/islands.rs",
+      "sha256": "aa6c0a7897f25235836f8c5852d7afbcc49c9e4472c0c88781ef1eec73e987ee"
+    },
+    {
+      "path": "crates/fb-ui/src/editor.rs",
+      "sha256": "5dd0195b28d03b08ae32cb31d5a0e6e8a53721b021824f4523c7e189c5f4de85"
+    },
+    {
+      "path": "crates/fb-ui/src/island_motion.rs",
+      "sha256": "6a17ea2f2a7d3396a4310078251d8e60a928bcacdb268c3f11d2001c56af9c38"
+    },
+    {
+      "path": "crates/fb-ui/src/island_visual.rs",
+      "sha256": "0217e45ff2088f557b91920bef0f63431f3c75ef52adf577fb0b144c33bd3ce6"
     },
     {
       "path": "crates/fb-ui/src/island.rs",
-      "sha256": "51bb103e830b0661998a0ae896338c7ce97eb475462a71cce6e27f585b599e54"
+      "sha256": "c48d25e72696821e0a1297826300d5429d2318263f34e440e4ce6edf38749048"
     },
     {
       "path": "crates/fb-ui/src/lib.rs",
-      "sha256": "333d0e6fc1683bfa1132ae3dadfb10c3cf379f08513f5bc3f6ee050635df9123"
+      "sha256": "710a7d7548938b04e48dd7bc972897703d536dd891516607d13f7fff263d9410"
+    },
+    {
+      "path": "crates/fb-ui/src/preferences.rs",
+      "sha256": "e6b9cf8b3fd6e9d1cb822a0ce00f810a08beae25c0977b5da21d918f8bed9f86"
+    },
+    {
+      "path": "crates/fb-ui/src/selection.rs",
+      "sha256": "c050507d3f7aac4ceea82e13d6a65bd8713980ad071ba3c74f331a99a53a7b6c"
     },
     {
       "path": "crates/fb-ui/src/shell.rs",
-      "sha256": "dd3242a09cb19cc9259c204cd13e2182aeca4788a84edc4ea9828184e21bfabe"
+      "sha256": "ccf3f17a6b77ef8f2e98dd1aa94f796d8c917f79617f2a4dd78aa328450905d4"
+    },
+    {
+      "path": "crates/fb-ui/src/sticker.rs",
+      "sha256": "304075b831d1c4c616b45da39356a3dfea410ade55a4360f6cf82d8266785942"
+    },
+    {
+      "path": "crates/fb-ui/src/translation.rs",
+      "sha256": "72308df77606ffe99e6cdf4e95a5242d0a0cd46e666e4a1691c1ae551928a837"
+    },
+    {
+      "path": "crates/fb-ui/tests/accessibility.rs",
+      "sha256": "6b9cd50c6547bbe26cdf289ba9ea4e19a3aae47e7c7c1e8ceaf0f7d53da2ff99"
+    },
+    {
+      "path": "crates/fb-ui/tests/editor.rs",
+      "sha256": "194b0d5b7a471f5b9967b89c12654c7a6c9b0b8c049639a18f83063f0930941c"
+    },
+    {
+      "path": "crates/fb-ui/tests/instance.rs",
+      "sha256": "0c7c187ebe85d7157a9b719195bc7e7e583519cf31a9f5cfaecb673c0f4bd569"
     },
     {
       "path": "crates/fb-ui/tests/island.rs",
-      "sha256": "e7ba0f3df931f42de3480486caae0be36a1bbe5e9c572b00ba187347c084ab81"
+      "sha256": "be5a100b9fd49f3bafee38589329c7b37ce399753ee8ccdc1df7a675a4d9da34"
+    },
+    {
+      "path": "crates/fb-ui/tests/selection.rs",
+      "sha256": "c0b8bed370a305cce0821080926ade1153335a0678ea663f4b0d3b897a98ed4f"
     },
     {
       "path": "crates/fb-ui/tests/shell.rs",
-      "sha256": "46b9a477513d67645870aed9c5aefbef379a955f8d0e3047bd47876081459721"
+      "sha256": "d6fca5c6028294069c384b35d407e6ee60d5668115f1da151a99d10ffa8e2513"
     },
     {
       "path": "crates/fb-win/Cargo.toml",
-      "sha256": "f2730e8b96f66fe16bfc7be531753813cf677b1ea770db0a0f90a6c5fed68f85"
+      "sha256": "ae9f20b9f9d270d9af48016aa57721f8fbbfa6f692022a6b1ad5e5d2117c2142"
+    },
+    {
+      "path": "crates/fb-win/src/capture_linux.py",
+      "sha256": "22bd990892ab993fbb83d7af2555358001f132cda37a2c4c24e9e1936c08f506"
+    },
+    {
+      "path": "crates/fb-win/src/capture_macos.swift",
+      "sha256": "6aad7e93f8376572dab6f1e5fc275be3e4f85f74edc0fbd3449f7a13d18a3e42"
+    },
+    {
+      "path": "crates/fb-win/src/capture.rs",
+      "sha256": "1e4803e8f3cd59d5594a712e0badaa91a96a7a74dec4a9e90380c97f5912c8f8"
+    },
+    {
+      "path": "crates/fb-win/src/clipboard.rs",
+      "sha256": "4cb254e415d7a83d6b94dbae6db6430237b6ff50edf134a7b13b51557be3719c"
+    },
+    {
+      "path": "crates/fb-win/src/foreground.rs",
+      "sha256": "f5b2ab7b4553aa9f8fdb12e5bb1f62b65b8a602fd57ac852b5b399b882c509de"
+    },
+    {
+      "path": "crates/fb-win/src/glyphs.rs",
+      "sha256": "f4accc0c1c57ca425abb24c08697717ed1ad9566b5726e25ac46134444f93e91"
+    },
+    {
+      "path": "crates/fb-win/src/hotkeys.rs",
+      "sha256": "dd02bc759dd5ac6e554f1e88632da7688da63cd47e2096fb9f2370cc273f05e4"
+    },
+    {
+      "path": "crates/fb-win/src/island.rs",
+      "sha256": "264b982474d34c6dfd0a94e47a2825325b5949fc2609ef8746b9dc76cca2d9e7"
     },
     {
       "path": "crates/fb-win/src/lib.rs",
-      "sha256": "7d8bb7276440e62eb7bf517e3c01c0c05abe770d37cecce508e08475ff00ce50"
+      "sha256": "d374991d2bfd664db39391d5b38d92b4656d16afe1af6f0d187db74db85a5f29"
+    },
+    {
+      "path": "crates/fb-win/src/metrics.rs",
+      "sha256": "ea0b2d10cbc673f850db938dbe702392562c48127fe3e2e2392a40ca46add1c4"
+    },
+    {
+      "path": "crates/fb-win/src/ocr.rs",
+      "sha256": "969a3752785d021e02f2b7cec28c02c33019e2a720847727a4172c0f97e1f68d"
+    },
+    {
+      "path": "crates/fb-win/src/selection.rs",
+      "sha256": "ad937ee9bd332b260a2cf919be921ed9688f070f6f6dc04be0ca2f29e7445660"
+    },
+    {
+      "path": "crates/fb-win/src/unix_capture.rs",
+      "sha256": "e751e0d97fccfb970f5b9cf89e7b1db567c76197df4d278bdcd4afa658d0184f"
+    },
+    {
+      "path": "crates/fb-win/tests/capture.rs",
+      "sha256": "9767aa6ec49821c8fd83487302f65899e90a7438684f1e6e34eb1cf2d38ae8d5"
+    },
+    {
+      "path": "crates/fb-win/tests/live_dxgi.rs",
+      "sha256": "3c72c4b5fa8f88fe3f4b05cc1c606e2b385c08afd23ff86f7fc2ee2459028978"
+    },
+    {
+      "path": "crates/fb-win/tests/probe_editor_header.rs",
+      "sha256": "b29e94f6178a357f4e0b537d8c3779dc9cd954559f4fc75166eeb298e3e5bc73"
+    },
+    {
+      "path": "crates/fb-win/tests/selection.rs",
+      "sha256": "1e9eb37a84ca15731ca3f72d2e999db08be7d14c85a4ce382dcdcd7238226c7e"
     },
     {
       "path": "crates/fb-wire/Cargo.toml",
-      "sha256": "4f8557fa47239b21a5394535dffd091abd1fa2f6979153c3601b982e14c4699b"
+      "sha256": "27b00beadf20c30bfb4cf94cd88b2b1a149ba34694977d77036a82059d9046c2"
     },
     {
       "path": "crates/fb-wire/src/lib.rs",
-      "sha256": "f59318457ca669046f25371d756725818ce06c084129f734444b5a3cb7772c39"
+      "sha256": "47315b636d964b89ff1c1f4848b1caeaa91c5558a41a7db35c6168975f910978"
+    },
+    {
+      "path": "crates/floatbean/build.rs",
+      "sha256": "89c885ffa5a201551899c77962de3233d753b7e1881bd3d7e0d622e0f8fa163d"
     },
     {
       "path": "crates/floatbean/Cargo.toml",
-      "sha256": "efc68b734790ab95b264cc58785bb5202f3e469dab841f82dd07041628f62a75"
+      "sha256": "d05edac4a1537a74b1a97d9844aced3608b8fb8bbda1fcaecda73cafb98d7ddf"
+    },
+    {
+      "path": "crates/floatbean/floatbean.rc",
+      "sha256": "19a97ce64721260c88cd424d21f607e60fca57aee80f899ee4e3da213f9928e7"
+    },
+    {
+      "path": "crates/floatbean/src/desktop_preferences.rs",
+      "sha256": "cd76dab478a933a3c2c1627844bac72ed3bf094bea3a05e7b677c99f96db8b58"
     },
     {
       "path": "crates/floatbean/src/lib.rs",
-      "sha256": "f51bca855840af8287b051dd2bb235eb8335e3d9fc274cdc18ec7b8ad7f3b419"
+      "sha256": "b969f5a09f4069d95c044e2995e318cc0f94e91c822d861d9d0a39f2184cdc3a"
     },
     {
       "path": "crates/floatbean/src/main.rs",
-      "sha256": "26239709d7be88ee1798e3827681449e19887d49fcfe3cd16ff55df348c425dc"
+      "sha256": "6065e2938072aa69e29cf9a5ebd13d3a5c1cd7407f6e9990be9ae9c7b2ea5e04"
+    },
+    {
+      "path": "crates/floatbean/src/monitor.rs",
+      "sha256": "74496aa651f1a3a40c3d0a8a6e42287469d45822400a9a12918e2ce53dcae01d"
+    },
+    {
+      "path": "crates/floatbean/tests/language_process.rs",
+      "sha256": "b4042503b49e93368e04750a3fa1ac4af3976115c2142d3446a3f9018212e137"
+    },
+    {
+      "path": "crates/floatbean/tests/live_capture.rs",
+      "sha256": "cb14c37508849bb1a84c2b4df125e0135f6d66bf51740573317748366e313a97"
+    },
+    {
+      "path": "engines/hy-mt3/files.sha256",
+      "sha256": "73cd898a908a0612a80dc2357f53fb5fe0c051c94fccbd75b081afe2adada5ca"
+    },
+    {
+      "path": "engines/marian/Cargo.lock",
+      "sha256": "42715a8f12b283c23e58363aae3322a4910c04e1c12e1bbcac535fc14b20fad2"
+    },
+    {
+      "path": "engines/marian/Cargo.toml",
+      "sha256": "9ddb4462746c570f775d1b864194ecfd202f78fddb818461a7c318b18903d14c"
+    },
+    {
+      "path": "engines/marian/files.sha256",
+      "sha256": "0aa44fa830b98d573312bfbcce29574072f217f5401b04f3e5df8805734f8f23"
+    },
+    {
+      "path": "engines/marian/src/identity.rs",
+      "sha256": "f175810ceb6c50f76521929d3694a1015d1d085a99605b58d714c85a4915c98b"
+    },
+    {
+      "path": "engines/marian/src/lib.rs",
+      "sha256": "f3bab4c8579dd1c316cc6e5c5a140f59f4dee17be6359f09b2cf0f0bf116d5c2"
     },
     {
       "path": "rust-toolchain.toml",
-      "sha256": "b7e26d40aa44e08e01a07bdba7345b15f0af5873f7adc8b7c85064be102bab64"
+      "sha256": "7270b910fc4decd555fbb2f01f3030bc87b46cdd2c727229274d9dd0f1eb2a52"
     }
   ]
 }

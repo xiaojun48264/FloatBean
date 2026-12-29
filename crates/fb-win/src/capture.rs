@@ -421,6 +421,8 @@ mod native {
             // The first notification often contains only cursor metadata. Keep the
             // same duplication alive until a new desktop presentation arrives.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let first_present = std::time::Instant::now();
+            let mut allow_fallback = true;
             let (resource, captured_at, protected_content) = loop {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
@@ -428,14 +430,29 @@ mod native {
                 }
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
-                unsafe {
-                    duplication.AcquireNextFrame(
-                        remaining.as_millis().max(1) as u32,
-                        &mut info,
-                        &mut resource,
-                    )
+                let wait = first_present_wait(first_present.elapsed(), remaining, allow_fallback);
+                if let Err(e) = unsafe {
+                    duplication.AcquireNextFrame(wait.as_millis() as u32, &mut info, &mut resource)
+                } {
+                    if allow_fallback && e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                        drop(duplication);
+                        let frame = monitor_frame(
+                            output,
+                            target,
+                            started_at,
+                            topology_generation,
+                            trigger,
+                            frequency,
+                            deadline,
+                        )?;
+                        self.validate_topology()?;
+                        return Ok(frame);
+                    }
+                    return Err(classify_capture(e.code()));
                 }
-                .map_err(|e| classify_capture(e.code()))?;
+                // A cursor-only notification is not a desktop presentation. Never switch
+                // capture paths after observing a protected-content indication.
+                allow_fallback &= !info.ProtectedContentMaskedOut.as_bool();
                 let timing = if crate::interactive_session() {
                     frame_time(&info, trigger, frequency, started_at)
                 } else {
@@ -465,58 +482,14 @@ mod native {
                 let source: ID3D11Texture2D = resource
                     .cast()
                     .map_err(|_| CaptureError::CaptureUnavailable)?;
-                let mut source_desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { source.GetDesc(&mut source_desc) };
-                if source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                    return Err(CaptureError::CaptureUnavailable);
-                }
-                // Do not retain the full desktop texture beyond this transaction.
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: source_desc.Width,
-                    Height: source_desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: source_desc.Format,
-                    SampleDesc: source_desc.SampleDesc,
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut staging = None;
-                unsafe {
-                    output
-                        .device
-                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                }
-                .map_err(|_| CaptureError::CaptureUnavailable)?;
-                let staging = staging.as_ref().ok_or(CaptureError::CaptureUnavailable)?;
-                let src_resource: ID3D11Resource = source
-                    .cast()
-                    .map_err(|_| CaptureError::CaptureUnavailable)?;
-                let dst_resource: ID3D11Resource = staging
-                    .cast()
-                    .map_err(|_| CaptureError::CaptureUnavailable)?;
-                unsafe { output.context.CopyResource(&dst_resource, &src_resource) };
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                unsafe {
-                    output
-                        .context
-                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                }
-                .map_err(|_| CaptureError::CaptureUnavailable)?;
-                let frame = copy_crop(
-                    mapped,
-                    source_desc.Width,
-                    source_desc.Height,
-                    output.bounds,
+                read_texture(
+                    output,
+                    &source,
                     target,
                     captured_at,
                     topology_generation,
                     protected_content,
-                );
-                unsafe { output.context.Unmap(staging, 0) };
-                frame
+                )
             })();
             let release = unsafe { duplication.ReleaseFrame() };
             if release.is_err() && result.is_ok() {
@@ -527,6 +500,253 @@ mod native {
             self.validate_topology()?;
             result
         }
+    }
+
+    fn read_texture(
+        output: &OutputCapture,
+        source: &ID3D11Texture2D,
+        target: PhysicalTarget,
+        captured_at: MonoTime,
+        topology_generation: u64,
+        protected_content: bool,
+    ) -> Result<DesktopFrame, CaptureError> {
+        let mut source_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut source_desc) };
+        if source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(CaptureError::CaptureUnavailable);
+        }
+        // Do not retain the full desktop texture beyond this transaction.
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: source_desc.Width,
+            Height: source_desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: source_desc.Format,
+            SampleDesc: source_desc.SampleDesc,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            output
+                .device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+        }
+        .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let staging = staging.as_ref().ok_or(CaptureError::CaptureUnavailable)?;
+        let src_resource: ID3D11Resource = source
+            .cast()
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let dst_resource: ID3D11Resource = staging
+            .cast()
+            .map_err(|_| CaptureError::CaptureUnavailable)?;
+        unsafe { output.context.CopyResource(&dst_resource, &src_resource) };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            output
+                .context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|_| CaptureError::CaptureUnavailable)?;
+        let frame = copy_crop(
+            mapped,
+            (source_desc.Width, source_desc.Height),
+            output.bounds,
+            target,
+            captured_at,
+            topology_generation,
+            protected_content,
+        );
+        unsafe { output.context.Unmap(staging, 0) };
+        frame
+    }
+
+    fn monitor_time(
+        stamp: i64,
+        trigger: i64,
+        frequency: i64,
+        start: MonoTime,
+    ) -> Result<MonoTime, CaptureError> {
+        // WGC timestamps are 100 ns QPC units. Compare before rounding to ms.
+        let elapsed = i128::from(stamp) * i128::from(frequency) - i128::from(trigger) * 10_000_000;
+        if elapsed <= 0 || frequency <= 0 {
+            return Err(CaptureError::FrameRejected(fb_image::FrameRejection::Stale));
+        }
+        let ms = (elapsed as u128).div_ceil(frequency as u128 * 10_000);
+        if ms > 1000 {
+            return Err(CaptureError::TimedOut);
+        }
+        Ok(MonoTime::from_millis(
+            start.as_millis().saturating_add(ms as u64),
+        ))
+    }
+
+    #[test]
+    fn monitor_time_compares_qpc_ticks_before_rounding() {
+        let at = |stamp| monitor_time(stamp, 3000, 3_000_000, MonoTime::from_millis(42));
+        assert_eq!(
+            at(10_000),
+            Err(CaptureError::FrameRejected(fb_image::FrameRejection::Stale))
+        );
+        assert_eq!(at(10_001), Ok(MonoTime::from_millis(43)));
+        assert_eq!(at(10_010_000), Ok(MonoTime::from_millis(1042)));
+        assert_eq!(at(10_010_001), Err(CaptureError::TimedOut));
+    }
+
+    fn first_present_wait(
+        elapsed: std::time::Duration,
+        remaining: std::time::Duration,
+        allow_fallback: bool,
+    ) -> std::time::Duration {
+        if allow_fallback {
+            remaining.min(std::time::Duration::from_millis(250).saturating_sub(elapsed))
+        } else {
+            remaining
+        }
+    }
+
+    #[test]
+    fn cursor_updates_do_not_consume_the_fallback_budget() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert_eq!(first_present_wait(ms(0), ms(1000), true), ms(250));
+        assert_eq!(first_present_wait(ms(240), ms(760), true), ms(10));
+        assert_eq!(first_present_wait(ms(251), ms(749), true), ms(0));
+        assert_eq!(first_present_wait(ms(251), ms(749), false), ms(749));
+    }
+
+    // Duplication can open but never signal a fresh desktop update.
+    fn monitor_frame(
+        output: &OutputCapture,
+        target: PhysicalTarget,
+        started_at: MonoTime,
+        generation: u64,
+        trigger: i64,
+        frequency: i64,
+        deadline: std::time::Instant,
+    ) -> Result<DesktopFrame, CaptureError> {
+        use windows::{
+            Graphics::{
+                Capture::*,
+                DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+            },
+            Win32::System::WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
+        };
+        output.validate()?;
+        if !crate::interactive_session() {
+            return Err(CaptureError::Cancelled);
+        }
+        let classify = |e: windows::core::Error| classify_capture(e.code());
+
+        // Use windows-core's activation factory and implicit MTA. Tearing down
+        // a per-frame apartment races the free-threaded pool on the next shot.
+        if !GraphicsCaptureSession::IsSupported().map_err(classify)? {
+            return Err(CaptureError::TimedOut);
+        }
+        let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(classify)?;
+        let monitor = unsafe { output.output.GetDesc() }
+            .map_err(classify)?
+            .Monitor;
+        let item: GraphicsCaptureItem =
+            unsafe { factory.CreateForMonitor(monitor) }.map_err(classify)?;
+        let size = item.Size().map_err(classify)?;
+        if size.Width != output.bounds.right - output.bounds.left
+            || size.Height != output.bounds.bottom - output.bounds.top
+        {
+            return Err(CaptureError::TopologyChanged);
+        }
+        let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice =
+            output.device.cast().map_err(classify)?;
+        let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|v| v.cast())
+            .map_err(classify)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            size,
+        )
+        .map_err(classify)?;
+        let session = pool.CreateCaptureSession(&item).map_err(classify)?;
+        let result = (|| {
+            session.SetIsCursorCaptureEnabled(false).map_err(classify)?;
+            session.StartCapture().map_err(classify)?;
+            while std::time::Instant::now() < deadline {
+                let frame = match pool.TryGetNextFrame() {
+                    Ok(f) => f,
+                    Err(e) if e.code().is_ok() => {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        continue;
+                    }
+                    Err(e) => return Err(classify(e)),
+                };
+                if !crate::interactive_session() {
+                    return Err(CaptureError::Cancelled);
+                }
+                output.validate()?;
+                if frame.ContentSize().map_err(classify)? != size {
+                    return Err(CaptureError::TopologyChanged);
+                }
+                let stamp = frame.SystemRelativeTime().map_err(classify)?.Duration;
+                let captured_at = monitor_time(stamp, trigger, frequency, started_at)?;
+                let access: IDirect3DDxgiInterfaceAccess =
+                    frame.Surface().and_then(|v| v.cast()).map_err(classify)?;
+                let texture: ID3D11Texture2D =
+                    unsafe { access.GetInterface() }.map_err(classify)?;
+                // Graphics Capture delivers desktop orientation, even on portrait monitors.
+                return read_texture(
+                    output,
+                    &texture,
+                    PhysicalTarget {
+                        rotation: Rotation::Degrees0,
+                        ..target
+                    },
+                    captured_at,
+                    generation,
+                    false,
+                );
+            }
+            Err(CaptureError::TimedOut)
+        })();
+        let _ = session.Close();
+        let _ = pool.Close();
+        result
+    }
+
+    #[test]
+    fn unrotated_crop_preserves_masked_pixels_and_skips_padding() {
+        let mut bytes = [
+            0u8, 0, 0, 255, 3, 2, 1, 255, 99, 99, 99, 99, 0, 0, 0, 255, 0, 0, 0, 255, 99, 99, 99,
+            99,
+        ];
+        let frame = copy_crop(
+            D3D11_MAPPED_SUBRESOURCE {
+                pData: bytes.as_mut_ptr().cast(),
+                RowPitch: 12,
+                ..Default::default()
+            },
+            (2, 2),
+            RECT {
+                left: -2,
+                top: 0,
+                right: 0,
+                bottom: 2,
+            },
+            PhysicalTarget {
+                output: 1,
+                rect_px: fb_core::RectPx::new(-1, 0, 1, 2),
+                rotation: Rotation::Degrees0,
+            },
+            MonoTime::from_millis(1),
+            1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(frame.status, FrameStatus::ProtectedContent);
+        assert_eq!(frame.rgba8, [1, 2, 3, 255, 0, 0, 0, 255]);
     }
 
     #[test]
@@ -553,8 +773,7 @@ mod native {
         };
         let frame = copy_crop(
             mapped,
-            2,
-            3,
+            (2, 3),
             bounds,
             target,
             MonoTime::from_millis(1),
@@ -570,8 +789,7 @@ mod native {
 
     fn copy_crop(
         mapped: D3D11_MAPPED_SUBRESOURCE,
-        source_width: u32,
-        source_height: u32,
+        (source_width, source_height): (u32, u32),
         bounds: RECT,
         target: PhysicalTarget,
         captured_at: MonoTime,
@@ -610,6 +828,23 @@ mod native {
             .map_err(|_| CaptureError::CaptureUnavailable)?;
         rgba.resize(size, 0);
         for y in 0..height {
+            if rotation == Rotation::Degrees0 {
+                // Rows are contiguous except for the GPU pitch. Convert each row
+                // without doing rotation and bounds arithmetic for every pixel.
+                let start =
+                    (relative_y as usize + y as usize) * row_pitch + relative_x as usize * 4;
+                let stride = width as usize * 4;
+                let dst = y as usize * stride;
+                // SAFETY: the validated crop fits the mapped texture and its pitch.
+                let row = unsafe { std::slice::from_raw_parts(source.add(start), stride) };
+                let out = &mut rgba[dst..dst + stride];
+                out.copy_from_slice(row);
+                for pixel in out.as_chunks_mut::<4>().0 {
+                    let [b, g, r, a] = *pixel;
+                    *pixel = [r, g, b, a];
+                }
+                continue;
+            }
             for x in 0..width {
                 let px = relative_x as u32 + x;
                 let py = relative_y as u32 + y;

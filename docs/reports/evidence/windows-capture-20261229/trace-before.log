@@ -1,0 +1,16 @@
+rune: GPU "NVIDIA GeForce GTX 1650 SUPER" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+ack MainWindow visible=false 286.4µs
+ack Island visible=false 16.8081ms
+ack Editor visible=true 473.9µs
+ack MainWindow visible=true 195.1µs
+ack Island visible=true 183.8µs
+rune: first frame took 3276 ms (setup 230 ms, init 0 ms, first view 28 ms, window and GPU 3019 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+ack MainWindow visible=false 10.56ms
+ack Island visible=false 5.3073ms
+ack Editor visible=false 895.9584ms
+ack Stickers visible=false 982.1305ms
+acquire
+ack MainWindow visible=true 466.4µs
+ack Island visible=true 593µs
+ack Editor visible=true 445.5µs
+ack Stickers visible=true 1.3271ms

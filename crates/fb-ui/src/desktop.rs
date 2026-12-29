@@ -89,6 +89,9 @@ pub trait DesktopCommandHandler: 'static {
         true
     }
     fn island_presented() {}
+    fn take_selection_fallback(&mut self) -> Option<&'static str> {
+        None
+    }
     fn selection_running(&self) -> bool {
         false
     }
@@ -332,11 +335,13 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     panel: crate::translation::Panel,
     selection_pending: bool,
     stickers: Board,
+    resume_stickers: bool,
     handler: H,
     hidden: std::collections::BTreeMap<DesktopSurface, (fb_core::CaptureId, bool)>,
     locked: bool,
     pending: std::collections::VecDeque<ShellAction>,
     capture_failure: Option<CaptureFailure>,
+    failure_revealed_shell: bool,
     status: String,
     ticks: u64,
     shell: ShellState,
@@ -360,12 +365,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             panel: Default::default(),
             selection_pending: false,
             stickers: Board::default(),
+            resume_stickers: false,
             islands: Default::default(),
             island_host: None,
             hidden: Default::default(),
             locked: false,
             pending: std::collections::VecDeque::new(),
             capture_failure: None,
+            failure_revealed_shell: false,
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
@@ -514,12 +521,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                         DesktopSurface::Island => {}
                         DesktopSurface::Editor => {}
                         DesktopSurface::Stickers => {
-                            self.stickers.resume_after_capture();
-                            if self.panel.pinned
-                                && let Some(h) = &self.panel.pin
-                            {
-                                h.show();
-                            }
+                            // Topmost stickers would obscure the crop and the
+                            // close-one-to-continue controls in the editor.
+                            self.resume_stickers = true;
+                            self.resume_stickers_if_idle();
                         }
                     }
                 }
@@ -577,6 +582,19 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
     }
 
+    fn resume_stickers_if_idle(&mut self) {
+        if self.resume_stickers && !self.locked && !self.editor_visible() && self.hidden.is_empty()
+        {
+            self.resume_stickers = false;
+            self.stickers.resume_after_capture();
+            if self.panel.pinned
+                && let Some(h) = &self.panel.pin
+            {
+                h.show();
+            }
+        }
+    }
+
     fn session_changed(&mut self, unlocked: bool) {
         if self.locked != unlocked {
             return;
@@ -587,6 +605,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.pending.clear();
             // A pending capture no longer owns the right to restore any window.
             self.hidden.clear();
+            self.resume_stickers = false;
             self.set_native_visibility(false);
             self.islands.suspend();
             self.preferences.open = false;
@@ -624,7 +643,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 continue;
             }
             match event {
-                Event::Open(req) if H::session_unlocked() => self.stickers.open(req, &bridge),
+                Event::Open(req) if H::session_unlocked() => {
+                    self.stickers
+                        .open(req, &bridge, self.islands.pointer_scale())
+                }
                 Event::Open(_) => {}
                 Event::Presented(id, shown) => {
                     self.stickers.presented(id, shown && H::session_unlocked())
@@ -673,6 +695,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 editor.clear();
             }
             self.shell.blur();
+            self.resume_stickers_if_idle();
         }
         self.status = dispatch.status;
     }
@@ -698,6 +721,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         self.apply_status(failure.message.clone());
         if !self.editor_visible() {
+            if self.capture_failure.is_none() {
+                self.failure_revealed_shell = !self.visible;
+            }
             self.capture_failure = Some(failure);
             self.restore();
         }
@@ -914,7 +940,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     changed = true;
                     continue;
                 }
-                self.capture_failure = None;
+                // A retry must not restore the transient error window after capture.
+                if self.capture_failure.take().is_some() && self.failure_revealed_shell {
+                    self.hide();
+                }
             }
             self.apply_status(dispatch.status);
             if dispatch.committed && action == ShellAction::TranslateSelection {
@@ -941,6 +970,16 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.preferences.monitor = view;
             changed = true;
         }
+        if let Some(message) = self.handler.take_selection_fallback()
+            && self.selection_pending
+        {
+            self.selection_pending = false;
+            self.panel.clear();
+            self.panel.message = message;
+            self.panel.open = true;
+            self.restore();
+            changed = true;
+        }
         if let Some(reply) = self.handler.take_translation()
             && (reply.input.id != 0 || self.selection_pending)
         {
@@ -954,6 +993,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
         }
         changed |= self.sync_editor_snapshot();
+        self.resume_stickers_if_idle();
         changed
     }
 }
@@ -965,6 +1005,8 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
     let button =
         |key: &'static str, label: &'static str, action: fn(&mut DesktopAppState<H>, &mut Tx)| {
             el().key(key)
+                .role("button")
+                .label(label)
                 .w(96.)
                 .h(32.)
                 .radius(8.)
@@ -1025,6 +1067,7 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
     }
     col()
         .key("translation-panel")
+        .fill(Color::srgb(0x192129))
         .w_full()
         .h_full()
         .padding(16.)
@@ -1052,6 +1095,9 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
         .child(
             rune::text_input(&panel.edit, rune::TextStyle::new(15., 400.))
                 .key("card-input")
+                .fill(Color::srgb(0x303941))
+                .radius(6.)
+                .padding(8.)
                 .w_full()
                 .h(56.)
                 .on_edit(|s: &mut DesktopAppState<H>| &mut s.panel.edit),
@@ -1086,6 +1132,8 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
         let action = failure.action;
         let button = |key: &'static str, label: &'static str, color| {
             el().key(key)
+                .role("button")
+                .label(label)
                 .size(124., 38.)
                 .radius(10.)
                 .center()
@@ -1126,6 +1174,8 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     let action_button = |key: &'static str, label: &'static str, action: ShellAction| {
         rune::el()
             .key(key)
+            .role("button")
+            .label(label)
             .w_full()
             .h(34.0)
             .hit()
@@ -1148,6 +1198,8 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
             rune::row().gap(28.).child(text("浮豆").key("title")).child(
                 rune::el()
                     .key("open-preferences")
+                    .role("button")
+                    .label("灵动岛设置")
                     .w(156.)
                     .h(28.)
                     .hit()
@@ -1193,6 +1245,8 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
         .child(
             rune::el()
                 .key("open-editor")
+                .role("button")
+                .label("取景或返回当前编辑")
                 .w_full()
                 .h(34.0)
                 .hit()
@@ -1205,6 +1259,12 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
         .child(if state.handler.translation_available() {
             rune::el()
                 .key("open-translation")
+                .role("button")
+                .label(if state.panel.reply.is_some() {
+                    "查看译文"
+                } else {
+                    "手动输入或粘贴"
+                })
                 .h(30.)
                 .hit()
                 .child(text(if state.panel.reply.is_some() {
@@ -1660,13 +1720,33 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHandler {
+        fallback: Option<&'static str>,
         return_to_editing: bool,
         actions: Vec<ShellAction>,
         editor_commands: Vec<EditorCommand>,
         polls: u32,
     }
 
+    #[test]
+    fn unreadable_selection_opens_an_empty_manual_form() {
+        let mut state = DesktopAppState::new(FakeHandler {
+            fallback: Some("无法获取此区域，请手动输入或框选"),
+            ..Default::default()
+        });
+        state.hide();
+        state.panel.edit.text = "previous".into();
+        state.enqueue(ShellAction::TranslateSelection);
+        state.drain_commands();
+        assert!(state.is_visible() && state.panel.open);
+        assert!(state.panel.edit.text.is_empty());
+        assert!(!state.selection_pending);
+        assert!(state.panel.message.contains("手动输入"));
+    }
+
     impl DesktopCommandHandler for FakeHandler {
+        fn take_selection_fallback(&mut self) -> Option<&'static str> {
+            self.fallback.take()
+        }
         fn confirm_discard(&self, _: bool, _: bool) -> bool {
             !self.return_to_editing
         }
@@ -1962,6 +2042,24 @@ mod tests {
     }
 
     #[test]
+    fn stickers_wait_for_editor_exit_and_lock_cancels_restoration() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.attach_editor(RuneEditorSurface::new(
+            rune::OverlayHandle::pending().1,
+            EditorSnapshot::new(100, 100, fb_core::Revision::new(1)),
+        ));
+        state.show_editor();
+        state.resume_stickers = true;
+        state.resume_stickers_if_idle();
+        assert!(state.resume_stickers);
+        state.close_editor();
+        assert!(!state.resume_stickers);
+        state.resume_stickers = true;
+        state.session_changed(false);
+        assert!(!state.resume_stickers);
+    }
+
+    #[test]
     fn saving_never_closes_the_editor_even_on_success() {
         #[derive(Default)]
         struct SubmitHandler {
@@ -2057,7 +2155,23 @@ mod tests {
             rt.state.drain_commands();
             assert_eq!(rt.state.handler.actions, [action, action]);
             assert!(rt.state.capture_failure.is_none());
+            assert!(!rt.state.is_visible());
         }
+    }
+
+    #[test]
+    fn retry_preserves_a_shell_that_was_already_visible() {
+        let mut state = DesktopAppState::new(FakeHandler::default());
+        state.restore();
+        let action = ShellAction::CaptureRegion;
+        state.report_capture_failure(CaptureFailure {
+            action,
+            message: "超时".into(),
+        });
+        state.enqueue(action);
+        state.drain_commands();
+        assert!(state.is_visible());
+        assert!(state.capture_failure.is_none());
     }
 
     #[test]

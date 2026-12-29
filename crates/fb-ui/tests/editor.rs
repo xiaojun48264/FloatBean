@@ -79,8 +79,40 @@ fn frozen_selection_has_eight_adjustable_handles_before_confirm() {
     rt.pointer_up(x + 64.0, y + 64.0);
     rt.frame(0.016);
     assert!(rt.state.take_commands().is_empty());
-    for i in 0..8 {
-        assert!(rt.find(&format!("crop-grip-{i}")).is_some());
+    for (i, (dx, dy)) in [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("crop-grip-{i}");
+        for sign in [1, -1] {
+            let (gx, gy) = rt.find(&key).unwrap();
+            let ex = gx + (sign * dx * 32) as f32;
+            let ey = gy + (sign * dy * 32) as f32;
+            rt.pointer_down(gx, gy);
+            rt.pointer_move(ex, ey);
+            rt.pointer_up(ex, ey);
+            rt.frame(0.016);
+            let step = if sign == 1 { 10 } else { 0 };
+            assert_eq!(
+                rt.state.selection(),
+                RectPx::new(
+                    if dx < 0 { 30 - step } else { 30 },
+                    if dy < 0 { 30 - step } else { 30 },
+                    if dx == 0 { 40 } else { 40 + step as u32 },
+                    if dy == 0 { 40 } else { 40 + step as u32 },
+                ),
+                "grip {i}"
+            );
+        }
     }
     rt.pointer_down(x + 64.0, y + 64.0);
     rt.pointer_move(x + 96.0, y + 96.0);

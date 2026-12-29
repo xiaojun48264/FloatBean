@@ -32,6 +32,7 @@ fn recognize(engine: &OcrEngine, w: u32, h: u32, rgba: &[u8]) -> windows::core::
     }
     let writer = DataWriter::new()?;
     writer.WriteBytes(&bgra)?;
+    drop(bgra); // The writer owns its copy before SoftwareBitmap allocates another.
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &writer.DetachBuffer()?,
         BitmapPixelFormat::Bgra8,

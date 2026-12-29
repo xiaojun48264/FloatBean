@@ -124,6 +124,8 @@ try {
     & pwsh -NoProfile -File $judge -Baseline $baseline -Sample $slow -Recheck $normal -FailOnSlowdown -ReportPath $firstReport 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '首轮超线、复测恢复时错误阻断' }
     if (-not (Test-Path -LiteralPath $firstReport -PathType Leaf)) { throw '首轮 Q6 报告缺失' }
+    $verdicts = (Get-Content -Raw -LiteralPath $firstReport | ConvertFrom-Json).scenarios.result
+    if ('recovered' -notin $verdicts -or 'remeasure' -in $verdicts) { throw 'Incorrect recovery status' }
     $repeatReport = Join-Path $persistentReports 'repeat-report.json'
     & pwsh -NoProfile -File $judge -Baseline $baseline -Sample $slow -Recheck $slow -FailOnSlowdown -ReportPath $repeatReport 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) { throw 'Q6 连续两轮超线却未阻断' }

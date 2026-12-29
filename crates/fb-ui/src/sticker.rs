@@ -48,6 +48,7 @@ pub(crate) struct View {
     bridge: Option<DesktopSurfaceBridge>,
     extent: (u32, u32),
     scale: f32,
+    display_percent: u32,
     menu: bool,
 }
 impl View {
@@ -60,9 +61,15 @@ impl View {
         if self.menu {
             return (350.0, 40.0);
         }
+        // Overlay sizes are logical. The zoom factor is relative to physical source pixels.
+        let percent = match self.display_percent {
+            0 => 100,
+            value => value,
+        };
+        let factor = self.scale * 100.0 / percent as f32;
         (
-            (self.extent.0 as f32 * self.scale).max(1.0),
-            (self.extent.1 as f32 * self.scale).max(1.0),
+            (self.extent.0 as f32 * factor).max(1.0),
+            (self.extent.1 as f32 * factor).max(1.0),
         )
     }
     fn zoom(&mut self, scale: f32) {
@@ -81,7 +88,17 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
     };
     if state.menu {
         let button = |label: &'static str, action: fn(&mut View, &mut Tx)| {
-            el().w(66.0)
+            el().key(format!("sticker-{label}"))
+                .role("button")
+                .label(label)
+                .center()
+                .radius(7.)
+                .fill(rune::Color::srgb(if label == "关闭" {
+                    0x723842
+                } else {
+                    0x414b58
+                }))
+                .w(66.0)
                 .h(36.0)
                 .hit()
                 .child(text(label))
@@ -90,13 +107,13 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
         return row()
             .padding(2.0)
             .gap(3.0)
-            .fill(rune::Color {
-                r: 0.08,
-                g: 0.09,
-                b: 0.1,
-                a: 1.0,
-            })
-            .child(text(format!("#{}", state.id)))
+            .center_y()
+            .fill(rune::Color::srgb(0x242b34))
+            .child(
+                el().w(70.)
+                    .center()
+                    .child(text(format!("#{}", state.id)).truncate()),
+            )
             .child(button("复制", |s, _| {
                 s.toggle_menu();
                 s.emit(Event::Export(s.id, None))
@@ -149,12 +166,17 @@ struct CopyState {
 struct Slot {
     handle: OverlayHandle<View>,
     copy: Option<CopyState>,
+    closing: Arc<AtomicBool>,
 }
 impl Slot {
     fn clear(&mut self) {
         if let Some(copy) = self.copy.take() {
             copy.valid.store(false, Ordering::Release);
+            self.closing = Arc::new(AtomicBool::new(true));
+            let closing = self.closing.clone();
             self.handle.hide();
+            self.handle
+                .after_hidden(move |_, _| closing.store(false, Ordering::Release));
             self.handle.update(|s, _| *s = View::default());
         }
     }
@@ -171,7 +193,11 @@ impl Board {
             slots: handles
                 .into_iter()
                 .take(STICKER_LIMIT)
-                .map(|handle| Slot { handle, copy: None })
+                .map(|handle| Slot {
+                    handle,
+                    copy: None,
+                    closing: Arc::new(AtomicBool::new(false)),
+                })
                 .collect(),
             next: 1,
         }
@@ -190,7 +216,7 @@ impl Board {
             .iter_mut()
             .find(|s| s.copy.as_ref().is_some_and(|c| c.id == id))
     }
-    pub fn open(&mut self, req: Request, bridge: &DesktopSurfaceBridge) {
+    pub fn open(&mut self, req: Request, bridge: &DesktopSurfaceBridge, display_percent: u32) {
         let Some(slot) = self.slots.iter_mut().find(|s| s.copy.is_none()) else {
             return;
         };
@@ -213,6 +239,7 @@ impl Board {
             valid: valid.clone(),
             id,
             extent: (w, h),
+            display_percent,
             scale: 1.0,
             menu: false,
             bridge: Some(bridge.clone()),
@@ -318,12 +345,19 @@ impl Board {
         }
     }
     pub fn hide_confirmed(&self, done: impl FnOnce() + Send + 'static) {
-        if self.slots.is_empty() {
+        // Never wait for a compositor callback on a window that has not opened.
+        // A recently closed slot still needs confirmation until its native hide completes.
+        let active = self
+            .slots
+            .iter()
+            .filter(|s| s.copy.is_some() || s.closing.load(Ordering::Acquire));
+        let count = active.clone().count();
+        if count == 0 {
             done();
             return;
         }
-        let shared = Arc::new(std::sync::Mutex::new((self.slots.len(), Some(done))));
-        for slot in &self.slots {
+        let shared = Arc::new(std::sync::Mutex::new((count, Some(done))));
+        for slot in active {
             slot.handle.hide();
             let shared = shared.clone();
             slot.handle.after_hidden(move |_, _| {
@@ -380,13 +414,13 @@ mod tests {
         let mut board = board();
         let bridge = DesktopSurfaceBridge::new();
         let (req, rx) = request();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         assert!(rx.try_recv().is_err());
         board.presented(1, false);
         assert!(rx.try_recv().is_err());
         assert_eq!(board.count(), 0);
         let (req, rx) = request();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         board.presented(1, true);
         assert!(rx.try_recv().is_err());
         board.presented(2, true);
@@ -400,13 +434,13 @@ mod tests {
         let bridge = DesktopSurfaceBridge::new();
         let (req, rx) = request();
         let valid = req.valid.clone();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         valid.store(false, Ordering::Release);
         board.presented(1, true);
         assert!(rx.try_recv().is_err());
         assert_eq!(board.count(), 0);
         let (req, rx) = request();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         board.presented(2, true);
         let id = rx.try_recv().unwrap();
         let export = board.export(id, None).unwrap();
@@ -424,21 +458,50 @@ mod tests {
         let bridge = DesktopSurfaceBridge::new();
         for i in 1..=5 {
             let (req, rx) = request();
-            board.open(req, &bridge);
+            board.open(req, &bridge, 100);
             board.presented(i, true);
             assert_eq!(rx.try_recv().unwrap(), i);
         }
         let (req, rx) = request();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         assert!(rx.try_recv().is_err());
         assert_eq!(board.ids(), vec![1, 2, 3, 4, 5]);
         board.close(3);
         let (req, rx) = request();
-        board.open(req, &bridge);
+        board.open(req, &bridge, 100);
         board.presented(6, true);
         assert_eq!(rx.try_recv().unwrap(), 6);
         board.close(3);
         assert_eq!(board.ids(), vec![1, 2, 6, 4, 5]);
+    }
+
+    #[test]
+    fn long_id_keeps_menu_actions_inside_sticker_and_return_restores_image() {
+        let state = View {
+            id: u64::MAX,
+            menu: true,
+            pixels: Some(Pixels::from_rgba(1, 1, vec![255; 4])),
+            ..Default::default()
+        };
+        let size = state.size();
+        let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(false, 2.));
+        rt.frame(0.);
+        let mut right = 70.;
+        for key in [
+            "sticker-复制",
+            "sticker-另存为",
+            "sticker-关闭",
+            "sticker-返回",
+        ] {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert!(x > right && x + w <= size.0 && y >= 0. && y + h <= size.1);
+            right = x + w;
+        }
+        let (x, y) = rt.find("sticker-返回").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(rt.find("sticker-image").is_some());
     }
 
     #[test]
@@ -466,6 +529,22 @@ mod tests {
         rt.secondary_up(x, y);
         rt.frame(0.016);
         assert!(rt.state.menu);
+    }
+
+    #[test]
+    fn reset_preserves_physical_pixels_at_scaled_desktop_dpi() {
+        for display_percent in [100, 125, 150, 200] {
+            let mut view = View {
+                extent: (1540, 509),
+                display_percent,
+                ..Default::default()
+            };
+            view.zoom(0.5);
+            view.zoom(1.0);
+            let (w, h) = view.size();
+            let dpi = display_percent as f32 / 100.;
+            assert_eq!(((w * dpi).round(), (h * dpi).round()), (1540., 509.));
+        }
     }
 
     #[test]

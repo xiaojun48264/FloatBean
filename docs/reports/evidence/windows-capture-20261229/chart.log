@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized] target(s) in 0.16s
+     Running tests\live_dxgi.rs (target\debug\deps\live_dxgi-27b33d54c47126e7.exe)
+
+running 1 test
+outputs=1 pointer=Ok(1024984797)
+display 0: RectPx { x: 0, y: 0, width: 3840, height: 2160 } dpi=150 rotation=Degrees0
+frame 1: Ok((Ready, MonoTime(17))) 26.3204ms
+frame 2: Ok((Ready, MonoTime(16))) 24.7062ms
+frame 3: Ok((Ready, MonoTime(13))) 22.9614ms
+test desktop_duplication_live ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+

@@ -160,6 +160,15 @@ impl SubmissionProtocol {
         crop: &MaskedCrop,
         token: SubmissionToken,
     ) -> Result<Vec<u8>, SubmitError> {
+        self.encode_with(crop, token, encode_png)
+    }
+
+    fn encode_with(
+        &self,
+        crop: &MaskedCrop,
+        token: SubmissionToken,
+        encoder: impl FnOnce(&MaskedCrop) -> Result<Vec<u8>, SubmitError>,
+    ) -> Result<Vec<u8>, SubmitError> {
         self.ensure_token(token)?;
         if crop.source_revision() != token.revision {
             return Err(SubmitError::StaleRevision {
@@ -167,7 +176,9 @@ impl SubmissionProtocol {
                 actual: crop.source_revision(),
             });
         }
-        encode_png(crop)
+        let bytes = encoder(crop)?;
+        self.ensure_token(token)?;
+        Ok(bytes)
     }
 
     pub fn export_file(
@@ -204,7 +215,16 @@ impl SubmissionProtocol {
         destination: impl AsRef<Path>,
         publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<PathBuf, SubmitError> {
-        let destination = destination.as_ref().to_owned();
+        self.stage_and_publish(crop, destination.as_ref().to_owned(), |_| {}, publish)
+    }
+
+    fn stage_and_publish(
+        &self,
+        crop: &MaskedCrop,
+        destination: PathBuf,
+        staged: impl FnOnce(&Path),
+        publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> Result<PathBuf, SubmitError> {
         let token = self.begin(crop)?;
         let png = self.encode(crop, token)?;
         self.ensure_token(token)?;
@@ -225,6 +245,7 @@ impl SubmissionProtocol {
             file.write_all(&png)?;
             file.sync_all()?;
             drop(file);
+            staged(&temp);
             self.ensure_token(token)?;
             publish_started = true;
             publish(&temp, &destination)?;
@@ -473,5 +494,46 @@ mod tests {
     fn zero_dimension_pixels_are_rejected_before_png_encoding() {
         let crop = MaskedCrop::from_parts(PixelExtent::new(0, 4), Vec::new(), Revision::new(1));
         assert_eq!(encode_png(&crop), Err(SubmitError::InvalidPixels));
+    }
+
+    #[test]
+    fn revocation_during_encoding_discards_completed_bytes() {
+        let rev = Revision::new(1);
+        let crop = MaskedCrop::from_parts(PixelExtent::new(1, 1), vec![0; 4], rev);
+        let mut protocol = SubmissionProtocol::new(rev);
+        let valid = Arc::new(AtomicBool::new(true));
+        protocol.authorize_preview(valid.clone());
+        let result = protocol.encode_with(&crop, protocol.begin(&crop).unwrap(), |image| {
+            let bytes = encode_png(image)?;
+            valid.store(false, Ordering::Release);
+            Ok(bytes)
+        });
+        assert_eq!(result, Err(SubmitError::Cancelled));
+    }
+
+    #[test]
+    fn revocation_after_sync_preserves_destination_and_cleans_stage() {
+        let dir = std::env::temp_dir().join(format!("fb-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("previous.png");
+        fs::write(&path, b"existing export").unwrap();
+        let rev = Revision::new(1);
+        let crop = MaskedCrop::from_parts(PixelExtent::new(1, 1), vec![0; 4], rev);
+        let valid = Arc::new(AtomicBool::new(true));
+        let mut protocol = SubmissionProtocol::new(rev);
+        protocol.authorize_preview(valid.clone());
+        let result = protocol.stage_and_publish(
+            &crop,
+            path.clone(),
+            |temp| {
+                assert_eq!(fs::read(temp).unwrap(), encode_png(&crop).unwrap());
+                valid.store(false, Ordering::Release);
+            },
+            |_, _| panic!("revoked preview reached publisher"),
+        );
+        assert_eq!(result, Err(SubmitError::Cancelled));
+        assert_eq!(fs::read(&path).unwrap(), b"existing export");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

@@ -84,6 +84,7 @@ function Assert-SameStamp {
             (($expectedScopePackages -join ',') -ceq ($actualScopePackages -join ','))
     }
     if ($Expected.format -ne $Actual.format -or $Expected.preset -cne $Actual.preset -or
+        [string]$Expected.flags_sha256 -ine [string]$Actual.flags_sha256 -or
         $Expected.jobs -ne $Actual.jobs -or $Expected.rounds -ne $Actual.rounds -or
         ($Expected.toolchain -join "`n") -cne ($Actual.toolchain -join "`n") -or
         [string]$Expected.lock_sha256 -ine [string]$Actual.lock_sha256 -or
@@ -182,8 +183,7 @@ function Read-FloatBeanRows {
         $units = [long]$row.units
         $runeUnits = [long]$row.rune_units
         if ($runeUnits -gt $units) { throw "编译记录不一致 $($row.scenario)" }
-        $allowsColdCoreRune = $Stamp.format -eq 2 -and [string]$Stamp.scope -eq 'Full' -and $row.scenario -eq 'cold_core_test'
-        if ($row.scenario -notin $slowdownAllowsRune -and -not $allowsColdCoreRune -and $runeUnits -gt 0) { throw "出现不应发生的 Rune 重编 $($row.scenario)" }
+        if ($row.scenario -notin $slowdownAllowsRune -and $runeUnits -gt 0) { throw "出现不应发生的 Rune 重编 $($row.scenario)" }
         if ((Requires-RuneCompilation $row $Stamp) -and $runeUnits -eq 0) { throw "缺少 Rune 编译记录 $($row.scenario)" }
         if ($row.scenario -like 'edit_*' -and $units -lt 1) { throw "源码变更未触发编译 $($row.scenario)" }
         if ($Stamp.format -eq 2) {
@@ -305,7 +305,7 @@ try {
         }
     }
     if ($baseStamp.format -eq 2) {
-        $compareScenes += @($affectedTimed | Where-Object { @($baseRows | Where-Object scenario -eq $_).Count -gt 0 })
+        $compareScenes += $affectedTimed
     }
     foreach ($scene in $compareScenes) {
         $baseMedian = Get-FloatBeanMedian @($baseRows | Where-Object scenario -eq $scene)
@@ -336,7 +336,7 @@ try {
             $recheckSlow = $recheckDelta -gt $thresholdMs -and $recheckPct -gt $thresholdPct
         }
         $blocked = $sampleSlow -and $recheckSlow
-        $result = if ($blocked) { 'blocked' } elseif ($sampleSlow) { 'remeasure' } else { 'pass' }
+        $result = if ($blocked) { 'blocked' } elseif ($sampleSlow -and $null -eq $recheckRows) { 'remeasure' } elseif ($sampleSlow) { 'recovered' } else { 'pass' }
         $report.scenarios += [ordered]@{ scenario=$scene; baseline_ms=$baseMedian; sample_ms=$sampleMedian; sample_delta_ms=$sampleDelta; sample_change_pct=[math]::Round($samplePct,1); baseline_metrics=$baseMetricSummary; sample_metrics=$sampleMetricSummary; recheck_ms=$recheckMedian; recheck_delta_ms=$recheckDelta; recheck_change_pct=if($null -eq $recheckPct){$null}else{[math]::Round($recheckPct,1)}; result=$result }
         if ($blocked) { $report.blocked = $true }
     }

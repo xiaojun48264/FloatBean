@@ -21,6 +21,7 @@ pub struct MonitorView {
     pub selected: [Option<usize>; 5],
     pub extra: [String; 5],
     pub detail_values: [String; 5],
+    pub shared_gpu_memory: String,
     pub memory_fraction: Option<f32>,
     pub paused: bool,
 }

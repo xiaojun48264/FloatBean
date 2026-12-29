@@ -8,22 +8,16 @@ use std::{
 };
 
 pub fn run(dir: &Path) -> io::Result<()> {
+    let start = Instant::now();
     let mut engine = HyMt3::open().map_err(|_| io::ErrorKind::NotFound)?;
+    let mut load_ms = start.elapsed().as_millis();
     std::fs::create_dir_all(dir)?;
     let mut summary = std::fs::File::create_new(dir.join("scores.tsv"))?;
     writeln!(
         summary,
         "direction\ttotal\texact\tcritical\tcritical_exact\terrors\tload_ms\tp95_ms"
     )?;
-    let mut failed = false;
     for (id, target) in [("en-zh", Language::Chinese), ("zh-en", Language::English)] {
-        let start = Instant::now();
-        if !engine.load(target) {
-            eprintln!("{id} model failed to load");
-            failed = true;
-            continue;
-        }
-        let load_ms = start.elapsed().as_millis();
         let mut rows = std::fs::File::create_new(dir.join(format!("{id}.tsv")))?;
         writeln!(
             rows,
@@ -65,9 +59,7 @@ pub fn run(dir: &Path) -> io::Result<()> {
             "{id}\t{count}\t{correct}\t{critical}\t{key_correct}\t{errors}\t{load_ms}\t{}",
             elapsed[94]
         )?;
-    }
-    if failed {
-        return Err(io::ErrorKind::InvalidData.into());
+        load_ms = 0;
     }
     Ok(())
 }

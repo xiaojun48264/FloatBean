@@ -151,6 +151,8 @@ pub struct RuntimeCaptureReceipt {
 pub enum CaptureBackendStatus {
     OfflineMemory,
     Injected,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Native(fb_win::unix_capture::Backend),
     WindowsDxgi,
     WindowsFallback(fb_win::CaptureInitError),
 }
@@ -533,7 +535,15 @@ fn capture_error_message(error: CaptureError) -> &'static str {
         | CaptureError::InvalidTarget => "显示器不可用或已变更，请将鼠标移到目标屏幕后重试",
         CaptureError::HiddenSurface(_) => "未能隐藏浮豆窗口，已停止截图，请重试",
         CaptureError::RestoreFailed(_) => "截图窗口恢复失败，请重新启动浮豆",
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        CaptureError::Cancelled => "已取消系统选屏，可重新截图",
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         CaptureError::Cancelled => "截图已取消，请在解锁后重试",
+        #[cfg(target_os = "macos")]
+        CaptureError::CaptureUnavailable => "请检查屏幕录制权限和截图组件后重试",
+        #[cfg(target_os = "linux")]
+        CaptureError::CaptureUnavailable => "请检查桌面会话、共享权限及截图组件后重试",
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         CaptureError::CaptureUnavailable => "系统抓屏不可用，请检查显示驱动后重试",
         CaptureError::FrameRejected(_) => "未获取到有效的新画面，请重试",
     }
@@ -1006,9 +1016,31 @@ impl CaptureRuntime {
                 .unwrap_or_else(|| format!("display-{}", output.id)),
             series,
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let session = match self.backend_status {
+            CaptureBackendStatus::Native(backend) => Some(backend.open()?),
+            _ => None,
+        };
         let secure = {
             let mut coordinator =
                 CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some(session) = session {
+                coordinator.capture_selected(
+                    capture_id.value(),
+                    capture_id,
+                    snapshot,
+                    |_, started| session.acquire(&self.clock, started, capture_id.value()),
+                )?
+            } else {
+                coordinator.capture_output(
+                    self.topology.clone(),
+                    capture_id,
+                    output.id,
+                    snapshot,
+                )?
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             coordinator.capture_output(self.topology.clone(), capture_id, output.id, snapshot)?
         };
         let hidden = secure.hidden().to_vec();
@@ -1191,7 +1223,12 @@ pub struct Runtime {
 enum RuntimeCommand {
     Translate(Option<fb_ui::TranslationInput>),
     StickerExport(fb_ui::StickerExport),
-    Shell(ShellAction, Option<monitor::Trigger>, u64),
+    Shell(
+        ShellAction,
+        Option<monitor::Trigger>,
+        u64,
+        Option<fb_win::SelectionFocus>,
+    ),
     Editor {
         command: EditorCommand,
         capture: CaptureId,
@@ -1221,10 +1258,36 @@ impl Runtime {
         action: ShortcutAction,
         ticket: Ticket,
     ) -> Option<SelectionAction> {
+        self.guarded_shortcut(action, ticket, || true)
+    }
+
+    fn guarded_shortcut(
+        &mut self,
+        action: ShortcutAction,
+        ticket: Ticket,
+        mut still_focused: impl FnMut() -> bool,
+    ) -> Option<SelectionAction> {
+        let changed = || {
+            Some(SelectionAction::Fallback {
+                ticket,
+                reason: SelectionFallbackReason::FocusChanged,
+                fallback: SelectionFallback::ManualPasteOrRegion,
+                activity: "焦点已变化，请重新划词或手动输入",
+                preserve_clipboard: true,
+            })
+        };
         if action == ShortcutAction::TranslateSelection {
             self.cancel_panel();
+            if !still_focused() {
+                return changed();
+            }
         }
         let result = self.selection.handle_shortcut(action, ticket);
+        if action == ShortcutAction::TranslateSelection && !still_focused() {
+            self.selection.take_pending_requests();
+            self.selection.invalidate(ticket);
+            return changed();
+        }
         let mut submit_failure = None;
         for request in self.selection.take_pending_requests() {
             self.language.panel = Some((
@@ -1290,9 +1353,12 @@ impl Runtime {
         if let Err(error) = self.capture.begin_capture(revision, true) {
             return capture_error_message(error).into();
         }
-        if self.capture.frozen_frame.is_some() {
+        if let Some(frame) = &self.capture.frozen_frame {
             if action == ShellAction::CaptureTranslation {
                 self.capture.translate_after_selection = Some(ticket);
+            }
+            if frame.status == FrameStatus::ProtectedContent {
+                return "部分内容已由系统遮蔽，请拖动框选需要的区域".into();
             }
             return "请拖动框选需要的区域".into();
         }
@@ -1555,7 +1621,16 @@ pub fn startup() -> Runtime {
                 },
             }
         }
-        #[cfg(any(not(windows), test))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(test)))]
+        {
+            CaptureRuntime {
+                backend_status: CaptureBackendStatus::Native(
+                    fb_win::unix_capture::Backend::current(),
+                ),
+                ..CaptureRuntime::default()
+            }
+        }
+        #[cfg(any(not(any(windows, target_os = "linux", target_os = "macos")), test))]
         {
             CaptureRuntime::default()
         }
@@ -1593,6 +1668,8 @@ pub fn run(runtime: Runtime) -> Result<(), ()> {
 
 #[derive(Default)]
 struct TranslationInbox {
+    model_unavailable: bool,
+    fallback: Option<&'static str>,
     selection_generation: u64,
     running: bool,
     reply: Option<fb_ui::TranslationReply>,
@@ -1609,7 +1686,7 @@ struct RuntimeDesktopHandler {
     current_preview: Option<(CaptureId, Revision, Arc<AtomicBool>)>,
     closed_through: CaptureId,
     unsaved: bool,
-    results: Receiver<Result<String, fb_ui::CaptureFailure>>,
+    results: Receiver<(u64, Result<String, fb_ui::CaptureFailure>)>,
     buffered_results: VecDeque<Result<String, fb_ui::CaptureFailure>>,
     worker: Option<JoinHandle<()>>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
@@ -1749,6 +1826,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         {
             let mut inbox = self.panel.lock().unwrap();
             inbox.reply.take();
+            inbox.fallback = None;
             inbox.running = false;
             inbox.selection_generation += 1;
         }
@@ -1763,6 +1841,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     fn take_translation(&mut self) -> Option<fb_ui::TranslationReply> {
         self.panel.lock().unwrap().reply.take()
     }
+    fn take_selection_fallback(&mut self) -> Option<&'static str> {
+        self.panel.lock().unwrap().fallback.take()
+    }
     fn selection_running(&self) -> bool {
         self.panel.lock().unwrap().running
     }
@@ -1770,6 +1851,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         self.translation_directions().contains(&true)
     }
     fn translation_directions(&self) -> [bool; 2] {
+        if self.panel.lock().unwrap().model_unavailable {
+            return [false; 2];
+        }
         if cfg!(test) {
             return [true; 2];
         }
@@ -1814,7 +1898,13 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     fn session_locked(&mut self) {
         self.privacy_epoch.fetch_add(1, Ordering::AcqRel);
         self.monitor.clear();
-        *self.panel.lock().unwrap() = TranslationInbox::default();
+        {
+            let mut panel = self.panel.lock().unwrap();
+            *panel = TranslationInbox {
+                model_unavailable: panel.model_unavailable,
+                ..TranslationInbox::default()
+            };
+        }
         if let Some((_, _, valid)) = self.current_preview.take() {
             valid.store(false, Ordering::Release);
         }
@@ -1837,6 +1927,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn dispatch_with_effect(&mut self, action: ShellAction) -> DesktopDispatch {
+        let focus = (action == ShellAction::TranslateSelection)
+            .then(fb_win::SelectionFocus::current)
+            .flatten();
         let mut inbox = if action == ShellAction::TranslateSelection {
             if !self.translation_available() {
                 return DesktopDispatch {
@@ -1863,6 +1956,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                     )
                     .then(|| self.monitor.freeze()),
                     generation,
+                    focus,
                 ),
             )) {
             Ok(()) => {
@@ -1870,6 +1964,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                     slot.selection_generation = generation;
                     slot.running = false;
                     slot.reply = None;
+                    slot.fallback = None;
                 }
                 DesktopDispatch {
                     status: match action {
@@ -1995,7 +2090,10 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn poll_feedback(&mut self) -> Option<Result<String, fb_ui::CaptureFailure>> {
-        while let Ok(status) = self.results.try_recv() {
+        while let Ok((epoch, status)) = self.results.try_recv() {
+            if epoch != self.privacy_epoch.load(Ordering::Acquire) {
+                continue;
+            }
             if self.buffered_results.len() >= MAX_RESULT_STATUSES {
                 self.buffered_results.pop_front();
             }
@@ -2008,7 +2106,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
 fn runtime_worker(
     mut runtime: Runtime,
     commands: Receiver<(u64, RuntimeCommand)>,
-    results: SyncSender<Result<String, fb_ui::CaptureFailure>>,
+    results: SyncSender<(u64, Result<String, fb_ui::CaptureFailure>)>,
     wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
     editor_snapshot: Arc<Mutex<Option<EditorSnapshot>>>,
     privacy_epoch: Arc<AtomicU64>,
@@ -2093,12 +2191,12 @@ fn runtime_worker(
                     RuntimeCommand::StickerExport(export) => {
                         let status = export.execute();
                         if epoch == privacy_epoch.load(Ordering::Acquire) {
-                            let _ = results.send(Ok(status));
+                            let _ = results.send((epoch, Ok(status)));
                             wake_runtime(&wake);
                         }
                         continue;
                     }
-                    RuntimeCommand::Shell(action, performance, generation) => {
+                    RuntimeCommand::Shell(action, performance, generation, focus) => {
                         if action == ShellAction::TranslateSelection {
                             selection_generation = generation;
                             runtime.cancel_panel();
@@ -2109,7 +2207,7 @@ fn runtime_worker(
                         if action == ShellAction::TranslateSelection
                             && runtime.capture.capture_active()
                         {
-                            let _ = results.send(Ok("请先结束当前取景再划词翻译".into()));
+                            let _ = results.send((epoch, Ok("请先结束当前取景再划词翻译".into())));
                             wake_runtime(&wake);
                             continue;
                         }
@@ -2126,9 +2224,22 @@ fn runtime_worker(
                                 }
                                 status
                             }
-                            _ => match runtime.handle_shortcut(action, ticket) {
-                                Some(SelectionAction::Translate { activity, .. })
-                                | Some(SelectionAction::Fallback { activity, .. }) => {
+                            _ => match runtime.guarded_shortcut(action, ticket, || {
+                                epoch == privacy_epoch.load(Ordering::Acquire)
+                                    && (cfg!(test)
+                                        || focus.is_some()
+                                            && focus == fb_win::SelectionFocus::current())
+                            }) {
+                                Some(SelectionAction::Translate { activity, .. }) => {
+                                    activity.to_owned()
+                                }
+                                Some(SelectionAction::Fallback { activity, .. }) => {
+                                    let mut slot = panel.lock().unwrap();
+                                    if slot.selection_generation == generation
+                                        && epoch == privacy_epoch.load(Ordering::Acquire)
+                                    {
+                                        slot.fallback = Some(activity);
+                                    }
                                     activity.to_owned()
                                 }
                                 None => match action {
@@ -2185,7 +2296,7 @@ fn runtime_worker(
                     }),
                     None => Ok(status),
                 };
-                if results.send(feedback).is_err() {
+                if results.send((epoch, feedback)).is_err() {
                     return;
                 }
                 if !suspended {
@@ -2202,10 +2313,13 @@ fn runtime_worker(
                     if runtime.capture.frozen_display_changed() {
                         runtime.capture.cancel_editor();
                         publish_editor_snapshot(&runtime, &editor_snapshot, &privacy_epoch, epoch);
-                        let _ = results.try_send(Err(fb_ui::CaptureFailure {
-                            action: ShellAction::CaptureRegion,
-                            message: "显示器已变更，请重新取景".into(),
-                        }));
+                        let _ = results.try_send((
+                            epoch,
+                            Err(fb_ui::CaptureFailure {
+                                action: ShellAction::CaptureRegion,
+                                message: "显示器已变更，请重新取景".into(),
+                            }),
+                        ));
                         wake_runtime(&wake);
                     }
                 }
@@ -2216,6 +2330,13 @@ fn runtime_worker(
             continue;
         }
         for event in runtime.poll_language_events() {
+            // The desktop only checks file sizes at launch. Honor the worker's
+            // full integrity verdict without disabling the independent OCR path.
+            if let Some(client) = runtime.language.client.as_ref().filter(|c| c.ready()) {
+                panel.lock().unwrap().model_unavailable = !client
+                    .supports_target(ProcessLanguage::Chinese)
+                    && !client.supports_target(ProcessLanguage::English);
+            }
             let status = match event {
                 RuntimeLanguageEvent::Panel(reply) => {
                     let manual = reply.input.id != 0;
@@ -2253,7 +2374,7 @@ fn runtime_worker(
                 }
                 RuntimeLanguageEvent::Status(status) => status,
             };
-            if results.send(Ok(status)).is_err() {
+            if results.send((epoch, Ok(status))).is_err() {
                 return;
             }
             if !suspended {
@@ -2638,6 +2759,82 @@ fn wake_runtime(wake: &Arc<Mutex<Option<fb_ui::DesktopWake>>>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "only run under scripts/verification/x11_fixture.py in isolated Xvfb"]
+    fn x11_fixture_capture() {
+        use fb_win::unix_capture::Backend;
+        assert_eq!(std::env::var("FB_XVFB_FIXTURE").as_deref(), Ok("yes"));
+        assert_eq!(Backend::current(), Backend::X11);
+        let mut runtime = CaptureRuntime {
+            backend_status: CaptureBackendStatus::Native(Backend::current()),
+            ..CaptureRuntime::default()
+        };
+        let Ok(path) = std::env::var("FB_XVFB_SOAK_CSV") else {
+            x11_cycle(&mut runtime, 1);
+            return;
+        };
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let mut log = std::fs::File::create_new(path).unwrap();
+        writeln!(
+            log,
+            "cycle,pid,start_ms,cycle_ms,idle_ms,private_kib,fd_count"
+        )
+        .unwrap();
+        let start = Instant::now();
+        let wait_until = |seconds| {
+            std::thread::sleep(Duration::from_secs(seconds).saturating_sub(start.elapsed()));
+        };
+        for i in 0..240 {
+            wait_until(i * 120);
+            let at = start.elapsed();
+            assert!(at.as_secs() < i * 120 + 120, "missed capture slot");
+            x11_cycle(&mut runtime, i * 2 + 1);
+            let elapsed = (start.elapsed() - at).as_millis();
+            std::thread::sleep(Duration::from_secs(10));
+            let smaps = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+            let private: u64 = smaps
+                .lines()
+                .filter(|s| s.starts_with("Private_Clean:") || s.starts_with("Private_Dirty:"))
+                .map(|s| s.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap())
+                .sum();
+            assert!(private > 0);
+            let fds = std::fs::read_dir("/proc/self/fd").unwrap().count();
+            writeln!(
+                log,
+                "{},{},{},{elapsed},{},{private},{fds}",
+                i + 1,
+                std::process::id(),
+                at.as_millis(),
+                start.elapsed().as_millis()
+            )
+            .unwrap();
+            log.flush().unwrap();
+        }
+        wait_until(28800);
+        println!("soak complete {} ms", start.elapsed().as_millis());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x11_cycle(runtime: &mut CaptureRuntime, revision: u64) {
+        let rev = Revision::new(revision);
+        runtime.capture(rev).unwrap();
+        let frame = runtime.frozen_frame.as_ref().unwrap();
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert_eq!(&frame.rgba8[..4], &[20, 40, 72, 255]);
+        assert_eq!(&frame.rgba8[frame.rgba8.len() - 4..], &[14, 140, 108, 255]);
+        assert!(runtime.submit_png(rev).is_err());
+        runtime.select(rev, RectPx::new(16, 16, 608, 328)).unwrap();
+        let png = runtime.submit_png(rev.next()).unwrap();
+        assert_eq!(&png[16..24], &[0, 0, 2, 96, 0, 0, 1, 72]);
+        if revision == 1 {
+            std::fs::write(std::env::var_os("FB_FIXTURE_PNG").unwrap(), png).unwrap();
+        }
+        runtime.cancel_editor();
+        assert!(!runtime.capture_active());
+    }
+
     use super::*;
     use fb_core::{AutomationSelection, FocusId};
     use fb_ui::DesktopCommandHandler;
@@ -2807,6 +3004,22 @@ mod tests {
         let crop = runtime.capture.editor().unwrap().masked_crop().unwrap();
         assert_eq!(crop.extent(), PixelExtent::new(6, 6));
         assert_eq!(&crop.rgba8()[..4], &[12, 12, 128, 255]);
+    }
+
+    #[test]
+    fn masked_frame_shows_notice_without_replacing_the_frozen_pixels() {
+        let mut runtime = startup();
+        let ticket = Ticket::new(1, 1, 3, 3);
+        runtime.handle_capture_action(ShellAction::CaptureRegion, ticket);
+        let frame = runtime.capture.frozen_frame.as_mut().unwrap();
+        frame.status = FrameStatus::ProtectedContent;
+        frame.rgba8[..4].copy_from_slice(&[0, 0, 0, 255]);
+        let message = runtime.handle_capture_action(ShellAction::CaptureRegion, ticket);
+        assert!(message.contains("系统遮蔽"));
+        assert_eq!(
+            &build_editor_snapshot(&runtime).preview_pixels()[..4],
+            &[0, 0, 0, 255]
+        );
     }
 
     #[test]
@@ -3216,6 +3429,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(statuses.iter().any(|status| status == "翻译完成"));
+    }
+
+    #[test]
+    fn focus_change_before_or_after_query_never_dispatches_text() {
+        for checks in [[false, true], [true, false]] {
+            let mut runtime = startup();
+            runtime.selection = SelectionRuntime::new(WindowsSelectionAutomation::from_snapshot(
+                AutomationSelection::readable(FocusId::new(4), "Hello"),
+            ));
+            let mut checks = checks.into_iter();
+            let result = runtime.guarded_shortcut(
+                ShortcutAction::TranslateSelection,
+                Ticket::new(1, 1, 1, 1),
+                || checks.next().unwrap(),
+            );
+            assert!(matches!(
+                result,
+                Some(SelectionAction::Fallback {
+                    reason: SelectionFallbackReason::FocusChanged,
+                    preserve_clipboard: true,
+                    ..
+                })
+            ));
+            assert!(runtime.selection.pending_requests().is_empty());
+            assert!(runtime.language.panel.is_none());
+            assert!(runtime.poll_language_events().is_empty());
+        }
+    }
+
+    #[test]
+    fn lock_filters_old_feedback_even_if_sent_after_cleanup() {
+        let mut handler = RuntimeDesktopHandler::new(startup());
+        let (tx, rx) = mpsc::sync_channel(3);
+        handler.results = rx;
+        handler.panel.lock().unwrap().model_unavailable = true;
+        tx.send((0, Ok("queued".into()))).unwrap();
+        handler.session_locked();
+        assert!(!handler.translation_available());
+        tx.send((0, Ok("late".into()))).unwrap();
+        tx.send((1, Ok("new".into()))).unwrap();
+        assert_eq!(handler.poll().as_deref(), Some("new"));
+        assert_eq!(handler.poll(), None);
     }
 
     #[test]

@@ -42,6 +42,15 @@ pub(super) struct Islands {
 }
 
 impl Islands {
+    pub(super) fn pointer_scale(&self) -> u32 {
+        let env = &self.environment;
+        env.displays
+            .iter()
+            .find(|d| Some(d.id) == env.pointer)
+            .or_else(|| env.displays.iter().find(|d| d.primary))
+            .filter(|d| d.scale_percent > 0)
+            .map_or(100, |d| d.scale_percent)
+    }
     fn allowed(&self, id: u64, prefs: &IslandPreferences) -> bool {
         !self.manual_hide
             && (!prefs.hide_in_fullscreen
@@ -408,7 +417,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 });
             }
             MonitorAction::ViewTranslation => {
-                if self.islands.notice_until.is_some() {
+                if self.islands.notice_until.is_some_and(|until| now < until) {
                     self.view_result();
                 }
             }
@@ -708,6 +717,9 @@ mod tests {
             );
             if click {
                 s.monitor_event(11, MonitorAction::ViewTranslation, before, &mut tx);
+            } else {
+                // A delayed timer must not extend the click target.
+                s.monitor_event(11, MonitorAction::ViewTranslation, until, &mut tx);
             }
             assert_eq!(s.panel.open, click);
             assert_eq!(

@@ -222,7 +222,12 @@ fn button<H: DesktopCommandHandler>(
         .key(key.into())
         .size(width, 32.)
         .hit()
-        .label(&title)
+        .role("button")
+        .label(if selected {
+            format!("{title}，已选中")
+        } else {
+            title.clone()
+        })
         .center()
         .radius(11.)
         .fill(if selected {

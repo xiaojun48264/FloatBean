@@ -1,0 +1,134 @@
+rune: GPU "NVIDIA GeForce GTX 1650 SUPER" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+ack MainWindow visible=false 627.9µs
+surface MainWindow visible=false 5.6443ms
+ack Island visible=false 25.2111ms
+surface Island visible=false 27.8295ms
+ack Editor visible=false 194.5µs
+surface Editor visible=false 2.1711ms
+ack Stickers visible=false 596.7µs
+surface Stickers visible=false 2.9294ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 839.2µs
+surface MainWindow visible=true 2.3534ms
+ack Island visible=true 115.4µs
+surface Island visible=true 1.1956ms
+ack Editor visible=true 85.2µs
+surface Editor visible=true 1.617ms
+ack Stickers visible=true 138.8µs
+surface Stickers visible=true 2.4499ms
+ack MainWindow visible=false 371.3µs
+surface MainWindow visible=false 1.8995ms
+ack Island visible=false 2.9486ms
+surface Island visible=false 5.231ms
+ack Editor visible=false 212.6µs
+surface Editor visible=false 2.3611ms
+ack Stickers visible=false 4.7845ms
+surface Stickers visible=false 7.6154ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 204.6µs
+surface MainWindow visible=true 1.4269ms
+ack Island visible=true 88.1µs
+surface Island visible=true 1.2341ms
+ack Editor visible=true 233.5µs
+surface Editor visible=true 1.4453ms
+ack Stickers visible=true 122.5µs
+surface Stickers visible=true 1.842ms
+ack MainWindow visible=false 234.1µs
+surface MainWindow visible=false 1.8378ms
+ack Island visible=false 2.9677ms
+surface Island visible=false 5.4016ms
+ack Editor visible=false 273.4µs
+surface Editor visible=false 2.1045ms
+ack Stickers visible=false 6.6318ms
+surface Stickers visible=false 8.8598ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 316.4µs
+surface MainWindow visible=true 2.6041ms
+ack Island visible=true 112.3µs
+surface Island visible=true 1.3443ms
+ack Editor visible=true 73µs
+surface Editor visible=true 899.5µs
+ack Stickers visible=true 85.1µs
+surface Stickers visible=true 2.4986ms
+ack MainWindow visible=false 246.8µs
+surface MainWindow visible=false 1.742ms
+ack Island visible=false 2.9803ms
+surface Island visible=false 5.117ms
+ack Editor visible=false 177.9µs
+surface Editor visible=false 1.8228ms
+ack Stickers visible=false 7.3314ms
+surface Stickers visible=false 9.7812ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 236.9µs
+surface MainWindow visible=true 2.4206ms
+ack Island visible=true 98.9µs
+surface Island visible=true 1.2313ms
+ack Editor visible=true 104.9µs
+surface Editor visible=true 1.2363ms
+ack Stickers visible=true 106.7µs
+surface Stickers visible=true 1.5837ms
+ack MainWindow visible=false 290.5µs
+surface MainWindow visible=false 1.6829ms
+ack Island visible=false 2.8703ms
+surface Island visible=false 4.3526ms
+ack Editor visible=false 169.4µs
+surface Editor visible=false 1.5384ms
+ack Stickers visible=false 7.5192ms
+surface Stickers visible=false 9.6494ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 184.8µs
+surface MainWindow visible=true 1.6641ms
+ack Island visible=true 111.3µs
+surface Island visible=true 1.3087ms
+ack Editor visible=true 105.7µs
+surface Editor visible=true 1.1908ms
+ack Stickers visible=true 97.6µs
+surface Stickers visible=true 1.5171ms
+ack MainWindow visible=false 82.8µs
+surface MainWindow visible=false 2.1369ms
+ack Island visible=false 3.0566ms
+surface Island visible=false 4.6895ms
+ack Editor visible=false 174.9µs
+surface Editor visible=false 1.589ms
+ack Stickers visible=false 6.1263ms
+surface Stickers visible=false 8.3953ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 356.2µs
+surface MainWindow visible=true 2.2379ms
+ack Island visible=true 106.6µs
+surface Island visible=true 1.4816ms
+ack Editor visible=true 100.3µs
+surface Editor visible=true 1.1353ms
+ack Stickers visible=true 95.8µs
+surface Stickers visible=true 1.7075ms
+ack MainWindow visible=false 329.2µs
+surface MainWindow visible=false 2.1063ms
+ack Island visible=false 2.8841ms
+surface Island visible=false 4.6663ms
+ack Editor visible=false 157.3µs
+surface Editor visible=false 1.746ms
+ack Stickers visible=false 9.3105ms
+surface Stickers visible=false 11.532ms
+acquire
+WGC initial timeout
+island row uniform=true
+ack MainWindow visible=true 191.4µs
+surface MainWindow visible=true 1.6265ms
+ack Island visible=true 114.1µs
+surface Island visible=true 1.3474ms
+ack Editor visible=true 97.2µs
+surface Editor visible=true 1.2847ms
+ack Stickers visible=true 107.3µs
+surface Stickers visible=true 1.5853ms

@@ -1,0 +1,406 @@
+{
+  "format": 2,
+  "threshold_ms": 100.0,
+  "threshold_pct": 20.0,
+  "consecutive_rounds_required": 2,
+  "baseline": "G:\\FloatBean\\docs\\architecture\\verification\\results\\production-baseline.csv",
+  "sample": "G:\\FloatBean\\docs\\reports\\evidence\\phase7\\sample.csv",
+  "recheck": "G:\\FloatBean\\docs\\reports\\evidence\\phase7\\recheck.csv",
+  "phase_columns": [
+    "compile_ms",
+    "link_ms",
+    "queue_ms",
+    "test_ms",
+    "cache_restore_ms",
+    "cache_hit",
+    "phase_status",
+    "phase_reason",
+    "affected_packages"
+  ],
+  "cold_builds_descriptive_only": true,
+  "affected_packages": [
+    "fb-core",
+    "fb-metrics",
+    "fb-image",
+    "fb-win",
+    "fb-ui",
+    "fb-wire",
+    "floatbean",
+    "fb-language"
+  ],
+  "cache_key": "windows-msvc|rustc 1.99.1 (58cf8f9c3 2026-10-13)|default|1|fddbfe8afc3267058fc40190350e64ecf759350cd10c536c3c8c06d0578ca76e|06CD2C59A26476A626D8C35CFB88F95B6F65510DCC4CEA3D5F1DCA497AFD55C0|afe071dc6485367b6f8f9c97e13783d7cefdd35111ab69611d81d9ca3985295a",
+  "scenarios": [
+    {
+      "scenario": "warm_core_test",
+      "baseline_ms": 467.3,
+      "sample_ms": 487.2,
+      "sample_delta_ms": 19.899999999999977,
+      "sample_change_pct": 4.3,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 467.3,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 487.2,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 466.5,
+      "recheck_delta_ms": -0.8000000000000114,
+      "recheck_change_pct": -0.2,
+      "result": "pass"
+    },
+    {
+      "scenario": "edit_core_test",
+      "baseline_ms": 6660.7,
+      "sample_ms": 6937.9,
+      "sample_delta_ms": 277.1999999999998,
+      "sample_change_pct": 4.2,
+      "baseline_metrics": {
+        "compile_ms": 5300.0,
+        "link_ms": 0.0,
+        "queue_ms": 4510.0,
+        "test_ms": 1180.7,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 5560.0,
+        "link_ms": 0.0,
+        "queue_ms": 4670.0,
+        "test_ms": 1239.4,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "recheck_ms": 6711.1,
+      "recheck_delta_ms": 50.400000000000546,
+      "recheck_change_pct": 0.8,
+      "result": "pass"
+    },
+    {
+      "scenario": "warm_check",
+      "baseline_ms": 269.4,
+      "sample_ms": 279.1,
+      "sample_delta_ms": 9.700000000000045,
+      "sample_change_pct": 3.6,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 269.4,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 279.1,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 262.4,
+      "recheck_delta_ms": -7.0,
+      "recheck_change_pct": -2.6,
+      "result": "pass"
+    },
+    {
+      "scenario": "warm_dev",
+      "baseline_ms": 266.9,
+      "sample_ms": 277.6,
+      "sample_delta_ms": 10.700000000000045,
+      "sample_change_pct": 4.0,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 266.9,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 277.6,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 296.0,
+      "recheck_delta_ms": 29.100000000000023,
+      "recheck_change_pct": 10.9,
+      "result": "pass"
+    },
+    {
+      "scenario": "warm_workspace_test",
+      "baseline_ms": 2478.7,
+      "sample_ms": 2352.6,
+      "sample_delta_ms": -126.09999999999991,
+      "sample_change_pct": -5.1,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 2478.7,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 2352.6,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 2567.9,
+      "recheck_delta_ms": 89.20000000000027,
+      "recheck_change_pct": 3.6,
+      "result": "pass"
+    },
+    {
+      "scenario": "edit_ui_dev",
+      "baseline_ms": 5784.4,
+      "sample_ms": 6840.0,
+      "sample_delta_ms": 1055.6000000000004,
+      "sample_change_pct": 18.2,
+      "baseline_metrics": {
+        "compile_ms": 1690.0,
+        "link_ms": 3780.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 1640.0,
+        "link_ms": 4910.0,
+        "queue_ms": 10.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "recheck_ms": 5042.2,
+      "recheck_delta_ms": -742.1999999999998,
+      "recheck_change_pct": -12.8,
+      "result": "pass"
+    },
+    {
+      "scenario": "edit_core_dev",
+      "baseline_ms": 7585.9,
+      "sample_ms": 7757.2,
+      "sample_delta_ms": 171.30000000000018,
+      "sample_change_pct": 2.3,
+      "baseline_metrics": {
+        "compile_ms": 3820.0,
+        "link_ms": 3450.0,
+        "queue_ms": 2370.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 3660.0,
+        "link_ms": 3760.0,
+        "queue_ms": 2360.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 0.0,
+        "cache_hit": [
+          0
+        ]
+      },
+      "recheck_ms": 7148.0,
+      "recheck_delta_ms": -437.89999999999964,
+      "recheck_change_pct": -5.8,
+      "result": "pass"
+    },
+    {
+      "scenario": "warm_language_binary",
+      "baseline_ms": 260.5,
+      "sample_ms": 225.0,
+      "sample_delta_ms": -35.5,
+      "sample_change_pct": -13.6,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 260.5,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 225.0,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 237.2,
+      "recheck_delta_ms": -23.30000000000001,
+      "recheck_change_pct": -8.9,
+      "result": "pass"
+    },
+    {
+      "scenario": "warm_affected",
+      "baseline_ms": 296.5,
+      "sample_ms": 592.8,
+      "sample_delta_ms": 296.29999999999995,
+      "sample_change_pct": 99.9,
+      "baseline_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 296.5,
+        "cache_hit": [
+          1
+        ]
+      },
+      "sample_metrics": {
+        "compile_ms": 0.0,
+        "link_ms": 0.0,
+        "queue_ms": 0.0,
+        "test_ms": 0.0,
+        "cache_restore_ms": 592.8,
+        "cache_hit": [
+          1
+        ]
+      },
+      "recheck_ms": 284.6,
+      "recheck_delta_ms": -11.899999999999977,
+      "recheck_change_pct": -4.0,
+      "result": "recovered"
+    },
+    {
+      "scenario": "cold_core_test",
+      "baseline_ms": 14630.2,
+      "sample_ms": 17228.0,
+      "sample_delta_ms": 2597.7999999999993,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "cold_check",
+      "baseline_ms": 121537.8,
+      "sample_ms": 132838.7,
+      "sample_delta_ms": 11300.900000000009,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "cold_dev",
+      "baseline_ms": 270535.1,
+      "sample_ms": 273520.5,
+      "sample_delta_ms": 2985.4000000000233,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "tests_after_dev",
+      "baseline_ms": 85425.2,
+      "sample_ms": 78283.5,
+      "sample_delta_ms": -7141.699999999997,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "restore_ui",
+      "baseline_ms": 5365.4,
+      "sample_ms": 5514.0,
+      "sample_delta_ms": 148.60000000000036,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "restored_tests",
+      "baseline_ms": 66281.4,
+      "sample_ms": 68511.2,
+      "sample_delta_ms": 2229.800000000003,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    },
+    {
+      "scenario": "cold_affected",
+      "baseline_ms": 121976.1,
+      "sample_ms": 140924.0,
+      "sample_delta_ms": 18947.899999999994,
+      "sample_change_pct": null,
+      "baseline_metrics": null,
+      "sample_metrics": null,
+      "recheck_ms": null,
+      "recheck_delta_ms": null,
+      "recheck_change_pct": null,
+      "result": "descriptive"
+    }
+  ],
+  "blocked": false,
+  "passed": true
+}

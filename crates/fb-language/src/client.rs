@@ -190,12 +190,16 @@ impl Client {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         if self.worker.is_none() {
-            self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            self.worker = Some(Worker::start(&self.path, self.epoch)?);
-            self.deadline = Instant::now() + Duration::from_secs(5);
+            self.start_worker()?;
         }
         self.pending.push_back(job);
         self.dispatch();
+        Ok(())
+    }
+    fn start_worker(&mut self) -> std::io::Result<()> {
+        self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.worker = Some(Worker::start(&self.path, self.epoch)?);
+        self.deadline = Instant::now() + Duration::from_secs(5);
         Ok(())
     }
     pub fn shutdown(&mut self) {
@@ -212,7 +216,14 @@ impl Client {
         {
             self.results.push_back((job.ticket, Outcome::Failed));
         }
-        self.cancelling = false;
+        // A synchronous model load can outlast the cancel deadline. Only
+        // restart for unsent work. Never replay the cancelled active job.
+        if std::mem::take(&mut self.cancelling)
+            && !self.pending.is_empty()
+            && self.start_worker().is_ok()
+        {
+            return;
+        }
         for job in self.pending.drain(..) {
             self.results.push_back((job.ticket, Outcome::Failed));
         }
