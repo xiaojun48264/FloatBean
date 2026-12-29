@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <title>浮豆 FloatBean</title>
+  <defs>
+    <linearGradient id="fb-tile-bg" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222228"/>
+      <stop offset="48%" stop-color="#131317"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <radialGradient id="fb-tile-sheen" cx="512" cy="180" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fb-rim" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#71717A" stop-opacity="0.72"/>
+      <stop offset="35%" stop-color="#3F3F46" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#27272A" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="fb-bean" x1="0" y1="4" x2="0" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAFA"/>
+      <stop offset="65%" stop-color="#E4E4E7"/>
+      <stop offset="100%" stop-color="#D4D4D8"/>
+    </linearGradient>
+    <linearGradient id="fb-dot-fill" x1="730" y1="298" x2="797" y2="365" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="fb-mark-shadow" x="180" y="230" width="664" height="560" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="fb-dot-glow" x="650" y="220" width="230" height="230" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="4" stdDeviation="14" flood-color="#34D399" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="206" fill="url(#fb-tile-bg)"/>
+  <rect x="64" y="64" width="896" height="896" rx="206" fill="url(#fb-tile-sheen)"/>
+  <rect x="70" y="70" width="884" height="884" rx="200" stroke="url(#fb-rim)" stroke-width="12"/>
+  <g filter="url(#fb-mark-shadow)">
+    <path transform="translate(226 307) scale(12.25)" fill="url(#fb-bean)" fill-rule="evenodd" d="M2 23 C2 14 11 15 17 12 C23 9 23 3 31 4 C43 5 42 18 36 25 C29 35 10 37 4 30 C2 28 2 26 2 23 Z
+      M14.8454 25.39144 C16.45428 25.5702 17.99742 25.5502 19.46613 25.32072 C20.93484 25.09123 22.32825 24.65112 23.6261 24.0022 C24.92395 23.35327 26.12475 22.49662 27.21867 21.44828 C28.31258 20.39995 29.30037 19.16093 30.1872 17.742 A1.4 1.4 0 0 0 27.8128 16.258 C27.03297 17.50574 26.18742 18.55838 25.28133 19.42672 C24.37525 20.29505 23.40938 20.98006 22.3739 21.4978 C21.33842 22.01554 20.23183 22.3671 19.03387 22.55428 C17.83592 22.74146 16.54572 22.76313 15.1546 22.60856 A1.4 1.4 0 0 0 14.8454 25.39144 Z"/>
+  </g>
+  <circle cx="765" cy="331.5" r="40.425" fill="url(#fb-dot-fill)" filter="url(#fb-dot-glow)"/>
+</svg>

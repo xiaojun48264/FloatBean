@@ -16,7 +16,7 @@
 
 ## 基线与实施范围
 
-[产品交互版](docs/FloatBean.html)收录原始设计与动效。已有视觉以[定位简报](docs/reference/浮豆FloatBean-产品定位.pdf)、[动效原片](docs/reference/浮豆FloatBean-灵动岛动效.mp4)和独立 [SVG](assets/brand/FloatBean.svg)、[PNG](assets/brand/FloatBean.png) 与桌面白底 [ICO](assets/brand/FloatBean-white.ico) 为准。
+[产品交互版](docs/FloatBean.html)收录原始设计与动效。已有视觉以[定位简报](docs/reference/浮豆FloatBean-产品定位.pdf)、[动效原片](docs/reference/浮豆FloatBean-灵动岛动效.mp4)和独立 [SVG](assets/brand/FloatBean.svg)、[PNG](assets/brand/FloatBean.png) 与桌面深色 [ICO](assets/brand/FloatBean-app.ico) 为准。
 
 架构评审稿 v1.0 采用 Rust 和 [Rune](https://github.com/anomalyco/rune/tree/fe9b5cfd5409a32d66958d3ecad4645197ae2c75)，首轮目标暂定 Windows 11 x64。[实测记录](docs/architecture/verification/results/tests.txt)和[计时汇总](docs/architecture/verification/results/summary.csv)只覆盖独立验证工程。桌面客户端已接入生产工作区，安装包和完整实机验收仍待完成。
 

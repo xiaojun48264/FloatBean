@@ -34,7 +34,7 @@ fn main() {
     {
         println!("cargo::rustc-link-arg-bin=floatbean=/STACK:16777216");
         println!("cargo::rerun-if-changed=floatbean.rc");
-        println!("cargo::rerun-if-changed=../../assets/brand/FloatBean-white.ico");
+        println!("cargo::rerun-if-changed=../../assets/brand/FloatBean-app.ico");
         println!("cargo::rerun-if-env-changed=RC");
         println!("cargo::rerun-if-env-changed=WindowsSdkDir");
         let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("floatbean.res");
@@ -43,8 +43,8 @@ fn main() {
             .arg(&resource)
             .arg("floatbean.rc")
             .status()
-            .expect("Windows SDK rc.exe is required to embed FloatBean-white.ico (or set RC)");
-        assert!(status.success(), "compiling FloatBean-white.ico failed");
+            .expect("Windows SDK rc.exe is required to embed FloatBean-app.ico (or set RC)");
+        assert!(status.success(), "compiling FloatBean-app.ico failed");
         println!("cargo::rustc-link-arg-bin=floatbean={}", resource.display());
     }
 }

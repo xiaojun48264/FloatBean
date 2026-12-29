@@ -1349,7 +1349,7 @@ fn enqueue_tray_action<H: DesktopCommandHandler>(
 fn brand_tray_icon() -> TrayIcon {
     // The supplied ICO contains PNG frames. Give Rune the original sizes so
     // Windows can select the closest match for its small-icon DPI.
-    let ico = include_bytes!("../../../assets/brand/FloatBean-white.ico");
+    let ico = include_bytes!("../../../assets/brand/FloatBean-app.ico");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
     ico[6..]
         .as_chunks::<16>()
@@ -1364,7 +1364,7 @@ fn brand_tray_icon() -> TrayIcon {
         .reduce(TrayIcon::with_representation)
         .unwrap_or_else(|| {
             TrayIcon::from_png_resized(
-                include_bytes!("../../../assets/brand/FloatBean-white.png"),
+                include_bytes!("../../../assets/brand/FloatBean-app.png"),
                 32,
             )
             .expect("invalid bundled FloatBean icon")
@@ -1380,10 +1380,8 @@ fn tray_uses_every_original_icon_size_without_template_tinting() {
         .chain(icon.variants.iter().map(|v| v.width))
         .collect::<Vec<_>>();
     assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]);
-    // The 16px white tile has antialiased corners. The full-size representation
-    // still has fully transparent corners outside the rounded rectangle.
     for i in [0, 15, 240, 255] {
-        assert_eq!(icon.rgba[i * 4 + 3], 56);
+        assert_eq!(icon.rgba[i * 4 + 3], 0);
     }
     let large = icon.variants.iter().find(|v| v.width == 256).unwrap();
     assert_eq!(large.rgba[3], 0);
@@ -1392,7 +1390,7 @@ fn tray_uses_every_original_icon_size_without_template_tinting() {
             .as_chunks::<4>()
             .0
             .iter()
-            .any(|px| px[3] == 255 && px[1] > px[0])
+            .any(|px| px[3] == 255 && px[1].saturating_sub(px[0]) > 40)
     );
 }
 

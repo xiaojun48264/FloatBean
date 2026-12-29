@@ -20,7 +20,7 @@ foreach ($item in @('Cargo.toml','Cargo.lock','rust-toolchain.toml','crates','.c
     if (Test-Path -LiteralPath $sourceItem) { Copy-Item -LiteralPath $sourceItem -Destination $work -Recurse }
 }
 # Copy only compile-time inputs. Never stage the installed models or engine targets.
-foreach ($item in @('assets/brand/FloatBean-white.ico','assets/brand/FloatBean-white.png',
+foreach ($item in @('assets/brand/FloatBean-app.ico','assets/brand/FloatBean-app.png',
     'assets/brand/FloatBean.svg','assets/brand/IslandPreview.png','engines/hy-mt3/files.sha256',
     'engines/marian/Cargo.toml','engines/marian/Cargo.lock','engines/marian/files.sha256',
     'engines/marian/src/lib.rs','engines/marian/src/identity.rs')) {

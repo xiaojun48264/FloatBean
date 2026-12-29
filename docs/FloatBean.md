@@ -8,7 +8,7 @@
 
 [阅读含原片的离线版](./FloatBean.html)　[阅读 PDF 评审版](../output/pdf/FloatBean.pdf)
 
-[原设计简报](./reference/浮豆FloatBean-产品定位.pdf)　[灵动岛原视频](./reference/浮豆FloatBean-灵动岛动效.mp4)　[正式 SVG](../assets/brand/FloatBean.svg)　[透明 PNG](../assets/brand/FloatBean.png)　[透明 ICO](../assets/brand/FloatBean.ico)　[桌面白底 ICO](../assets/brand/FloatBean-white.ico)
+[原设计简报](./reference/浮豆FloatBean-产品定位.pdf)　[灵动岛原视频](./reference/浮豆FloatBean-灵动岛动效.mp4)　[正式 SVG](../assets/brand/FloatBean.svg)　[透明 PNG](../assets/brand/FloatBean.png)　[透明 ICO](../assets/brand/FloatBean.ico)　[桌面深色 ICO](../assets/brand/FloatBean-app.ico)
 
 | 阅读路径 | 章节 |
 | --- | --- |
@@ -289,7 +289,7 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 
 ## 12 正式 Logo 与视觉规则
 
-独立标志采用原动效导出的豆形路径。保留豆形上扬的轮廓、内部透明弧线及右上方独立圆点。界面版颜色为薄荷绿 #98F6A1，使用透明背景。桌面图标版沿用同一标志并增加带圆角的纯白底色，避免在桌面背景上失去识别度。两种版本均无文字、描边和其他附加元素。
+独立标志采用原动效导出的豆形路径。保留豆形上扬的轮廓、内部透明弧线及右上方独立圆点。界面版颜色为薄荷绿 #98F6A1，使用透明背景。桌面图标版使用深色渐变圆角底板和细边框，豆形为银白渐变，右上角的薄荷绿圆点带有微光。
 
 [原始 SVG　独立图标与常驻尺寸对照](./FloatBean.html#visual)
 
@@ -298,8 +298,8 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 | FloatBean.svg | 原始 viewBox 为 −3.25 −9.25 54 54。保留挖空路径与圆点，等比缩放。 | 界面、开发资源与矢量预览的母版。 |
 | FloatBean.png | 2048 × 2048，透明背景。 | 需要位图的产品展示和高分辨率场景。 |
 | FloatBean.ico | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。透明背景。 | 界面内需要位图的场景。 |
-| FloatBean-white.svg / FloatBean-white.png | 与透明版本同构，白色圆角底板。PNG 为 2048 × 2048。 | 桌面图标素材和白底预览。 |
-| FloatBean-white.ico | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。白色圆角底板。 | Windows 应用、窗口和托盘图标。 |
+| FloatBean-app.svg / FloatBean-app.png | 沿用原始豆形路径，搭配深色圆角底板。PNG 为 2048 × 2048。 | 桌面图标素材和深色预览。 |
+| FloatBean-app.ico | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。深色圆角底板。 | Windows 应用、窗口和托盘图标。 |
 
 ### 已有画面如何使用
 

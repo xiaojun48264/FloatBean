@@ -665,7 +665,7 @@ Windows 首帧策略见[实机记录](../reports/Windows-Capture-Phase1.md)。[�
 
 ### 随附材料
 
-[产品设计文档](../FloatBean.md)记录需求与原始用例。[原始设计稿](../reference/浮豆FloatBean-产品定位.pdf)和[动效原片](../reference/浮豆FloatBean-灵动岛动效.mp4)提供视觉基线。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面白底 [ICO](../../assets/brand/FloatBean-white.ico)。
+[产品设计文档](../FloatBean.md)记录需求与原始用例。[原始设计稿](../reference/浮豆FloatBean-产品定位.pdf)和[动效原片](../reference/浮豆FloatBean-灵动岛动效.mp4)提供视觉基线。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面深色 [ICO](../../assets/brand/FloatBean-app.ico)。
 
 [验证工程说明](./verification/README.md)列出源码、执行命令与证据边界。[构建汇总](./verification/results/summary.csv)可对照六组原始数据。[测试记录](./verification/results/tests.txt)列出实际执行的用例。
 
