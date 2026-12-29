@@ -28,6 +28,7 @@ pub struct Counters {
     pub logical: BTreeMap<(u16, u16), f64>,
     pub free_gib: BTreeMap<u64, Vec<(char, f64)>>,
     pub memory: Option<MemoryCounterSnapshot>,
+    pub interfaces: BTreeMap<u64, (String, bool)>,
     pub network: BTreeMap<u64, NetworkCounterSnapshot>,
     pub gpu: BTreeMap<u64, f64>,
     pub dedicated: BTreeMap<u64, f64>,
@@ -61,9 +62,9 @@ fn memory() -> Option<MemoryCounterSnapshot> {
     unsafe { GlobalMemoryStatusEx(&mut m).ok()? }
     Some(MemoryCounterSnapshot::new(m.ullTotalPhys, m.ullAvailPhys))
 }
-fn network() -> BTreeMap<u64, NetworkCounterSnapshot> {
+fn network() -> Counters {
     let mut table = std::ptr::null_mut();
-    let mut counters = BTreeMap::new();
+    let mut counters = Counters::default();
     unsafe {
         if GetIfTable2(&mut table).is_err() || table.is_null() {
             return counters;
@@ -74,7 +75,20 @@ fn network() -> BTreeMap<u64, NetworkCounterSnapshot> {
         );
         for row in rows {
             if row.Type != MIB_IF_TYPE_LOOPBACK && row.OperStatus == IfOperStatusUp {
-                counters.insert(
+                let end = row
+                    .Alias
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(row.Alias.len());
+                // HardwareInterface is the low bit of MIB_IF_ROW2's status flags.
+                counters.interfaces.insert(
+                    row.InterfaceLuid.Value,
+                    (
+                        String::from_utf16_lossy(&row.Alias[..end]),
+                        row.InterfaceAndOperStatusFlags._bitfield & 1 != 0,
+                    ),
+                );
+                counters.network.insert(
                     row.InterfaceLuid.Value,
                     NetworkCounterSnapshot::new(row.InOctets, row.OutOctets),
                 );
@@ -153,8 +167,7 @@ impl Reader {
         let mut out = Counters {
             cpu: cpu(),
             memory: memory(),
-            network: network(),
-            ..Default::default()
+            ..network()
         };
         self.collect(&mut out);
         out
@@ -298,12 +311,7 @@ impl Default for Sources {
             gpu: pdh("metrics-gpu", 0..3),
             disk: pdh("metrics-disk", 3..7),
             logical: pdh("metrics-logical", 7..8),
-            net: Source::spawn("metrics-network", || {
-                || Counters {
-                    network: network(),
-                    ..Default::default()
-                }
-            }),
+            net: Source::spawn("metrics-network", || network),
         }
     }
 }
@@ -333,6 +341,7 @@ impl Sources {
             out.logical = c.logical;
         }
         if let Some(n) = self.net.finish(net, deadline) {
+            out.interfaces = n.interfaces;
             out.network = n.network;
         }
         out

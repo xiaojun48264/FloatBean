@@ -18,6 +18,8 @@ pub struct MonitorView {
     pub secondary: [Vec<(u32, Option<f32>)>; 5],
     pub rates: [[String; 2]; 2],
     pub devices: [Vec<u64>; 5],
+    pub all_disks: bool,
+    pub device_names: [Vec<String>; 5],
     pub selected: [Option<usize>; 5],
     pub extra: [String; 5],
     pub detail_values: [String; 5],

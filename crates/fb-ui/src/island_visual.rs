@@ -112,7 +112,9 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
             144.
         };
         let width = if pair { 76. } else { 133. };
-        let size = if !pair {
+        let size = if pair && i == 4 && value.len() >= 7 {
+            9.5
+        } else if !pair {
             14.
         } else if value.len() > 5 {
             10.5
@@ -134,7 +136,7 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
                 .absolute(x, 0.5)
                 .size(width, 37.)
                 .center_y()
-                .gap(7.)
+                .gap(if i == 4 { 3. } else { 7. })
                 .child(label(METRIC_LABELS[i], 13.7, 720., tint))
                 .child(
                     reading_label(value, size, 415.)
@@ -167,6 +169,11 @@ fn stroke(d: &str, ink: Color, size: f32) -> El {
     .size(size, size)
 }
 
+fn plot_fraction(v: f32, peak: f32, compress: bool) -> f32 {
+    let scale = |v: f32| if compress { (v / 1_000.).ln_1p() } else { v };
+    (scale(v) / scale(peak)).clamp(0., 1.)
+}
+
 fn plot(s: &IslandOverlayState, i: usize, w: f32, h: f32, grid: bool) -> El {
     let a = &s.monitor.trends[i];
     let b = &s.monitor.secondary[i];
@@ -178,6 +185,8 @@ fn plot(s: &IslandOverlayState, i: usize, w: f32, h: f32, grid: bool) -> El {
             .filter_map(|(_, value)| *value)
             .fold(1_f32, f32::max)
     };
+    // Both lanes share a log1p scale during large bursts, including zero.
+    let compress = i >= 3 && peak > 100_000.;
     let mut shape = Shape::new();
     if grid {
         for j in 0..=3 {
@@ -239,7 +248,7 @@ fn plot(s: &IslandOverlayState, i: usize, w: f32, h: f32, grid: bool) -> El {
             }
             if let Some(v) = value {
                 let x = (w - 3.) * (1. - age as f32 / 60_000.);
-                segment.push([x, (1. - (v / peak).clamp(0., 1.)) * h]);
+                segment.push([x, (1. - plot_fraction(v, peak, compress)) * h]);
             }
             previous = Some(age);
         }
@@ -251,7 +260,14 @@ fn plot(s: &IslandOverlayState, i: usize, w: f32, h: f32, grid: bool) -> El {
                 .line(p, dot, 5.5, LineCap::Round, ink);
         }
     }
-    canvas(shape.view_box(w, h)).size(w, h)
+    let chart = canvas(shape.view_box(w, h)).size(w, h);
+    if grid && compress {
+        el().size(w, h)
+            .child(chart)
+            .child(label("对数刻度", 10., 450., secondary()).absolute(w - 48., 3.))
+    } else {
+        chart
+    }
 }
 fn metric_button(i: usize, w: f32, h: f32) -> El {
     el().key(format!("monitor-{i}"))
@@ -346,9 +362,8 @@ fn overview(s: &IslandOverlayState) -> El {
                 .child(label("快捷键不可用 · 改绑", 12., 550., orange())),
         );
     }
-    // The hit area includes the padding around each sparkline. In the film
-    // the pointer enters on frame 188, the tint appears on 218–232 (60 fps).
-    let tint = Curve::tween_proportional(0.25, Easing::EASE_IN_OUT);
+    let enter = Curve::tween_proportional(0.10, Easing::EASE_OUT);
+    let leave = Curve::tween_proportional(0.08, Easing::EASE_OUT);
     for (i, x, ink) in [(0, 18., mint()), (2, 248., blue())] {
         let v = reading(m, i);
         panel = panel.child(
@@ -357,7 +372,7 @@ fn overview(s: &IslandOverlayState) -> El {
                 .radius(13.)
                 .fill(ink.alpha(0.))
                 .hover_fill(ink.alpha(0.14))
-                .hover_motion(tint.delay(0.50), tint)
+                .hover_motion(enter, leave)
                 .child(label(METRIC_LABELS[i], 15., 700., ink).absolute(11.5, 13.))
                 .child(
                     reading_label(v, if v.len() > 6 { 18. } else { 24.5 }, 710.)
@@ -445,7 +460,10 @@ fn overview(s: &IslandOverlayState) -> El {
             .child(extraction.absolute(251., 246.)),
     )
 }
-fn device_title(i: usize, index: usize) -> String {
+fn device_title(m: &MonitorView, i: usize, index: usize) -> String {
+    if let Some(name) = m.device_names[i].get(index) {
+        return name.clone();
+    }
     format!("{} {index}", METRIC_LABELS[i])
 }
 fn device_menu(s: &IslandOverlayState, i: usize) -> El {
@@ -470,7 +488,7 @@ fn device_menu(s: &IslandOverlayState, i: usize) -> El {
                 .role("button")
                 .label(format!(
                     "{}{}",
-                    device_title(i, index),
+                    device_title(&s.monitor, i, index),
                     if selected { "，已选中" } else { "" }
                 ))
                 .size(156., 32.)
@@ -480,7 +498,7 @@ fn device_menu(s: &IslandOverlayState, i: usize) -> El {
                 .fill(Color::WHITE.alpha(if selected { 0.10 } else { 0.0 }))
                 .hover_fill(Color::WHITE.alpha(0.14))
                 .child(label(
-                    &device_title(i, index),
+                    &device_title(&s.monitor, i, index),
                     14.,
                     550.,
                     if selected { mint() } else { Color::WHITE },
@@ -569,7 +587,7 @@ fn details(s: &IslandOverlayState, i: usize) -> El {
         .child(collapse());
     let title = m.selected[i]
         .filter(|_| i >= 2)
-        .map_or_else(|| METRIC_LABELS[i].to_owned(), |n| device_title(i, n));
+        .map_or_else(|| METRIC_LABELS[i].to_owned(), |n| device_title(m, i, n));
     let mut head = row()
         .key("monitor-device")
         .absolute(59., 14.5)
@@ -716,6 +734,7 @@ fn detail_readings(s: &IslandOverlayState, i: usize) -> El {
     } else {
         let (a, b) = match i {
             1 => ("已用 / 总计", "可用"),
+            3 if m.all_disks => ("最高活动", ""),
             3 => ("活动时间", ""),
             _ => ("下载峰值", "上传峰值"),
         };
@@ -1110,7 +1129,16 @@ mod tests {
         assert!(!hit(1., 1.) && !hit(233., 18.) && !hit(272., 1.));
     }
     #[test]
-    fn overview_tints_the_whole_card_after_dwell_and_cancels_on_leave() {
+    fn burst_scale_keeps_quiet_traffic_visible_without_lifting_zero() {
+        let peak = 100_000_000.;
+        assert_eq!(plot_fraction(0., peak, true), 0.);
+        assert_eq!(plot_fraction(peak, peak, true), 1.);
+        assert!(plot_fraction(1000., peak, true) * 92. > 5.);
+        assert_eq!(plot_fraction(0.25, 1., false), 0.25);
+    }
+
+    #[test]
+    fn overview_tints_immediately_and_reverses_on_crossing() {
         let (mut rt, _) = render(IslandOverlayState {
             expanded: true,
             ..Default::default()
@@ -1126,20 +1154,22 @@ mod tests {
         for (key, x, color) in [("monitor-0", 18., mint()), ("monitor-2", 248., blue())] {
             assert_eq!(rt.presented(key).unwrap().0, [x, 50.5, 226., 85.5]);
             rt.pointer_move(x + 4., 94.);
-            advance(&mut rt, 25);
-            assert_eq!(fill(&rt, key).a, 0.);
-            advance(&mut rt, 13);
-            assert!((0.025..0.12).contains(&fill(&rt, key).a));
-            advance(&mut rt, 15);
+            advance(&mut rt, 1);
+            assert!(fill(&rt, key).a > 0.);
+            advance(&mut rt, 6);
             assert_eq!(fill(&rt, key), color.alpha(0.14));
             rt.pointer_move(246., 94.);
             advance(&mut rt, 16);
             assert_eq!(fill(&rt, key).a, 0.);
         }
         rt.pointer_move(120., 88.);
-        advance(&mut rt, 20);
+        advance(&mut rt, 2);
+        rt.pointer_move(300., 88.);
+        advance(&mut rt, 2);
+        assert!(fill(&rt, "monitor-2").a > 0.);
         rt.pointer_leave();
-        advance(&mut rt, 35);
+        advance(&mut rt, 6);
+        assert_eq!(fill(&rt, "monitor-2").a, 0.);
         assert_eq!(fill(&rt, "monitor-0").a, 0.);
     }
 

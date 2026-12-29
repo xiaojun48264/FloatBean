@@ -51,7 +51,45 @@ pub fn group(metric: ImageMetric) -> Option<usize> {
     METRICS.iter().find(|(_, _, m)| *m == metric).map(|x| x.0)
 }
 type Picks = [Option<Device>; 5];
+const ALL_DISKS: u64 = u64::MAX;
+fn format_rate(bytes: f64) -> String {
+    let mut value = bytes;
+    let mut unit = "B/s";
+    for next in ["KB/s", "MB/s", "GB/s"] {
+        if value < 999.5 {
+            break;
+        }
+        value /= 1000.;
+        unit = next;
+    }
+    if bytes > 0. && bytes < 0.5 {
+        return "<1 B/s".into();
+    }
+    let digits = if unit == "B/s" || value >= 100. {
+        0
+    } else if value >= 10. {
+        1
+    } else {
+        2
+    };
+    format!("{value:.digits$} {unit}")
+}
+
+fn disk_total(disks: &std::collections::BTreeMap<u64, [Option<f64>; 3]>) -> [Option<f64>; 3] {
+    std::array::from_fn(|lane| {
+        disks.values().try_fold(0_f64, |acc, disk| {
+            let value = disk[lane]?;
+            Some(if lane == 2 {
+                acc.max(value)
+            } else {
+                acc + value
+            })
+        })
+    })
+}
+
 struct Data {
+    interfaces: std::collections::BTreeMap<u64, (String, bool)>,
     logical: Vec<((u16, u16), f64)>,
     free_gib: std::collections::BTreeMap<u64, Vec<(char, f64)>>,
     snapshot: MetricsSnapshot,
@@ -69,6 +107,29 @@ impl Data {
         let choices = self.choices(i);
         match picks[i] {
             Some(chosen) => choices.contains(&chosen).then_some(chosen),
+            None if i == 4 => {
+                // Compare recent throughput within each interface, never sum a
+                // tunnel with its carrier. Prefer a busy hardware adapter.
+                choices.into_iter().max_by_key(|d| {
+                    let mut valid = false;
+                    let mut traffic = 0.;
+                    for metric in [
+                        M::NetworkReceiveBytesPerSecond,
+                        M::NetworkTransmitBytesPerSecond,
+                    ] {
+                        let points = self.snapshot.points(*d, metric);
+                        valid |= points.last().is_some_and(|p| p.value().is_some());
+                        traffic += points
+                            .iter()
+                            .rev()
+                            .take(5)
+                            .filter_map(|p| p.value())
+                            .sum::<f64>();
+                    }
+                    let physical = self.interfaces.get(&d.id).is_some_and(|x| x.1);
+                    (valid, traffic > 0., physical, traffic as u64)
+                })
+            }
             None => choices.first().copied(),
         }
     }
@@ -77,11 +138,52 @@ impl Data {
         for (i, metric) in PRIMARY.iter().enumerate() {
             let list = self.choices(i);
             view.devices[i] = list.iter().map(|d| d.generation.value()).collect();
+            if i == 3 {
+                view.device_names[i] = list
+                    .iter()
+                    .map(|d| {
+                        if d.id == ALL_DISKS {
+                            return "全部磁盘".into();
+                        }
+                        let mut title = format!("磁盘 {}", d.id);
+                        if let Some(volumes) = self.free_gib.get(&d.id) {
+                            for (letter, _) in volumes.iter().take(3) {
+                                title.push_str(&format!(" {letter}:"));
+                            }
+                        }
+                        title
+                    })
+                    .collect();
+            }
+            if i == 4 {
+                view.device_names[i] = list
+                    .iter()
+                    .map(|d| {
+                        let name = self.interfaces.get(&d.id).map_or("网络", |x| x.0.as_str());
+                        if name.chars().count() > 12 {
+                            format!("{}…", name.chars().take(11).collect::<String>())
+                        } else {
+                            name.to_owned()
+                        }
+                    })
+                    .collect();
+                // Generation zero is reserved for restoring automatic selection.
+                view.devices[i].insert(0, 0);
+                view.device_names[i].insert(0, "自动".into());
+            }
             view.values[i] = "不可用".into();
             let Some(d) = self.device(i, picks) else {
                 continue;
             };
             view.selected[i] = list.iter().position(|x| *x == d);
+            view.all_disks |= i == 3 && d.id == ALL_DISKS;
+            if i == 4 {
+                let index = view.selected[i].unwrap() + 1;
+                let name = &view.device_names[i][index];
+                view.device_names[i][0] =
+                    format!("自动 · {}", name.chars().take(8).collect::<String>());
+                view.selected[i] = Some(if picks[i].is_none() { 0 } else { index });
+            }
             let last = |m| {
                 self.snapshot
                     .points(d, m)
@@ -89,7 +191,7 @@ impl Data {
                     .filter(|p| now.saturating_duration_since(p.at()) <= 2_000)
                     .and_then(|p| p.value())
             };
-            let rate = |m| last(m).map_or("不可用".into(), |v| format!("{:.1} MB/s", v / 1e6));
+            let rate = |m| last(m).map_or("不可用".into(), format_rate);
             let gb = |m| last(m).map_or("不可用".into(), |v| format!("{:.1} GB", v / 1e9));
             let history = |kind| {
                 self.snapshot
@@ -119,7 +221,7 @@ impl Data {
             }
             if let Some(value) = last(*metric) {
                 if i == 4 {
-                    view.values[i] = format!("{:.1}M/s", value / 1e6);
+                    view.values[i] = format_rate(value).replace(' ', "");
                 } else {
                     view.values[i] = format!("{:.0}%", value * 100.);
                     view.detail_values[i] = format!("{:.1}%", value * 100.);
@@ -179,7 +281,7 @@ impl Data {
                         line.iter()
                             .filter_map(|(_, v)| *v)
                             .reduce(f32::max)
-                            .map_or("暂无数据".into(), |v| format!("{:.1} MB/s", v / 1e6))
+                            .map_or("暂无数据".into(), |v| format_rate(v as f64))
                     };
                     view.details[i] = peak(&view.trends[i]);
                     view.extra[i] = peak(&view.secondary[i]);
@@ -337,6 +439,7 @@ impl Monitor {
                 self.paused.fetch_xor(true, Ordering::AcqRel);
             }
             MonitorAction::Cycle(0) => self.cpu_page = self.cpu_page.wrapping_add(1),
+            MonitorAction::SelectDevice(4, 0) => self.picks[4] = None,
             MonitorAction::SelectDevice(i, generation) if i < 5 => {
                 if let Some(data) = self.latest.lock().unwrap().as_ref()
                     && let Some(device) = data
@@ -451,7 +554,13 @@ impl Sampler {
                 c.sample_formatted(d, metric, values.get(&id).copied());
             }
         }
-        for (id, values) in raw.disks {
+        let mut free_gib = raw.free_gib;
+        let total = (!raw.disks.is_empty()).then(|| (ALL_DISKS, disk_total(&raw.disks)));
+        if total.is_some() {
+            let volumes = free_gib.values().flatten().copied().collect();
+            free_gib.insert(ALL_DISKS, volumes);
+        }
+        for (id, values) in total.into_iter().chain(raw.disks) {
             let d = identify(Kind::Disk, id);
             for (metric, v) in [
                 M::DiskReadBytesPerSecond,
@@ -475,7 +584,8 @@ impl Sampler {
         self.active = devices.clone();
         Data {
             logical: raw.logical.into_iter().collect(),
-            free_gib: raw.free_gib,
+            interfaces: raw.interfaces,
+            free_gib,
             snapshot: c.snapshot(),
             devices,
         }
@@ -485,6 +595,86 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rates_and_disk_totals_preserve_small_values_and_gaps() {
+        assert_eq!(format_rate(0.), "0 B/s");
+        assert_eq!(format_rate(42.), "42 B/s");
+        assert_eq!(format_rate(46_000.), "46.0 KB/s");
+        assert_eq!(format_rate(2.35e6), "2.35 MB/s");
+        assert_eq!(format_rate(1.5e9), "1.50 GB/s");
+        let disks = [
+            (0, [Some(12.), None, Some(0.2)]),
+            (1, [Some(3.), Some(6.), Some(0.9)]),
+        ]
+        .into();
+        assert_eq!(disk_total(&disks), [Some(15.), None, Some(0.9)]);
+    }
+
+    #[test]
+    fn auto_network_prefers_busy_hardware_and_manual_choice_is_independent() {
+        let clock = fb_core::TestClock::new(100);
+        let mut c = fb_metrics::MetricsCollector::new(clock.clone());
+        let devices: Vec<_> = (1..=3)
+            .map(|id| Device::network(id, fb_core::DeviceGeneration::new(id)))
+            .collect();
+        for &d in &devices {
+            c.sample_network(d, fb_core::NetworkCounterSnapshot::new(0, 0));
+        }
+        clock.set(2100);
+        for (&d, bytes) in devices.iter().zip([0, 8000, 9000]) {
+            c.sample_network(d, fb_core::NetworkCounterSnapshot::new(bytes, 0));
+        }
+        let mut data = Data {
+            logical: vec![],
+            free_gib: Default::default(),
+            snapshot: c.snapshot(),
+            devices,
+            interfaces: [
+                (1, ("idle".into(), true)),
+                (2, ("eth".into(), true)),
+                (3, ("tun".into(), false)),
+            ]
+            .into(),
+        };
+        let mut picks = [None; 5];
+        let now = MonoTime::from_millis(2100);
+        let view = data.view(&picks, 0, now);
+        assert_eq!(view.rates[1][0], "4.00 KB/s");
+        assert_eq!(view.device_names[4][0], "自动 · eth");
+        picks[4] = Some(data.devices[2]);
+        assert_eq!(data.view(&picks, 0, now).rates[1][0], "4.50 KB/s");
+        data.devices.remove(1);
+        assert_eq!(data.device(4, &[None; 5]), picks[4]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "live Windows I/O probe"]
+    fn trace_live_throughput() {
+        let clock = RuntimeClock::default();
+        let mut sampler = Sampler::new(clock.clone());
+        let start = std::time::Instant::now();
+        for second in 0..22 {
+            let data = sampler.read();
+            let now = clock.now();
+            let view = data.view(&[None; 5], 0, now);
+            let mut disks = Vec::new();
+            for d in data.choices(3) {
+                let mut picks = [None; 5];
+                picks[3] = Some(d);
+                let single = data.view(&picks, 0, now);
+                disks.push((d.id, single.rates[0].clone()));
+            }
+            println!(
+                "t={second} {:?} {:?} {:?}",
+                view.device_names[4].first(),
+                view.rates[1],
+                disks
+            );
+            thread::sleep(Duration::from_secs(second + 1).saturating_sub(start.elapsed()));
+        }
+    }
+
     #[test]
     fn live_plot_keeps_real_time_spacing_both_lanes_and_never_reuses_a_disk_number() {
         let clock = fb_core::TestClock::new(1_000);
@@ -497,6 +687,7 @@ mod tests {
         c.sample_formatted(disk, M::DiskWriteBytesPerSecond, Some(3e6));
         c.sample_formatted(disk, M::DiskActivityFraction, Some(0.75));
         let mut data = Data {
+            interfaces: Default::default(),
             logical: vec![],
             free_gib: [(3, vec![('C', 1.0), ('D', 3.0)])].into(),
             snapshot: c.snapshot(),
@@ -506,7 +697,7 @@ mod tests {
         picks[3] = Some(disk);
         let view = data.view(&picks, 0, MonoTime::from_millis(5_200));
         assert_eq!(view.values[3], "75%");
-        assert_eq!(view.rates[0], ["12.0 MB/s", "3.0 MB/s"]);
+        assert_eq!(view.rates[0], ["12.0 MB/s", "3.00 MB/s"]);
         assert_eq!(view.trends[3].first(), Some(&(4200, Some(2e6))));
         assert_eq!(view.trends[3].last(), Some(&(100, Some(12e6))));
         assert_eq!(view.secondary[3].last(), Some(&(100, Some(3e6))));
@@ -532,6 +723,7 @@ mod tests {
         c.sample_formatted(gpu(1), M::GpuDedicatedUsed, Some(3.1e9));
         c.sample_formatted(gpu(1), M::GpuSharedUsed, Some(0.8e9));
         let data = Data {
+            interfaces: Default::default(),
             logical: vec![],
             free_gib: Default::default(),
             snapshot: c.snapshot(),
@@ -693,6 +885,7 @@ mod tests {
         let device = Device::memory(98765, fb_core::DeviceGeneration::new(8));
         collector.sample_memory(device, fb_core::MemoryCounterSnapshot::new(100, 60));
         let data = Data {
+            interfaces: Default::default(),
             logical: vec![],
             free_gib: Default::default(),
             snapshot: collector.snapshot(),
@@ -725,6 +918,7 @@ mod tests {
         clock.set(200);
         c.sample_memory(d, fb_core::MemoryCounterSnapshot::new(100, 1));
         let data = Data {
+            interfaces: Default::default(),
             logical: vec![],
             free_gib: Default::default(),
             snapshot: c.snapshot(),
