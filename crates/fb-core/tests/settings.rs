@@ -31,7 +31,13 @@ fn island_settings_and_disabled_hotkeys_survive_a_restart() {
     let path = temp_path("island");
     let mut p = Preferences {
         island: IslandPreferences {
-            primary_metrics: vec![IslandMetric::Disk, IslandMetric::Memory],
+            primary_metrics: vec![
+                IslandMetric::Disk,
+                IslandMetric::Memory,
+                IslandMetric::Gpu,
+                IslandMetric::Network,
+                IslandMetric::Cpu,
+            ],
             interaction_mode: fb_core::IslandMode::LongPress,
             hover_delay_ms: 650,
             show_activity: false,
@@ -282,4 +288,11 @@ fn diagnostics_redact_default_version_from_constructor() {
     assert!(!preview.contains("Alice"));
     assert!(!preview.contains("secret"));
     assert_eq!(preview, "capture,17,redacted,1,short");
+}
+
+#[test]
+fn non_adjacent_duplicate_metrics_are_rejected() {
+    let mut p = Preferences::default();
+    p.island.primary_metrics.push(IslandMetric::Cpu);
+    assert!(p.validate().is_err());
 }

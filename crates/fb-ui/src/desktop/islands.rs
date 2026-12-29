@@ -142,6 +142,9 @@ impl Islands {
 }
 
 impl<H: DesktopCommandHandler> DesktopAppState<H> {
+    pub(crate) fn reduce_island_motion(&self) -> bool {
+        self.preferences.value.island.reduced_motion || self.islands.environment.reduced_motion
+    }
     pub(crate) fn apply_preferences(&mut self, next: Preferences) -> Result<(), String> {
         self.handler.save_preferences(&next)?;
         self.preferences.value = next;

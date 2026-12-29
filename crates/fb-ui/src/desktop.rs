@@ -1123,8 +1123,29 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
 
 pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
-    _: &mut Cx<DesktopAppState<H>>,
+    cx: &mut Cx<DesktopAppState<H>>,
 ) -> El {
+    if state.preferences.open && !state.locked && state.capture_failure.is_none() {
+        cx.set_titlebar(rune::Titlebar::new(48.).controls(false));
+        return crate::preferences::view(state);
+    }
+    // Other views share the main window. Leave room for Rune's caption buttons.
+    rune::col()
+        .w_full()
+        .h_full()
+        .child(
+            rune::row()
+                .h(36.)
+                .w_full()
+                .window_drag()
+                .center_y()
+                .child(rune::el().w(16.))
+                .child(rune::text("浮豆")),
+        )
+        .child(rune::el().w_full().grow(1.).child(main_content(state)))
+}
+
+fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
     if !state.locked
         && let Some(failure) = &state.capture_failure
     {
@@ -1165,9 +1186,7 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
                     )),
             );
     }
-    if state.preferences.open && !state.locked {
-        return crate::preferences::view(state);
-    }
+
     if state.panel.open && !state.locked {
         return translation_view(state);
     }
@@ -1510,13 +1529,15 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     let capture_surface_bridge = handler.capture_surface_bridge();
     #[cfg(all(windows, target_env = "msvc"))]
     rune::set_app_icon_resource(1);
-    let mut spec = AppSpec::without_init("浮豆", (480.0, 640.0), desktop_view::<H>);
+    let mut spec = AppSpec::without_init("浮豆", (520.0, 660.0), desktop_view::<H>);
+    spec.min_size = Some((480., 320.));
     spec.poll = Some(desktop_poll::<H>);
     spec.on_key = Some(desktop_on_key::<H>);
     let mut initial = DesktopAppState::new(handler);
     let before_menu = initial.handler.before_tray_menu();
     initial.visible = false;
     let mut app = App::new(spec)
+        .titlebar(rune::Titlebar::new(36.))
         .on_reopen(desktop_on_reopen::<H>)
         .with_state(initial)
         .windowless();

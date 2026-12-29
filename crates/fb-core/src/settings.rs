@@ -247,11 +247,9 @@ impl Preferences {
                 "island.hover_delay_ms must be 100..=2000".into(),
             ));
         }
-        if !(1..=2).contains(&self.island.primary_metrics.len())
-            || self.island.primary_metrics.windows(2).any(|w| w[0] == w[1])
-        {
+        if !valid_metrics(&self.island.primary_metrics) {
             return Err(SettingsError::Invalid(
-                "island.primary_metrics must contain one or two unique metrics".into(),
+                "island.primary_metrics must contain one to five unique metrics".into(),
             ));
         }
         if !(250..=60_000).contains(&self.monitor.sample_interval_ms) {
@@ -619,7 +617,7 @@ fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
             .split(',')
             .filter_map(IslandMetric::parse)
             .collect::<Vec<_>>();
-        if (1..=2).contains(&metrics.len()) && metrics.windows(2).all(|w| w[0] != w[1]) {
+        if valid_metrics(&metrics) {
             p.island.primary_metrics = metrics;
         } else {
             reset.push("island.primary_metrics".into());
@@ -871,4 +869,12 @@ fn looks_like_ipv4(value: &str) -> bool {
                 && part.chars().all(|c| c.is_ascii_digit())
                 && part.parse::<u16>().is_ok_and(|number| number <= 255)
         })
+}
+
+fn valid_metrics(metrics: &[IslandMetric]) -> bool {
+    (1..=5).contains(&metrics.len())
+        && metrics
+            .iter()
+            .enumerate()
+            .all(|(i, m)| !metrics[..i].contains(m))
 }

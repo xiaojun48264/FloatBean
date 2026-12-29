@@ -198,7 +198,13 @@ impl RuneIslandSurface {
     ) {
         self.motion.configure(prefs, reduced);
         let prefs = prefs.clone();
-        self.handle.update(move |s, _| {
+        let frame = self.motion.frame;
+        self.handle.update(move |s, tx| {
+            if s.prefs.primary_metrics != prefs.primary_metrics {
+                tx.instant();
+                s.frame = Some(frame.size);
+                s.opacity = frame.opacity;
+            }
             s.prefs = prefs;
             s.translation_allowed = translation;
             s.shortcut_warning = shortcut_warning;

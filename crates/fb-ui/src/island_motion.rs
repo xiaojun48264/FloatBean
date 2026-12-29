@@ -14,7 +14,17 @@ pub(crate) enum Face {
     Completed,
     Overview,
 }
+pub(crate) fn extra_width(prefs: &IslandPreferences) -> f32 {
+    prefs.primary_metrics.len().min(5).saturating_sub(2) as f32 * 69.
+}
 impl Face {
+    pub fn sized(self, extra: f32) -> (f32, f32) {
+        let (w, h) = self.size();
+        match self {
+            Self::Compact | Self::Hovered | Self::Progress => (w + extra, h),
+            _ => (w, h),
+        }
+    }
     pub fn size(self) -> (f32, f32) {
         match self {
             Face::Compact => (230., 37.),
@@ -43,6 +53,7 @@ impl Default for Frame {
     }
 }
 struct Transition {
+    extra: f32,
     start: Instant,
     from: Frame,
     target: Face,
@@ -84,7 +95,7 @@ impl Transition {
         };
         let t = (now.saturating_duration_since(self.start).as_secs_f32() * 1000. / duration)
             .clamp(0., 1.);
-        let target = self.target.size();
+        let target = self.target.sized(self.extra);
         if t >= 1. {
             return (
                 Frame {
@@ -103,7 +114,7 @@ impl Transition {
                 || self.from.size.1 > Face::Completed.size().1);
         let mut face = if t < 0.5 { self.from.face } else { self.target };
         let size = if faded {
-            face.size()
+            face.sized(self.extra)
         } else {
             let f = if panel {
                 Self::spring(t, self.target == Face::Overview)
@@ -157,6 +168,7 @@ impl Transition {
 }
 
 pub(crate) struct Interaction {
+    extra: f32,
     origin: Instant,
     machine: IslandStateMachine,
     pub active: bool,
@@ -167,6 +179,7 @@ pub(crate) struct Interaction {
 impl Default for Interaction {
     fn default() -> Self {
         Self {
+            extra: 0.,
             origin: Instant::now(),
             machine: IslandStateMachine::from_clock(SystemMonotonicClock::default()),
             active: false,
@@ -181,6 +194,13 @@ impl Interaction {
         MonoTime::from_millis(now.saturating_duration_since(self.origin).as_millis() as u64)
     }
     pub fn configure(&mut self, prefs: &IslandPreferences, system_reduced: bool) {
+        let extra = extra_width(prefs);
+        if extra != self.extra {
+            self.extra = extra;
+            self.transition = None;
+            self.frame.size = self.frame.face.sized(extra);
+            self.frame.opacity = 1.;
+        }
         if self.machine.mode() != prefs.interaction_mode {
             self.machine.set_mode(prefs.interaction_mode);
         }
@@ -235,6 +255,7 @@ impl Interaction {
         self.active = false;
         self.transition = None;
         self.frame = Frame::default();
+        self.frame.size = Face::Compact.sized(self.extra);
     }
     pub fn tick(&mut self, now: Instant, activity: Face) -> Option<Duration> {
         let at = self.time(now);
@@ -264,6 +285,7 @@ impl Interaction {
             != target
         {
             self.transition = Some(Transition {
+                extra: self.extra,
                 start: now,
                 from: self.frame,
                 target,

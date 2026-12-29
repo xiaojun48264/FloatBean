@@ -3,11 +3,12 @@
 use crate::island::{logo, preview_capsule};
 use crate::{DesktopAppState, DesktopCommandHandler, MonitorView, Shortcut, ShortcutAction};
 use fb_core::{HotkeyPreferences, IslandMetric, IslandMode, IslandPlacementMode, Preferences};
-use rune::{Color, El, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text};
+use rune::{
+    Color, Curve, El, Phase, ScrollSpec, Spring, TextEdit, TextStyle, Tx, col, el, row, text,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
-    Metric(usize),
     Mode,
     Placement,
 }
@@ -180,30 +181,32 @@ fn save_binding<H: DesktopCommandHandler>(s: &mut DesktopAppState<H>, action: Sh
     bind(s, action, Some(key.to_string()));
 }
 
-fn set_metric(metrics: &mut Vec<IslandMetric>, index: usize, metric: Option<IslandMetric>) {
-    let Some(metric) = metric else {
-        metrics.truncate(1);
-        return;
-    };
-    if let Some(pos) = metrics.iter().position(|m| *m == metric) {
-        if index < metrics.len() {
-            metrics.swap(index, pos);
-        }
-    } else if index == metrics.len() {
-        metrics.push(metric);
-    } else {
-        metrics[index] = metric;
-    }
+fn muted() -> Color {
+    Color::srgb(0x62716E)
 }
-
+fn accent() -> Color {
+    Color::srgb(0x12664E)
+}
+fn title(value: impl Into<String>, size: f32) -> El {
+    text(value.into())
+        .font(TextStyle::new(size, 650.))
+        .color(ink())
+}
+fn card() -> El {
+    col()
+        .w_full()
+        .radius(15.)
+        .fill(Color::WHITE)
+        .border(1., Color::srgb(0xDFE7E4))
+}
 fn ink() -> Color {
-    Color::srgb(0x1B1D1E)
+    Color::srgb(0x192C28)
 }
 fn mint() -> Color {
-    Color::srgb(0xD7F3DD)
+    Color::srgb(0xD8F4E6)
 }
 fn green() -> Color {
-    Color::srgb(0x4ACD7A)
+    Color::srgb(0x239B71)
 }
 fn label(title: impl Into<String>, size: f32) -> El {
     text(title.into())
@@ -229,31 +232,36 @@ fn button<H: DesktopCommandHandler>(
             title.clone()
         })
         .center()
-        .radius(11.)
+        .radius(9.)
+        .hover_fill(Color::srgb(0xC9ECDD))
         .fill(if selected {
             mint()
         } else {
             Color::BLACK.alpha(0.04)
         })
-        .child(label(title, 14.))
+        .child(label(title, 13.).color(if selected { accent() } else { ink() }))
         .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-            // Keep menu hit targets in sync with the newly inserted row.
-            tx.instant();
+            let was_shortcuts = s.preferences.shortcuts;
             f(s, tx);
+            // In-page edits must not move hit targets. The conflict banner,
+            // however, opens the other tab through this same button helper.
+            if was_shortcuts == s.preferences.shortcuts {
+                tx.instant();
+            }
         })
 }
 
 fn setting(name: &'static str, value: El) -> El {
     row()
         .w_full()
-        .h(54.)
+        .h(48.)
         .center_y()
-        .border_sides([0., 0., 1., 0.], Color::BLACK.alpha(0.095))
-        .child(el().w(8.))
-        .child(label(name, 16.))
+        .border_sides([0., 0., 1., 0.], Color::BLACK.alpha(0.055))
+        .child(el().w(16.))
+        .child(label(name, 14.))
         .child(el().grow(1.))
         .child(value)
-        .child(el().w(6.))
+        .child(el().w(16.))
 }
 
 fn open_menu<H: DesktopCommandHandler>(
@@ -262,23 +270,21 @@ fn open_menu<H: DesktopCommandHandler>(
     width: f32,
     menu: Menu,
 ) -> El {
-    let metric = matches!(menu, Menu::Metric(_));
-    let mut control = row()
+    row()
         .key(key)
         .size(width, 32.)
         .hit()
         .label(title)
-        .center_y();
-    if metric {
-        control = control.fill(mint()).radius(11.).child(el().w(15.));
-    } else {
-        control = control.child(el().grow(1.));
-    }
-    control
-        .child(label(title, 15.))
-        .child(if metric { el().grow(1.) } else { el().w(10.) })
-        .child(label("﹀", 14.))
-        .child(el().w(if metric { 12. } else { 5. }))
+        .role("button")
+        .center_y()
+        .radius(8.)
+        .fill(Color::srgb(0xF0F4F2))
+        .hover_fill(mint())
+        .child(el().w(12.))
+        .child(label(title, 13.))
+        .child(el().grow(1.))
+        .child(label("⌄", 16.).color(muted()))
+        .child(el().w(12.))
         .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
             tx.instant();
             s.preferences.menu = (s.preferences.menu != Some(menu)).then_some(menu);
@@ -366,44 +372,74 @@ fn choices<H: DesktopCommandHandler, T: Copy + PartialEq + 'static>(
 
 fn metrics<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
     let values = &ui.value.island.primary_metrics;
-    let mut fields = row().gap(8.).center_y();
-    for (i, key) in ["island-first", "island-second"].into_iter().enumerate() {
-        let title = values.get(i).map_or("无", |m| name(&METRICS, m));
-        fields = fields.child(open_menu::<H>(key, title, 92., Menu::Metric(i)));
-    }
-    let mut group = col().w_full().child(setting("常驻指标", fields));
-    if let Some(Menu::Metric(index)) = ui.menu {
-        let mut menu = row().key("island-options").gap(5.).h(42.).center();
-        for (i, &(metric, title)) in METRICS.iter().enumerate() {
-            if values.len() == 1 && index == 1 && metric == values[0] {
-                continue;
-            }
-            menu = menu.child(button::<H>(
-                format!("island-metric-{i}"),
-                title,
-                64.,
-                values.get(index) == Some(&metric),
-                move |s, _| {
+    let mut fields = row().w_full().gap(6.);
+    for (i, &(metric, name)) in METRICS.iter().enumerate() {
+        let position = values.iter().position(|m| *m == metric);
+        let selected = position.is_some();
+        let mut chip = row()
+            .key(format!("island-metric-{i}"))
+            .role("button")
+            .hit()
+            .label(match position {
+                Some(n) => format!("{name}，第 {} 项", n + 1),
+                None => format!("添加{name}"),
+            })
+            .grow(1.)
+            .h(34.)
+            .radius(9.)
+            .center()
+            .gap(5.)
+            .fill(if selected {
+                mint()
+            } else {
+                Color::srgb(0xF0F3F2)
+            })
+            .hover_fill(Color::srgb(0xC8EADC));
+        if let Some(n) = position {
+            chip = chip.child(
+                el().size(17., 17.)
+                    .radius(9.)
+                    .center()
+                    .fill(accent())
+                    .child(label((n + 1).to_string(), 11.).color(Color::WHITE)),
+            );
+        }
+        fields = fields.child(
+            chip.child(title(name, 13.).color(if selected { accent() } else { muted() }))
+                .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                    tx.instant();
+                    if position.is_some() && s.preferences.value.island.primary_metrics.len() == 1 {
+                        return;
+                    }
                     commit(s, |p| {
-                        set_metric(&mut p.island.primary_metrics, index, Some(metric))
+                        let list = &mut p.island.primary_metrics;
+                        if let Some(n) = list.iter().position(|m| *m == metric) {
+                            list.remove(n);
+                        } else {
+                            list.push(metric);
+                        }
                     });
-                },
-            ));
-        }
-        if index == 1 {
-            menu = menu.child(button::<H>(
-                "island-single",
-                "无",
-                64.,
-                values.len() == 1,
-                move |s, _| {
-                    commit(s, |p| set_metric(&mut p.island.primary_metrics, 1, None));
-                },
-            ));
-        }
-        group = group.child(menu);
+                }),
+        );
     }
-    group
+    card()
+        .padding(13.)
+        .gap(10.)
+        .child(
+            row()
+                .center_y()
+                .w_full()
+                .child(title("常驻指标", 15.))
+                .child(el().grow(1.))
+                .child(
+                    label(
+                        format!("按选择顺序显示，至少保留一项   {} / 5", values.len()),
+                        12.,
+                    )
+                    .color(muted()),
+                ),
+        )
+        .child(fields)
 }
 
 // A logarithmic track gives the common 100–500 ms range room for fine changes.
@@ -451,7 +487,7 @@ fn slider<H: DesktopCommandHandler>(ms: u64) -> El {
             }
         });
     setting(
-        "悬停延迟",
+        "悬停展开延迟",
         row().gap(12.).center_y().child(control).child(
             label(format!("{ms} ms"), 14.)
                 .w(72.)
@@ -471,10 +507,10 @@ fn preview(ui: &PreferencesUi) -> El {
         col()
             .key("island-preview")
             .w_full()
-            .h(92.)
+            .h(88.)
             .pixels(pixels)
             .clip_rounded(14.)
-            .child(el().h(12.))
+            .child(el().h(20.))
             .child(
                 row()
                     .w_full()
@@ -487,29 +523,30 @@ fn preview(ui: &PreferencesUi) -> El {
 
 fn island<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
     let p = &ui.value.island;
-    let mut group = col()
+    let group = col()
         .w_full()
         .child(preview(ui))
-        .child(el().h(7.))
+        .child(el().h(10.))
         .child(metrics::<H>(ui))
-        .child(setting(
-            "展开方式",
-            open_menu::<H>(
-                "island-mode",
-                name(&MODES, &p.interaction_mode),
-                150.,
-                Menu::Mode,
-            ),
-        ));
+        .child(el().h(10.));
+    let mut options = card().child(setting(
+        "展开方式",
+        open_menu::<H>(
+            "island-mode",
+            name(&MODES, &p.interaction_mode),
+            150.,
+            Menu::Mode,
+        ),
+    ));
     if ui.menu == Some(Menu::Mode) {
-        group = group.child(choices::<H, _>(
+        options = options.child(choices::<H, _>(
             "island-mode",
             &MODES,
             p.interaction_mode,
             |p, v| p.island.interaction_mode = v,
         ));
     }
-    group = group
+    options = options
         .child(slider::<H>(ui.drag_ms.unwrap_or(p.hover_delay_ms)))
         .child(toggle::<H>(
             "island-activity",
@@ -539,36 +576,106 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
             ),
         ));
     if ui.menu == Some(Menu::Placement) {
-        group = group.child(choices::<H, _>(
+        options = options.child(choices::<H, _>(
             "island-screen",
             &SCREENS,
             p.placement_mode,
             |p, v| p.island.placement_mode = v,
         ));
     }
-    group.child(setting(
-        "全局快捷键",
-        button::<H>(
-            "island-hotkeys",
-            "设置快捷键　›",
-            150.,
-            false,
-            |s, _| s.preferences.open_shortcuts(),
-        ),
-    ))
+    group.child(options)
+}
+
+fn chord(ev: &rune::KeyEvent) -> Option<String> {
+    let m = ev.mods;
+    if !(m.ctrl || m.cmd || m.alt || m.logo || m.shift) {
+        return None;
+    }
+    let c = match &ev.key {
+        rune::Key::Command(c) => *c,
+        rune::Key::Text(t) if t.len() == 1 => t.chars().next()?,
+        _ => return None,
+    };
+    if !c.is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut value = String::new();
+    for (flag, key) in [
+        (m.ctrl || (m.cmd && !m.logo), "Ctrl+"),
+        (m.alt, "Alt+"),
+        (m.shift, "Shift+"),
+        (m.logo, "Meta+"),
+    ] {
+        if flag {
+            value.push_str(key);
+        }
+    }
+    value.push(c);
+    Shortcut::parse(&value).ok().map(|key| key.to_string())
+}
+
+fn shortcut_icon(action: ShortcutAction) -> El {
+    let path = match action {
+        ShortcutAction::ToggleIsland => {
+            "M6 6 H14 A4 4 0 0 1 14 14 H6 A4 4 0 0 1 6 6 Z M6 9 V11 M9 9 V11"
+        }
+        ShortcutAction::CaptureRegion => {
+            "M2 7 V3 H6 M14 3 H18 V7 M18 13 V17 H14 M6 17 H2 V13 M6 7 H14 V13 H6 Z"
+        }
+        ShortcutAction::CaptureTranslation => {
+            "M2 6 V2 H6 M14 2 H18 V6 M18 14 V18 H14 M6 18 H2 V14 M6 7 H14 M10 7 V14 M8 14 H12"
+        }
+        ShortcutAction::TranslateSelection => {
+            "M2 5 H12 M7 2 V5 M10 5 Q9 12 3 14 M5 8 L10 13 M10 18 L14 8 L18 18 M12 15 H16"
+        }
+    };
+    rune::canvas(
+        rune::Shape::new()
+            .stroke_svg(path, 1.6, rune::LineCap::Round, accent())
+            .view_box(20., 20.),
+    )
+    .size(18., 18.)
+}
+
+fn keycaps(value: &str) -> El {
+    let mut keys = row().gap(4.).center_y().absolute(8., 5.).h(28.);
+    let narrow = value.split('+').count() >= 5;
+    for part in value.split('+') {
+        let part = if part == "Meta" { "Win" } else { part };
+        keys = keys.child(
+            el().h(26.)
+                .radius(6.)
+                .center()
+                .w((part.len() as f32 * 7. + if narrow { 6. } else { 12. }).max(22.))
+                .fill(Color::WHITE)
+                .border(1., Color::srgb(0xCFDAD5))
+                .child(title(part, 12.)),
+        );
+    }
+    keys
 }
 
 fn keyboard<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
-    let mut page = col()
-        .w_full()
-        .gap(10.)
-        .child(label(
-            "输入组合键名称，如 Ctrl+Shift+Q，按回车或点保存。",
-            14.,
-        ))
-        .child(label("Esc 撤销当前输入。注册失败时保留原键。", 14.).color(Color::srgb(0x575C60)));
+    let mut page = col().w_full().gap(10.).child(
+        col()
+            .w_full()
+            .gap(5.)
+            .padding(14.)
+            .radius(13.)
+            .fill(Color::srgb(0xE0F1E9))
+            .child(title("按下组合键来修改", 15.).color(accent()))
+            .child(
+                label(
+                    "点击键位后按下新组合，回车保存，Esc 撤销。也可输入组合键名称。",
+                    12.,
+                )
+                .color(muted())
+                .w_full()
+                .wrap(),
+            ),
+    );
     for action in ShortcutAction::ALL {
-        let title = match action {
+        let action_name = match action {
             ShortcutAction::ToggleIsland => "打开或收起灵动岛",
             ShortcutAction::CaptureRegion => "区域截图",
             ShortcutAction::CaptureTranslation if ui.translation_enabled => "截图翻译",
@@ -577,88 +684,125 @@ fn keyboard<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
             ShortcutAction::TranslateSelection => continue,
         };
         let index = action as usize;
+        let field = &ui.fields[index];
+        let caps = Shortcut::parse(&field.text).ok().filter(|_| !field.focused);
+        let input = rune::text_input(&ui.fields[index], TextStyle::new(14., 500.))
+            .key(format!("island-shortcut-input-{index}"))
+            .label(action_name)
+            .single_line()
+            .max_len(48)
+            .placeholder(
+                if ui.current(action).is_some() {
+                    "输入新组合"
+                } else {
+                    "已停用"
+                },
+                Color::srgb(0x56595C),
+            )
+            .size(192., 38.)
+            .padding(7.)
+            .radius(8.)
+            .fill(if field.focused {
+                Color::WHITE
+            } else {
+                Color::srgb(0xF0F4F2)
+            })
+            .border(
+                1.,
+                if field.focused {
+                    green()
+                } else {
+                    Color::srgb(0xE0E7E3)
+                },
+            )
+            .color(if caps.is_some() {
+                Color::TRANSPARENT
+            } else {
+                ink()
+            })
+            .on_edit(move |s: &mut DesktopAppState<H>| &mut s.preferences.fields[index])
+            .on_input_key(move |s: &mut DesktopAppState<H>, ev, tx| {
+                if let Some(value) = chord(ev) {
+                    s.preferences.fields[index].replace_text(value);
+                    s.preferences.feedback = None;
+                    return true;
+                }
+                if ev.key != rune::Key::Escape {
+                    return false;
+                }
+                s.preferences.refresh_field(action);
+                if s.preferences
+                    .feedback
+                    .as_ref()
+                    .is_some_and(|f| f.action == action)
+                {
+                    s.preferences.feedback = None;
+                }
+                tx.blur();
+                true
+            })
+            .on_submit(move |s: &mut DesktopAppState<H>, tx| {
+                save_binding(s, action);
+                if s.preferences
+                    .feedback
+                    .as_ref()
+                    .is_some_and(|f| f.result.is_ok())
+                {
+                    tx.blur();
+                }
+            });
+        let mut field_box = el().size(192., 38.).child(input);
+        if let Some(key) = caps {
+            field_box = field_box.child(keycaps(&key.to_string()));
+        }
+        let changed = field.text != ui.current(action).unwrap_or_default();
+        let enabled = ui.current(action).is_some();
         page = page.child(
-            col()
-                .gap(6.)
-                .w_full()
-                .h(89.)
+            card()
+                .padding(14.)
+                .gap(12.)
                 .child(
                     row()
+                        .w_full()
                         .center_y()
-                        .gap(12.)
-                        .child(label(title, 15.))
+                        .gap(8.)
+                        .child(shortcut_icon(action))
+                        .child(title(action_name, 15.))
+                        .child(el().grow(1.))
                         .child(ui.field_status(action)),
                 )
                 .child(
                     row()
-                        .gap(7.)
+                        .w_full()
+                        .gap(6.)
                         .center_y()
-                        .child(
-                            rune::text_input(&ui.fields[index], TextStyle::new(14., 500.))
-                                .key(format!("island-shortcut-input-{index}"))
-                                .label(title)
-                                .single_line()
-                                .max_len(48)
-                                .placeholder(
-                                    if ui.current(action).is_some() {
-                                        "输入新组合"
-                                    } else {
-                                        "已停用"
-                                    },
-                                    Color::srgb(0x56595C),
-                                )
-                                .size(190., 36.)
-                                .padding(7.)
-                                .radius(8.)
-                                .fill(Color::WHITE)
-                                .color(ink())
-                                .on_edit(move |s: &mut DesktopAppState<H>| {
-                                    &mut s.preferences.fields[index]
-                                })
-                                .on_input_key(move |s: &mut DesktopAppState<H>, ev, tx| {
-                                    if ev.key != rune::Key::Escape {
-                                        return false;
-                                    }
-                                    s.preferences.refresh_field(action);
-                                    if s.preferences
-                                        .feedback
-                                        .as_ref()
-                                        .is_some_and(|f| f.action == action)
-                                    {
-                                        s.preferences.feedback = None;
-                                    }
-                                    tx.blur();
-                                    true
-                                })
-                                .on_submit(move |s: &mut DesktopAppState<H>, tx| {
-                                    save_binding(s, action);
-                                    if s.preferences
-                                        .feedback
-                                        .as_ref()
-                                        .is_some_and(|f| f.result.is_ok())
-                                    {
-                                        tx.blur();
-                                    }
-                                }),
-                        )
+                        .child(field_box)
+                        .child(el().grow(1.))
                         .child(button::<H>(
                             format!("island-shortcut-save-{index}"),
                             "保存",
-                            62.,
-                            true,
+                            54.,
+                            changed,
                             move |s, _| save_binding(s, action),
                         ))
-                        .child(button::<H>(
-                            format!("island-shortcut-disable-{index}"),
-                            "停用",
-                            62.,
-                            false,
-                            move |s, _| bind(s, action, None),
-                        ))
+                        .child(
+                            button::<H>(
+                                format!("island-shortcut-disable-{index}"),
+                                "停用",
+                                54.,
+                                false,
+                                move |s, _| {
+                                    if enabled {
+                                        bind(s, action, None)
+                                    }
+                                },
+                            )
+                            .opacity(if enabled { 1. } else { 0.4 }),
+                        )
                         .child(button::<H>(
                             format!("island-shortcut-default-{index}"),
                             "恢复默认",
-                            86.,
+                            78.,
                             false,
                             move |s, _| {
                                 let v = binding(&mut HotkeyPreferences::default(), action).take();
@@ -668,75 +812,175 @@ fn keyboard<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
                 ),
         );
     }
-    page.child(button::<H>(
-        "island-back",
-        "返回灵动岛设置",
-        160.,
-        true,
-        |s, _| {
-            s.preferences.back();
-        },
-    ))
+    page
+}
+
+fn caption<H: DesktopCommandHandler>() -> El {
+    let mut bar = row()
+        .key("settings-caption")
+        .w_full()
+        .h(48.)
+        .center_y()
+        .child(
+            row()
+                .h(48.)
+                .grow(1.)
+                .center_y()
+                .gap(9.)
+                .window_drag()
+                .child(el().w(9.))
+                .child(
+                    el().size(28., 28.)
+                        .radius(9.)
+                        .center()
+                        .fill(ink())
+                        .child(logo(21.)),
+                )
+                .child(title("浮豆设置", 16.)),
+        );
+    for (i, (key, name, icon)) in [
+        ("settings-minimize", "最小化", "M3 10 H17"),
+        ("settings-maximize", "最大化或还原", "M4 4 H16 V16 H4 Z"),
+        (
+            "island-settings-close",
+            "关闭设置",
+            "M4 4 L16 16 M4 16 L16 4",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shape = rune::Shape::new()
+            .stroke_svg(icon, 1.5, rune::LineCap::Round, ink())
+            .view_box(20., 20.);
+        bar = bar.child(
+            el().key(key)
+                .role("button")
+                .label(name)
+                .size(39., 32.)
+                .radius(8.)
+                .center()
+                .hit()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if i == 2 {
+                    Color::srgb(0xFFDAD6)
+                } else {
+                    Color::BLACK.alpha(0.06)
+                })
+                .child(rune::canvas(shape).size(16., 16.))
+                .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| match i {
+                    0 => tx.minimize(),
+                    1 => tx.toggle_maximized(),
+                    _ => {
+                        while s.preferences.back() {}
+                        s.close_preferences();
+                    }
+                }),
+        );
+    }
+    bar.child(el().w(10.))
+}
+
+fn select_tab<H: DesktopCommandHandler>(s: &mut DesktopAppState<H>, shortcuts: bool, tx: &mut Tx) {
+    if shortcuts == s.preferences.shortcuts {
+        return;
+    }
+    if s.reduce_island_motion() {
+        tx.instant();
+    } else {
+        tx.color_motion(Spring::from_response(0.12, 1.));
+    }
+    tx.blur();
+    if shortcuts {
+        s.preferences.open_shortcuts();
+    } else {
+        s.preferences.back();
+    }
+}
+
+fn settings_tabs<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
+    let shortcuts = s.preferences.shortcuts;
+    let reduced = s.reduce_island_motion();
+    let slide = if reduced {
+        Curve::Instant
+    } else {
+        Curve::Spring(Spring::from_response(0.26, 0.88))
+    };
+    // Both layers use the same two equal slots. Only the white pill moves.
+    let track = || row().w_full().h(40.).padding(4.).gap(4.);
+    let slot = || el().w(0.).grow(1.).h(32.).radius(9.);
+    let indicator = slot()
+        .key("settings-tab-indicator")
+        .fill(Color::WHITE)
+        .frame_motion(slide);
+    let spacer = slot().key("settings-tab-space");
+    let (left, right) = if shortcuts {
+        (spacer, indicator)
+    } else {
+        (indicator, spacer)
+    };
+    let mut buttons = track().absolute(0., 0.);
+    for (keys, name, key) in [
+        (false, "灵动岛", "island-back"),
+        (true, "全局快捷键", "island-hotkeys"),
+    ] {
+        let selected = keys == shortcuts;
+        buttons = buttons.child(
+            slot()
+                .key(key)
+                .role("button")
+                .label(if selected {
+                    format!("{name}，已选中")
+                } else {
+                    name.to_owned()
+                })
+                .hit()
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if selected {
+                    Color::TRANSPARENT
+                } else {
+                    accent().alpha(0.045)
+                })
+                .child(title(name, 14.).color(if selected { accent() } else { muted() }))
+                .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                    select_tab(s, keys, tx);
+                }),
+        );
+    }
+    el().key("settings-tabs")
+        .w_full()
+        .h(40.)
+        .radius(12.)
+        .fill(Color::srgb(0xE3EBE7))
+        .child(track().child(left).child(right))
+        .child(buttons)
 }
 
 pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
     let ui = &s.preferences;
-    let mut header = row()
-        .w_full()
-        .h(46.)
-        .center_y()
-        .gap(10.)
-        .child(logo(34.))
-        .child(
-            text(if ui.shortcuts {
-                "全局快捷键"
-            } else {
-                "灵动岛设置"
-            })
-            .font(TextStyle::new(21., 700.))
-            .color(ink()),
-        )
-        .child(el().grow(1.));
-    if !ui.notice.is_empty() && !ui.shortcuts {
-        header = header.child(button::<H>(
-            "island-conflict",
-            "设置快捷键",
-            104.,
-            true,
-            |s, _| s.preferences.open_shortcuts(),
-        ));
-    }
-    header = header.child(
-        el().key("island-settings-close")
-            .label("关闭设置")
-            .size(36., 36.)
-            .hit()
-            .center()
-            .child(label("×", 24.))
-            .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| {
-                while s.preferences.back() {}
-                s.close_preferences();
-            }),
-    );
-    let mut panel = col()
-        .key("island-settings")
-        .w_full()
-        .h_full()
-        .padding(18.)
-        .gap(8.)
-        .fill(Color::srgb(0xF2F1EF))
-        .radius(22.)
-        .child(header);
+    let tabs = settings_tabs(s);
+    let mut panel = col().w_full().grow(1.).padding(16.).gap(12.).child(tabs);
     if !ui.notice.is_empty() {
-        panel = panel.child(
-            label(&ui.notice, 14.)
+        let mut warning = row().w_full().center_y().gap(8.).child(
+            label(&ui.notice, 13.)
                 .key("island-notice")
                 .color(Color::srgb(0xAB341D))
-                .w_full()
+                .grow(1.)
                 .wrap(),
         );
+        if !ui.shortcuts {
+            warning = warning.child(button::<H>(
+                "island-conflict",
+                "修改快捷键",
+                94.,
+                true,
+                |s, tx| select_tab(s, true, tx),
+            ));
+        }
+        panel = panel.child(warning);
     }
-    panel.child(
+    let content = panel.child(
         col()
             .key(if ui.shortcuts {
                 "shortcut-list"
@@ -751,7 +995,14 @@ pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
             } else {
                 island::<H>(ui)
             }),
-    )
+    );
+    col()
+        .key("island-settings")
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(0xF4F7F5))
+        .child(caption::<H>())
+        .child(content)
 }
 
 #[cfg(test)]
@@ -791,6 +1042,75 @@ mod tests {
         rt.frame(0.016);
     }
     #[test]
+    fn settings_pill_tracks_the_latest_tab_without_moving_buttons() {
+        let mut rt = runtime(640.);
+        let pill = |rt: &rune::Runtime<App>| rt.presented("settings-tab-indicator").unwrap().0;
+        let left = rt.presented("island-back").unwrap().0;
+        let right = rt.presented("island-hotkeys").unwrap().0;
+        assert_eq!(pill(&rt), left);
+        assert_eq!(right[2], left[2]);
+        let (x, y) = rt.find("island-hotkeys").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        assert_eq!(pill(&rt), left);
+        click(&mut rt, "island-hotkeys");
+        assert!(rt.find("shortcut-list").is_some());
+        rt.frame(0.06);
+        let mid = pill(&rt)[0];
+        assert!(
+            mid > left[0] && mid < right[0],
+            "mid {mid}, slots {left:?} {right:?}"
+        );
+        assert_eq!(rt.presented("island-back").unwrap().0, left);
+        assert_eq!(rt.presented("island-hotkeys").unwrap().0, right);
+        click(&mut rt, "island-back");
+        assert!(pill(&rt)[0] > left[0] && pill(&rt)[0] < right[0]);
+        for _ in 0..30 {
+            rt.frame(0.016);
+        }
+        assert_eq!(pill(&rt), left);
+        click(&mut rt, "island-hotkeys");
+        for _ in 0..30 {
+            rt.frame(0.016);
+        }
+        assert_eq!(pill(&rt), right);
+        click(&mut rt, "island-hotkeys");
+        assert_eq!(pill(&rt), right);
+        rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
+        rt.frame(0.016);
+        click(&mut rt, "island-back");
+        assert_eq!(pill(&rt), left);
+        let pixels = rt
+            .capture_subtree_pixels("settings-tabs")
+            .expect("captured tabs");
+        let (width, height) = pixels.size();
+        let rgba = pixels.rgba();
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let ink = |x: u32, expected: [u8; 3]| {
+            let mut count = 0;
+            for y in 0..height {
+                let offset = ((y * width + x) * 4) as usize;
+                let pixel = &rgba[offset..offset + 3];
+                if pixel == expected {
+                    count += 1;
+                }
+            }
+            count
+        };
+        let (left_accent, right_muted) = (0..width).fold((0, 0), |(a, m), x| {
+            if x < width / 2 {
+                (a + ink(x, [0x12, 0x66, 0x4E]), m)
+            } else {
+                (a, m + ink(x, [0x62, 0x71, 0x6E]))
+            }
+        });
+        assert!(
+            left_accent > 20 && right_muted > 20,
+            "reduced motion must land label colours immediately: accent {left_accent}, muted {right_muted}"
+        );
+    }
+
+    #[test]
     fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
         let mut rt = runtime(640.);
         for key in [
@@ -803,12 +1123,20 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "missing {key}");
         }
+        for key in ["island-metric-3", "island-metric-2", "island-metric-4"] {
+            click(&mut rt, key);
+        }
+        assert_eq!(rt.state.preferences.value.island.primary_metrics.len(), 5);
         for key in [
-            "island-first",
-            "island-metric-3",
-            "island-second",
-            "island-metric-2",
+            "island-cpu",
+            "island-gpu",
+            "island-disk",
+            "island-memory",
+            "island-network",
         ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        for key in ["island-metric-0", "island-metric-1", "island-metric-4"] {
             click(&mut rt, key);
         }
         assert!(rt.find("island-cpu").is_none());
@@ -839,13 +1167,39 @@ mod tests {
         assert_eq!(p.placement_mode, IslandPlacementMode::EveryDisplay);
         assert!(p.reduced_motion && !p.hide_in_fullscreen && !p.show_activity);
         assert_eq!(p.hover_delay_ms, 450);
-        click(&mut rt, "island-second");
-        click(&mut rt, "island-single");
+        click(&mut rt, "island-metric-2");
+        click(&mut rt, "island-metric-3");
         assert_eq!(
             rt.state.preferences.value.island.primary_metrics,
             [IslandMetric::Disk]
         );
         assert!(rt.find("island-memory").is_none());
+    }
+    #[test]
+    fn recorded_chord_is_a_draft_until_enter() {
+        let mut rt = runtime(640.);
+        click(&mut rt, "island-hotkeys");
+        click(&mut rt, "island-shortcut-input-1");
+        let original = rt.state.preferences.value.hotkeys.clone();
+        let mut event = rune::KeyEvent {
+            key: rune::Key::Command('q'),
+            mods: Default::default(),
+        };
+        event.mods.ctrl = true;
+        event.mods.shift = true;
+        rt.key(event);
+        rt.frame(0.016);
+        assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+        assert_eq!(rt.state.preferences.value.hotkeys, original);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+            Some("Ctrl+Shift+Q")
+        );
     }
     #[test]
     fn escape_discards_only_the_focused_draft_and_blur_never_commits_it() {

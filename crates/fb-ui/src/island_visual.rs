@@ -1,5 +1,6 @@
 //! The compact view, activity and detail pages share one surface and one time series.
 use super::*;
+use crate::island_motion::extra_width;
 use fb_core::{IslandMetric, IslandMode, IslandPreferences};
 use rune::{
     AnimExt, Curve, Easing, FillRule, LineCap, Path, Shape, ShapeGradient, Spring, TextStyle,
@@ -88,30 +89,37 @@ fn reading(m: &MonitorView, index: usize) -> &str {
     }
 }
 fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
+    let total = 230. + extra_width(prefs);
     let mut body = el()
-        .size(230., 37.)
+        .size(total, 37.)
         .child(logo(24.).absolute(15.5, 7.).key("island-logo"));
-    let pair = prefs.primary_metrics.len() > 1;
-    if pair {
-        body = body.child(
-            el().key("island-divider")
-                .absolute(133., 12.)
-                .size(1., 13.)
-                .fill(Color::WHITE.alpha(0.24)),
-        );
-    }
-    for (pos, metric) in prefs.primary_metrics.iter().copied().take(2).enumerate() {
+    let count = prefs.primary_metrics.len();
+    let pair = count > 1;
+    for (pos, metric) in prefs.primary_metrics.iter().copied().take(5).enumerate() {
         let i = metric_id(metric);
         let tint = [mint(), mint(), blue(), orange(), blue()][i];
         let value = reading(m, i);
-        let x = if !pair {
-            73.
-        } else if pos == 0 {
-            50.
-        } else {
-            144.
+        let (x, width) = match count {
+            1 => (73., 133.),
+            2 => (50. + pos as f32 * 94., 76.),
+            _ => {
+                let step = (total - 47.) / count as f32;
+                (47. + pos as f32 * step, step - 6.)
+            }
         };
-        let width = if pair { 76. } else { 133. };
+        if pos > 0 {
+            let key = if pos == 1 {
+                "island-divider".into()
+            } else {
+                format!("island-divider-{pos}")
+            };
+            body = body.child(
+                el().key(key)
+                    .absolute(x - if count == 2 { 11. } else { 4. }, 12.)
+                    .size(1., 13.)
+                    .fill(Color::WHITE.alpha(0.24)),
+            );
+        }
         let size = if pair && i == 4 && value.len() >= 7 {
             9.5
         } else if !pair {
@@ -136,8 +144,13 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
                 .absolute(x, 0.5)
                 .size(width, 37.)
                 .center_y()
-                .gap(if i == 4 { 3. } else { 7. })
-                .child(label(METRIC_LABELS[i], 13.7, 720., tint))
+                .gap(if i == 4 || count > 2 { 3. } else { 7. })
+                .child(label(
+                    METRIC_LABELS[i],
+                    if count > 2 { 12. } else { 13.7 },
+                    720.,
+                    tint,
+                ))
                 .child(
                     reading_label(value, size, 415.)
                         .key(format!("{key}-value"))
@@ -898,7 +911,8 @@ fn rounded_surface(w: f32, h: f32, r: f32) -> El {
 pub(crate) fn island_window_view(s: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
     let (width, height) = super::ISLAND_CANVAS;
     let (surface, size) = island_surface(s);
-    let inset = (width - super::island_window_size(size).0) / 2.;
+    let extra = extra_width(&s.prefs);
+    let inset = (width - extra - super::island_window_size((size.0 - extra, size.1)).0) / 2.;
     // Only the rounded surface contributes native input regions.
     let mut host = el().size(width, height).child(surface.absolute(inset, 0.));
     if s.frame.is_none() && !s.expanded {
@@ -934,7 +948,8 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
     } else {
         Face::Compact
     };
-    let (w, h) = s.frame.unwrap_or_else(|| face.size());
+    let extra = extra_width(&s.prefs);
+    let (w, h) = s.frame.unwrap_or_else(|| face.sized(extra));
     // Both the normal and completed capsules have semicircular ends.
     let radius = (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.));
     let content = if let Some(value) = complete {
@@ -955,20 +970,20 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
         && !fade
         && !s.expanded
         && complete.is_none()
-        && h == Face::Compact.size().1
-        && w > Face::Compact.size().0
-        && w <= Face::Progress.size().0;
+        && h == Face::Compact.sized(extra).1
+        && w > Face::Compact.sized(extra).0
+        && w <= Face::Progress.sized(extra).0;
     let body_w = if sliding {
-        Face::Compact.size().0
+        Face::Compact.sized(extra).0
     } else if busy {
         w - 43. * s.opacity
     } else {
         w
     };
     let (content_w, content_h) = if busy {
-        Face::Compact.size()
+        Face::Compact.sized(extra)
     } else {
-        face.size()
+        face.sized(extra)
     };
     // Keep every row in the silhouette as the panel recedes. The upper
     // midpoint, including the scale pivot, stays on the capsule's axis.
