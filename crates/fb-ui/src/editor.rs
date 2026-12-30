@@ -45,14 +45,28 @@ pub enum CaptureIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostSelectAction {
     EditTool(EditorTool),
-    ApplyAnnotation { tool: EditorTool, rect: RectPx },
-    ApplyDirectedArrow { start: (i32, i32), end: (i32, i32) },
-    ApplyBrushStroke { points: Vec<(i32, i32)> },
-    AddText { rect: RectPx, text: String },
+    ApplyAnnotation {
+        tool: EditorTool,
+        rect: RectPx,
+    },
+    ApplyDirectedArrow {
+        start: (i32, i32),
+        end: (i32, i32),
+    },
+    ApplyBrushStroke {
+        points: Vec<(i32, i32)>,
+    },
+    AddText {
+        rect: RectPx,
+        text: String,
+    },
     TranslateOverlay,
     ExtractText,
     CopyPng,
-    SaveTo(std::path::PathBuf),
+    SaveTo {
+        path: std::path::PathBuf,
+        replace: bool,
+    },
     CreateSticker,
 }
 
@@ -65,6 +79,13 @@ pub enum LiveAnnotation {
     Brush(Vec<(i32, i32)>),
     Occlusion(RectPx),
     Text { rect: RectPx, text: String },
+}
+
+/// In-editor self-drawn confirmation modal shown before discarding unsaved edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardPrompt {
+    CloseEditor,
+    ExitApp { stickers: usize },
 }
 
 /// External actions emitted by the editor surface. The desktop worker translates these into
@@ -113,8 +134,14 @@ pub enum EditorCommand {
     Undo,
     Redo,
     Cancel,
+    ConfirmDiscard {
+        exit: bool,
+    },
     SubmitPng,
-    SaveTo(std::path::PathBuf),
+    SaveTo {
+        path: std::path::PathBuf,
+        replace: bool,
+    },
     CopyPng,
     CreateSticker,
     CloseSticker(u64),
@@ -191,6 +218,8 @@ pub struct EditorSnapshot {
     draft_rect: Option<RectPx>,
     draft: rune::TextEdit,
     pub(crate) sticker_choices: Vec<u64>,
+    pub(crate) discard_prompt: Option<DiscardPrompt>,
+    pub(crate) replace_prompt: Option<(std::path::PathBuf, Option<RectPx>)>,
     pub selecting: bool,
     pub unsaved: bool,
     wake: CommandWake,
@@ -206,6 +235,7 @@ pub struct EditorSnapshot {
     preview_pixel: Option<[u8; 4]>,
     preview_pixels: Arc<[u8]>,
     preview_image: rune::Pixels,
+    frozen_backdrop: Option<((u32, u32), rune::Pixels)>,
     preview_annotations: Vec<PreviewAnnotation>,
     screenshot_available: bool,
     translation: Option<String>,
@@ -251,6 +281,8 @@ impl EditorSnapshot {
             draft_rect: None,
             draft: Default::default(),
             sticker_choices: Vec::new(),
+            discard_prompt: None,
+            replace_prompt: None,
             selecting: false,
             unsaved: false,
             wake: CommandWake::default(),
@@ -266,6 +298,7 @@ impl EditorSnapshot {
             preview_pixel: None,
             preview_pixels: Arc::default(),
             preview_image: rune::Pixels::new(),
+            frozen_backdrop: None,
             preview_annotations: Vec::new(),
             screenshot_available: false,
             translation: None,
@@ -309,6 +342,89 @@ impl EditorSnapshot {
         &self.preview_pixels
     }
 
+    pub(crate) fn frozen_backdrop(&self) -> Option<((u32, u32), &rune::Pixels)> {
+        self.frozen_backdrop
+            .as_ref()
+            .map(|(extent, pixels)| (*extent, pixels))
+    }
+
+    /// Apply a worker-published snapshot onto the live Rune overlay state without animating
+    /// selection-to-edit canvas bounds or dropping the frozen fullscreen backdrop.
+    pub fn apply_worker_snapshot(&mut self, mut snapshot: EditorSnapshot, tx: &mut Tx) {
+        let tool = self.tool();
+        let mark = self.selected_mark;
+        let same = self.capture_id == snapshot.capture_id && snapshot.screenshot_available();
+        let geometry_jumped = !same
+            || self.selecting != snapshot.selecting
+            || self.preview_extent() != snapshot.preview_extent()
+            || self.crop_origin != snapshot.crop_origin;
+        if geometry_jumped {
+            tx.instant();
+        }
+        let reuse_image = same
+            && self.preview_extent() == snapshot.preview_extent()
+            && self.preview_pixels() == snapshot.preview_pixels();
+        let prev_image = reuse_image.then(|| self.preview_image.clone());
+        let frozen_backdrop = if same {
+            if self.selecting && !self.preview_pixels().is_empty() {
+                Some((self.preview_extent(), self.preview_image.clone()))
+            } else {
+                self.frozen_backdrop.clone()
+            }
+        } else {
+            None
+        };
+        if same && snapshot.original.is_some() && snapshot.original == self.original {
+            snapshot.correction = std::mem::take(&mut self.correction);
+        }
+        if same {
+            snapshot.show_text_drawer = self.show_text_drawer;
+            snapshot.pointer_px = self.pointer_px;
+            snapshot.loupe_copied_hex = self.loupe_copied_hex.clone();
+            snapshot.frozen_backdrop = frozen_backdrop;
+            snapshot.discard_prompt = self.discard_prompt;
+            snapshot.replace_prompt = self.replace_prompt.clone();
+            if self.selecting == snapshot.selecting {
+                snapshot.pending_live_marks = self
+                    .pending_live_marks
+                    .iter()
+                    .filter(|(rev, _)| *rev >= snapshot.revision())
+                    .cloned()
+                    .collect();
+            }
+        }
+        if same && snapshot.revision() == self.revision() {
+            snapshot.crop = self.crop;
+            snapshot.selection = self.selection;
+            snapshot.dragging_selection = self.dragging_selection;
+            snapshot.down_had_crop = self.down_had_crop;
+            snapshot.drawing_annotation = self.drawing_annotation;
+            snapshot.live_draft = self.live_draft.clone();
+            snapshot.draft = std::mem::take(&mut self.draft);
+            snapshot.draft_rect = self.draft_rect;
+            snapshot.draft_crop = self.draft_crop;
+            snapshot.drafting.store(self.has_draft(), Ordering::Release);
+            snapshot.anchor = self.anchor;
+            snapshot.cursor = self.cursor;
+        }
+        *self = snapshot;
+        if let Some(image) = prev_image {
+            self.preview_image = image;
+        }
+        if same {
+            self.selected_mark =
+                mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id));
+            if let Some(mark) = self
+                .preview_annotations
+                .iter()
+                .find(|m| Some(m.id) == self.selected_mark)
+            {
+                self.selection = mark.rect;
+            }
+            self.set_tool(tool);
+        }
+    }
+
     pub fn preview_annotations(&self) -> &[PreviewAnnotation] {
         &self.preview_annotations
     }
@@ -339,6 +455,55 @@ impl EditorSnapshot {
 
     pub(crate) fn has_draft(&self) -> bool {
         self.drafting.load(Ordering::Acquire)
+    }
+
+    pub fn discard_prompt(&self) -> Option<DiscardPrompt> {
+        self.discard_prompt
+    }
+
+    pub fn replace_prompt_path(&self) -> Option<&std::path::Path> {
+        self.replace_prompt.as_ref().map(|(path, _)| path.as_path())
+    }
+
+    pub(crate) fn has_modal(&self) -> bool {
+        self.discard_prompt.is_some() || self.replace_prompt.is_some()
+    }
+
+    pub fn queue_save_path(&mut self, mut path: std::path::PathBuf, commit_crop: Option<RectPx>) {
+        path.set_extension("png");
+        if path.try_exists().unwrap_or(false) {
+            self.replace_prompt = Some((path, commit_crop));
+            return;
+        }
+        self.queue_save_confirmed(path, commit_crop, false);
+    }
+
+    pub(crate) fn queue_save_confirmed(
+        &mut self,
+        path: std::path::PathBuf,
+        commit_crop: Option<RectPx>,
+        replace: bool,
+    ) {
+        if let Some(rect) = commit_crop {
+            self.queue(EditorCommand::CommitSelection {
+                rect,
+                next: PostSelectAction::SaveTo { path, replace },
+            });
+        } else {
+            self.queue(EditorCommand::SaveTo { path, replace });
+        }
+    }
+
+    pub fn needs_discard_confirm(&self) -> bool {
+        self.unsaved || self.has_draft() || !self.pending_live_marks.is_empty()
+    }
+
+    pub(crate) fn request_cancel(&mut self) {
+        if self.needs_discard_confirm() {
+            self.discard_prompt = Some(DiscardPrompt::CloseEditor);
+        } else {
+            self.queue(EditorCommand::Cancel);
+        }
     }
 
     pub(crate) fn start_text(&mut self, rect: RectPx, tx: &mut Tx) {
@@ -584,6 +749,7 @@ impl EditorSnapshot {
         if matches!(
             &command,
             EditorCommand::Cancel
+                | EditorCommand::ConfirmDiscard { .. }
                 | EditorCommand::CloseLanguage
                 | EditorCommand::ExtractText
                 | EditorCommand::TranslateSelection
@@ -673,6 +839,7 @@ pub struct RuneEditorSurface {
     snapshot: EditorSnapshot,
     visible: bool,
     hidden: Arc<AtomicBool>,
+    configured_display: Option<u64>,
 }
 
 impl RuneEditorSurface {
@@ -691,6 +858,21 @@ impl RuneEditorSurface {
             snapshot,
             visible: false,
             hidden: Arc::new(AtomicBool::new(true)),
+            configured_display: None,
+        }
+    }
+
+    fn sync_display(&mut self, display_id: Option<u64>) {
+        if let Some(id) = display_id
+            && self.configured_display != Some(id)
+        {
+            self.handle
+                .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
+                    id as isize,
+                )));
+            self.handle
+                .set_placement(Some(rune::OverlayPlacement::FullScreen));
+            self.configured_display = Some(id);
         }
     }
 
@@ -705,14 +887,7 @@ impl RuneEditorSurface {
     pub fn show(&mut self) {
         // A late acknowledgement from a previous presentation must not clear this one.
         self.hidden = Arc::new(AtomicBool::new(false));
-        if let Some(id) = self.snapshot.display_id {
-            self.handle
-                .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
-                    id as isize,
-                )));
-            self.handle
-                .set_placement(Some(rune::OverlayPlacement::FullScreen));
-        }
+        self.sync_display(self.snapshot.display_id);
         self.handle.show();
         self.handle.request_keys();
         self.visible = true;
@@ -725,6 +900,7 @@ impl RuneEditorSurface {
             self.handle
                 .after_hidden(move |_, _| hidden.store(true, Ordering::Release));
             self.visible = false;
+            self.configured_display = None;
         }
     }
 
@@ -738,79 +914,26 @@ impl RuneEditorSurface {
         self.handle.update(move |s, _| s.sticker_choices = ids);
     }
 
+    pub(crate) fn prompt_discard(&mut self, prompt: DiscardPrompt) {
+        self.snapshot.discard_prompt = Some(prompt);
+        self.handle
+            .update(move |s, _| s.discard_prompt = Some(prompt));
+        if self.visible {
+            self.handle.request_keys();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.hide();
+        self.configured_display = None;
         self.update_snapshot(EditorSnapshot::new(0, 0, Revision::new(0)));
     }
 
     pub fn update_snapshot(&mut self, snapshot: EditorSnapshot) {
         self.snapshot = snapshot.clone();
-        if let Some(id) = snapshot.display_id {
-            self.handle
-                .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
-                    id as isize,
-                )));
-            self.handle
-                .set_placement(Some(rune::OverlayPlacement::FullScreen));
-        }
+        self.sync_display(snapshot.display_id);
         self.handle.update(move |state, tx| {
-            let tool = state.tool();
-            let mark = state.selected_mark;
-            let same = state.capture_id == snapshot.capture_id && snapshot.screenshot_available();
-            if !same {
-                tx.instant();
-            }
-            let reuse_image = same
-                && state.preview_extent() == snapshot.preview_extent()
-                && state.preview_pixels() == snapshot.preview_pixels();
-            let prev_image = reuse_image.then(|| state.preview_image.clone());
-            let mut snapshot = snapshot;
-            if same && snapshot.original.is_some() && snapshot.original == state.original {
-                snapshot.correction = std::mem::take(&mut state.correction);
-            }
-            if same {
-                snapshot.show_text_drawer = state.show_text_drawer;
-                snapshot.pointer_px = state.pointer_px;
-                snapshot.loupe_copied_hex = state.loupe_copied_hex.clone();
-                snapshot.pending_live_marks = state
-                    .pending_live_marks
-                    .iter()
-                    .filter(|(rev, _)| *rev >= snapshot.revision())
-                    .cloned()
-                    .collect();
-            }
-            if same && snapshot.revision() == state.revision() {
-                snapshot.crop = state.crop;
-                snapshot.selection = state.selection;
-                snapshot.dragging_selection = state.dragging_selection;
-                snapshot.down_had_crop = state.down_had_crop;
-                snapshot.drawing_annotation = state.drawing_annotation;
-                snapshot.live_draft = state.live_draft.clone();
-                snapshot.draft = std::mem::take(&mut state.draft);
-                snapshot.draft_rect = state.draft_rect;
-                snapshot.draft_crop = state.draft_crop;
-                snapshot
-                    .drafting
-                    .store(state.has_draft(), Ordering::Release);
-                snapshot.anchor = state.anchor;
-                snapshot.cursor = state.cursor;
-            }
-            *state = snapshot;
-            if let Some(image) = prev_image {
-                state.preview_image = image;
-            }
-            if same {
-                state.selected_mark =
-                    mark.filter(|id| state.preview_annotations.iter().any(|m| m.id == *id));
-                if let Some(mark) = state
-                    .preview_annotations
-                    .iter()
-                    .find(|m| Some(m.id) == state.selected_mark)
-                {
-                    state.selection = mark.rect;
-                }
-                state.set_tool(tool);
-            }
+            state.apply_worker_snapshot(snapshot, tx);
         });
     }
 
@@ -836,17 +959,7 @@ fn open_save_dialog(state: &mut EditorSnapshot, commit_crop: Option<RectPx>, tx:
             return;
         }
         match result {
-            Ok(Some(mut path)) => {
-                path.set_extension("png");
-                if let Some(rect) = commit_crop {
-                    s.queue(EditorCommand::CommitSelection {
-                        rect,
-                        next: PostSelectAction::SaveTo(path),
-                    });
-                } else {
-                    s.queue(EditorCommand::SaveTo(path));
-                }
-            }
+            Ok(Some(path)) => s.queue_save_path(path, commit_crop),
             Ok(None) => {}
             Err(_) => s.set_status("无法打开保存对话框，图片仍在"),
         }
@@ -854,11 +967,16 @@ fn open_save_dialog(state: &mut EditorSnapshot, commit_crop: Option<RectPx>, tx:
 }
 
 pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &mut Tx) {
+    if state.has_modal() {
+        return;
+    }
+    if command == EditorCommand::Cancel {
+        state.request_cancel();
+        return;
+    }
     if state.selecting {
         match command {
-            EditorCommand::Cancel
-            | EditorCommand::Select(_)
-            | EditorCommand::CommitSelection { .. } => {
+            EditorCommand::Select(_) | EditorCommand::CommitSelection { .. } => {
                 state.queue(command);
             }
             EditorCommand::SubmitPng => {
@@ -880,6 +998,19 @@ pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &m
 pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.screenshot_available() {
         return false;
+    }
+    if s.discard_prompt.is_some() {
+        if event.key == Key::Escape {
+            s.discard_prompt = None;
+        }
+        return true;
+    }
+    if s.replace_prompt.is_some() {
+        if event.key == Key::Escape {
+            s.replace_prompt = None;
+            s.set_status("已取消保存，图片仍在");
+        }
+        return true;
     }
     if s.draft_rect.is_some() {
         match event.key {
@@ -946,7 +1077,7 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
             s.queue(EditorCommand::DeleteAnnotation(id))
         }
         Key::Escape if s.anchor.take().is_some() => s.set_status("已取消定点"),
-        Key::Escape => s.queue(EditorCommand::Cancel),
+        Key::Escape => s.request_cancel(),
         Key::Enter if s.anchor.is_none() => perform(s, EditorCommand::CopyPng, tx),
         Key::Enter => return true,
         Key::Command('s') if s.anchor.is_none() => perform(s, EditorCommand::SubmitPng, tx),

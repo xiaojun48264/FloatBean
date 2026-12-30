@@ -1,7 +1,7 @@
-use fb_core::{RectPx, Revision, TextBlock};
+use fb_core::{CaptureId, RectPx, Revision, TextBlock};
 use fb_ui::{
-    CaptureIntent, EditorCommand, EditorSnapshot, EditorTool, PhysicalSelection, PostSelectAction,
-    editor_overlay_view,
+    CaptureIntent, DiscardPrompt, EditorCommand, EditorSnapshot, EditorTool, PhysicalSelection,
+    PostSelectAction, editor_overlay_view,
 };
 
 #[test]
@@ -536,4 +536,193 @@ fn text_tool_opens_inline_input_directly_on_canvas_at_click_point() {
     assert!(dx >= gx0 && dx + dw <= gx0 + gw);
     assert!(dy >= gy0 && dy + dh <= gy0 + gh);
     assert!((dx - click_x).abs() < 12.0 && (dy - click_y).abs() < 12.0);
+}
+
+#[test]
+fn first_annotation_commit_snaps_canvas_without_spring_redraw_and_keeps_frozen_backdrop() {
+    let mut state = EditorSnapshot::new(1000, 600, Revision::new(1));
+    state.capture_id = CaptureId::new(7);
+    state.display_extent = (1000, 600);
+    state.selecting = true;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![180; 1000 * 600 * 4]);
+    state.set_crop_for_preview(RectPx::new(200, 120, 400, 240));
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (1000.0, 600.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    let full_rect = rt.presented("editor-pixel-grid").unwrap().0;
+    assert_eq!(full_rect, [0.0, 0.0, 1000.0, 600.0]);
+    assert!(rt.presented("editor-frozen-backdrop").is_none());
+
+    // Select Rectangle tool and draw the first stroke inside the crop.
+    let (tx, ty) = rt.find("editor-tool-rectangle").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    rt.pointer_down(250.0, 160.0);
+    rt.pointer_move(420.0, 280.0);
+    rt.pointer_up(420.0, 280.0);
+    rt.frame(0.016);
+    assert_eq!(rt.state.pending_live_marks_len(), 1);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::CommitSelection {
+            rect: RectPx::new(200, 120, 400, 240),
+            next: PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Rectangle,
+                rect: RectPx::new(50, 40, 170, 120),
+            },
+        }]
+    );
+
+    // Worker returns the cropped composite with the first annotation rasterized.
+    let mut committed = EditorSnapshot::new(400, 240, Revision::new(3));
+    committed.capture_id = CaptureId::new(7);
+    committed.display_extent = (1000, 600);
+    committed.crop_origin = (200, 120);
+    committed.selecting = false;
+    committed.set_screenshot_available(true);
+    committed.set_preview_pixels(vec![190; 400 * 240 * 4]);
+    rt.update(|s, tx| s.apply_worker_snapshot(committed, tx));
+
+    // On the very first frame after commit, the canvas must snap immediately to the exact crop
+    // rect (no spring zoom/shrink redraw from full screen), while keeping the frozen backdrop
+    // across the full screen so the region outside the crop never flashes to the live desktop.
+    rt.frame(0.016);
+    let [gx, gy, gw, gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    assert!(
+        (gx - 200.0).abs() < 0.5
+            && (gy - 120.0).abs() < 0.5
+            && (gw - 400.0).abs() < 0.5
+            && (gh - 240.0).abs() < 0.5,
+        "expected immediate snap to crop rect [200, 120, 400, 240], got [{gx}, {gy}, {gw}, {gh}]"
+    );
+    let backdrop_rect = rt.presented("editor-frozen-backdrop").unwrap().0;
+    assert_eq!(backdrop_rect, full_rect);
+    assert_eq!(rt.state.pending_live_marks_len(), 0);
+    assert_eq!(rt.state.tool(), EditorTool::Rectangle);
+
+    // Starting a new capture must drop the previous capture's frozen backdrop.
+    let mut next_capture = EditorSnapshot::new(1000, 600, Revision::new(4));
+    next_capture.capture_id = CaptureId::new(8);
+    next_capture.display_extent = (1000, 600);
+    next_capture.selecting = true;
+    next_capture.set_screenshot_available(true);
+    next_capture.set_preview_pixels(vec![120; 1000 * 600 * 4]);
+    rt.update(|s, tx| s.apply_worker_snapshot(next_capture, tx));
+    rt.frame(0.016);
+    assert!(rt.presented("editor-frozen-backdrop").is_none());
+}
+
+#[test]
+fn unsaved_editor_cancel_opens_self_drawn_discard_dialog_and_handles_cancel_or_confirm() {
+    let mut state = EditorSnapshot::new(400, 240, Revision::new(3));
+    state.capture_id = CaptureId::new(9);
+    state.display_extent = (1000, 600);
+    state.crop_origin = (200, 120);
+    state.unsaved = true;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![200; 400 * 240 * 4]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (1000.0, 600.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("editor-discard-dialog").is_none());
+
+    // Clicking Cancel when unsaved opens the self-drawn modal instead of closing immediately.
+    let (cx, cy) = rt.find("editor-cancel").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.discard_prompt(), Some(DiscardPrompt::CloseEditor));
+    assert!(rt.find("editor-discard-dialog").is_some());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Clicking "继续编辑" dismisses the modal without discarding.
+    let (kx, ky) = rt.find("editor-discard-cancel").unwrap();
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(0.016);
+    assert_eq!(rt.state.discard_prompt(), None);
+    assert!(rt.find("editor-discard-dialog").is_none());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Reopen and click "放弃编辑" -> emits ConfirmDiscard { exit: false }.
+    let (cx, cy) = rt.find("editor-cancel").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    let (dx, dy) = rt.find("editor-discard-confirm").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.discard_prompt(), None);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ConfirmDiscard { exit: false }]
+    );
+}
+
+#[test]
+fn existing_png_save_opens_self_drawn_replace_modal_and_handles_cancel_or_confirm() {
+    let existing = std::env::temp_dir().join(format!(
+        "floatbean-editor-replace-{}.png",
+        std::process::id()
+    ));
+    std::fs::write(&existing, b"existing").unwrap();
+
+    let mut state = EditorSnapshot::new(400, 240, Revision::new(3));
+    state.capture_id = CaptureId::new(10);
+    state.display_extent = (1000, 600);
+    state.crop_origin = (200, 120);
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![200; 400 * 240 * 4]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (1000.0, 600.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Selecting an existing path opens the self-drawn replace confirmation dialog.
+    rt.update(|s, _| s.queue_save_path(existing.clone(), None));
+    rt.frame(0.016);
+    assert_eq!(rt.state.replace_prompt_path(), Some(existing.as_path()));
+    assert!(rt.find("editor-replace-dialog").is_some());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Clicking "保留原文件" dismisses the modal without overwriting.
+    let (cx, cy) = rt.find("editor-replace-cancel").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert!(rt.state.replace_prompt_path().is_none());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Triggering again and clicking "替换文件" emits SaveTo with replace = true.
+    rt.update(|s, _| s.queue_save_path(existing.clone(), None));
+    rt.frame(0.016);
+    let (ax, ay) = rt.find("editor-replace-confirm").unwrap();
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.016);
+    assert!(rt.state.replace_prompt_path().is_none());
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::SaveTo {
+            path: existing.clone(),
+            replace: true,
+        }]
+    );
+
+    let _ = std::fs::remove_file(existing);
 }

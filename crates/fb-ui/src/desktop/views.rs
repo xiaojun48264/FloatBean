@@ -270,11 +270,16 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
     cx: &mut Cx<DesktopAppState<H>>,
 ) -> El {
-    if state.preferences.open && !state.locked && state.capture_failure.is_none() {
+    if state.preferences.open
+        && !state.locked
+        && state.capture_failure.is_none()
+        && state.confirm.is_none()
+    {
         cx.set_titlebar(rune::Titlebar::new(48.).controls(false));
         return crate::preferences::view(state);
     }
-    let light_shell = !state.locked && (state.panel.open || state.capture_failure.is_some());
+    let light_shell = !state.locked
+        && (state.panel.open || state.capture_failure.is_some() || state.confirm.is_some());
     let (bar_fill, bar_ink, bar_border) = if light_shell {
         (
             crate::theme::card_surface_subtle(),
@@ -321,6 +326,128 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
 }
 
 fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
+    if !state.locked
+        && let Some(confirm) = &state.confirm
+    {
+        use crate::theme;
+        use rune::{Color, el, row};
+        let (title, body, cancel_label, accept_label) = match confirm {
+            DesktopConfirm::ExitStickers { count } => (
+                "确定退出并清除贴图？",
+                format!("退出将关闭 {count} 张贴图，且不会在下次启动时恢复。"),
+                "取消",
+                "退出并清除",
+            ),
+            DesktopConfirm::ReplaceStickerPng { path, .. } => (
+                "确认替换已有 PNG？",
+                format!(
+                    "文件已存在：{}\n选择“保留原文件”可再次另存。",
+                    path.display()
+                ),
+                "保留原文件",
+                "替换文件",
+            ),
+        };
+        let button = |key: &'static str, title: &'static str, width: f32, danger: bool| {
+            el().key(key)
+                .role("button")
+                .label(title)
+                .size(width, 36.)
+                .radius(9.)
+                .center()
+                .hit()
+                .fill(if danger {
+                    theme::status_error()
+                } else {
+                    Color::BLACK.alpha(0.05)
+                })
+                .hover_fill(if danger {
+                    theme::status_error().alpha(0.88)
+                } else {
+                    Color::BLACK.alpha(0.09)
+                })
+                .child(theme::label(
+                    title,
+                    13.,
+                    if danger { 600. } else { 500. },
+                    if danger {
+                        Color::WHITE
+                    } else {
+                        theme::card_ink_primary()
+                    },
+                ))
+        };
+        return col()
+            .key("desktop-confirm-view")
+            .w_full()
+            .h_full()
+            .padding(20.)
+            .center()
+            .fill(theme::card_surface_subtle())
+            .child(
+                col()
+                    .key("desktop-confirm-dialog")
+                    .role("dialog")
+                    .label(title)
+                    .w_full()
+                    .radius(16.)
+                    .padding(20.)
+                    .gap(16.)
+                    .fill(theme::card_surface())
+                    .border(1., theme::card_border())
+                    .shadow(10., 28., Color::BLACK.alpha(0.10))
+                    .child(
+                        row()
+                            .gap(14.)
+                            .child(
+                                el().size(40., 40.)
+                                    .radius(12.)
+                                    .fill(theme::status_error_bg())
+                                    .center()
+                                    .child(theme::stroke_icon(
+                                        theme::ICON_WARN,
+                                        theme::status_error(),
+                                        20.,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .grow(1.)
+                                    .gap(6.)
+                                    .child(
+                                        theme::label(title, 15., 650., theme::card_ink_primary())
+                                            .key("desktop-confirm-title"),
+                                    )
+                                    .child(
+                                        text(body)
+                                            .font(rune::TextStyle::new(13., 450.))
+                                            .color(theme::card_ink_muted())
+                                            .wrap()
+                                            .w_full()
+                                            .key("desktop-confirm-body"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .child(el().grow(1.))
+                            .child(button("confirm-cancel", cancel_label, 96., false).on_press(
+                                |s: &mut DesktopAppState<H>, _: &mut Tx| {
+                                    s.dismiss_confirm();
+                                },
+                            ))
+                            .child(el().w(10.))
+                            .child(button("confirm-accept", accept_label, 108., true).on_press(
+                                |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                                    s.accept_confirm(tx);
+                                    tx.request_poll();
+                                },
+                            )),
+                    ),
+            );
+    }
+
     if !state.locked
         && let Some(failure) = &state.capture_failure
     {
@@ -563,6 +690,10 @@ pub(super) fn desktop_poll<H: DesktopCommandHandler>(
         }
     }
     let changed = state.drain_commands();
+    if state.take_quit_requested() {
+        tx.quit();
+        return true;
+    }
     state.tick_islands(std::time::Instant::now(), tx);
     changed
 }
@@ -574,6 +705,10 @@ pub(crate) fn desktop_on_key<H: DesktopCommandHandler>(
 ) -> bool {
     if event.key != Key::Escape {
         return false;
+    }
+    if state.confirm.is_some() {
+        state.dismiss_confirm();
+        return true;
     }
     if state.capture_failure.take().is_some() {
         if !state.preferences.open && !state.panel.open {

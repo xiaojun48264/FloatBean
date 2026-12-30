@@ -420,15 +420,25 @@ fn sticker_copy_keeps_only_the_masked_composite_and_rejects_revoked_saves() {
             .as_nanos()
     ));
     assert_eq!(
-        copy.export(Some(path.clone()), Arc::new(AtomicBool::new(false))),
+        copy.export(Some(path.clone()), false, Arc::new(AtomicBool::new(false))),
         "已取消保存贴图"
     );
     assert!(!path.exists());
     assert_eq!(
-        copy.export(Some(path.clone()), Arc::new(AtomicBool::new(true))),
+        copy.export(Some(path.clone()), false, Arc::new(AtomicBool::new(true))),
         "贴图已保存"
     );
     assert!(std::fs::read(&path).unwrap() == expected);
+    // Saving over an existing file without explicit replacement confirmation cancels safely.
+    assert_eq!(
+        copy.export(Some(path.clone()), false, Arc::new(AtomicBool::new(true))),
+        "已取消保存贴图"
+    );
+    // Explicit replacement confirmation overwrites cleanly.
+    assert_eq!(
+        copy.export(Some(path.clone()), true, Arc::new(AtomicBool::new(true))),
+        "贴图已保存"
+    );
     std::fs::remove_file(path).unwrap();
 }
 

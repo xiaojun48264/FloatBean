@@ -634,6 +634,221 @@ fn build_translation_subbar(state: &EditorSnapshot, width_cap: f32) -> (El, f32)
     (bar, bar_w)
 }
 
+fn build_discard_dialog(prompt: DiscardPrompt, viewport: (f32, f32)) -> El {
+    let (vw, vh) = viewport;
+    let (exit, title, body, confirm_label) = match prompt {
+        DiscardPrompt::CloseEditor => (
+            false,
+            "放弃本次编辑？",
+            "未保存的标注与修改将丢失。".to_owned(),
+            "放弃编辑",
+        ),
+        DiscardPrompt::ExitApp { stickers: 0 } => (
+            true,
+            "退出浮豆？",
+            "退出会清除当前截图和未保存的修改。".to_owned(),
+            "确认退出",
+        ),
+        DiscardPrompt::ExitApp { stickers } => (
+            true,
+            "退出浮豆？",
+            format!(
+                "退出会清除当前截图、未保存的修改以及 {stickers} 张贴图，且不会在下次启动时恢复。"
+            ),
+            "确认退出",
+        ),
+    };
+    let card_w = 340.0_f32.min((vw - 32.0).max(260.0));
+    let dialog = col()
+        .key("editor-discard-dialog")
+        .role("dialog")
+        .label(title)
+        .w(card_w)
+        .radius(14.0)
+        .padding(18.0)
+        .gap(16.0)
+        .fill(theme::hud_notice_bg().alpha(0.97))
+        .border(1.0, Color::WHITE.alpha(0.16))
+        .shadow(14.0, 36.0, Color::BLACK.alpha(0.58))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(10.0)
+                        .fill(theme::hud_danger().alpha(0.14))
+                        .border(1.0, theme::hud_danger().alpha(0.32))
+                        .center()
+                        .child(theme::stroke_icon(
+                            theme::ICON_WARN,
+                            theme::hud_danger(),
+                            18.0,
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(5.0)
+                        .child(theme::label(title, 14.5, 650., theme::hud_ink_primary()))
+                        .child(
+                            text(body)
+                                .font(TextStyle::new(12.5, 450.))
+                                .color(theme::hud_ink_secondary())
+                                .wrap()
+                                .w_full(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(el().grow(1.0))
+                .child(
+                    bar_button(
+                        "editor-discard-cancel",
+                        "继续编辑",
+                        "继续编辑（Esc）",
+                        84.0,
+                        32.0,
+                        None,
+                        PillStyle::Elevated,
+                    )
+                    .on_press(|s: &mut EditorOverlayState, _: &mut Tx| {
+                        s.discard_prompt = None;
+                    }),
+                )
+                .child(
+                    bar_button(
+                        "editor-discard-confirm",
+                        confirm_label,
+                        confirm_label,
+                        84.0,
+                        32.0,
+                        None,
+                        PillStyle::Danger,
+                    )
+                    .on_press(move |s: &mut EditorOverlayState, _: &mut Tx| {
+                        s.discard_prompt = None;
+                        s.queue(EditorCommand::ConfirmDiscard { exit });
+                    }),
+                ),
+        );
+    el().key("editor-discard-backdrop")
+        .absolute(0.0, 0.0)
+        .size(vw, vh)
+        .fill(Color::BLACK.alpha(0.42))
+        .center()
+        .hit()
+        .child(dialog)
+}
+
+fn build_replace_dialog(
+    path: &std::path::Path,
+    commit_crop: Option<RectPx>,
+    viewport: (f32, f32),
+) -> El {
+    let (vw, vh) = viewport;
+    let body = format!(
+        "文件已存在：{}\n选择“保留原文件”可再次另存。",
+        path.display()
+    );
+    let path_for_confirm = path.to_path_buf();
+    let card_w = 380.0_f32.min((vw - 32.0).max(280.0));
+    let dialog = col()
+        .key("editor-replace-dialog")
+        .role("dialog")
+        .label("确认替换已有 PNG")
+        .w(card_w)
+        .radius(14.0)
+        .padding(18.0)
+        .gap(16.0)
+        .fill(theme::hud_notice_bg().alpha(0.97))
+        .border(1.0, Color::WHITE.alpha(0.16))
+        .shadow(14.0, 36.0, Color::BLACK.alpha(0.58))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(10.0)
+                        .fill(theme::hud_metric_disk().alpha(0.15))
+                        .border(1.0, theme::hud_metric_disk().alpha(0.35))
+                        .center()
+                        .child(theme::stroke_icon(
+                            theme::ICON_WARN,
+                            theme::hud_metric_disk(),
+                            18.0,
+                        )),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(5.0)
+                        .child(theme::label(
+                            "确认替换已有 PNG？",
+                            14.5,
+                            650.,
+                            theme::hud_ink_primary(),
+                        ))
+                        .child(
+                            text(body)
+                                .font(TextStyle::new(12.5, 450.))
+                                .color(theme::hud_ink_secondary())
+                                .wrap()
+                                .w_full(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(el().grow(1.0))
+                .child(
+                    bar_button(
+                        "editor-replace-cancel",
+                        "保留原文件",
+                        "保留原文件（Esc）",
+                        94.0,
+                        32.0,
+                        None,
+                        PillStyle::Elevated,
+                    )
+                    .on_press(|s: &mut EditorOverlayState, _: &mut Tx| {
+                        s.replace_prompt = None;
+                        s.set_status("已取消保存，图片仍在");
+                    }),
+                )
+                .child(
+                    bar_button(
+                        "editor-replace-confirm",
+                        "替换文件",
+                        "替换已有文件",
+                        84.0,
+                        32.0,
+                        None,
+                        PillStyle::Danger,
+                    )
+                    .on_press(move |s: &mut EditorOverlayState, _: &mut Tx| {
+                        s.replace_prompt = None;
+                        s.queue_save_confirmed(path_for_confirm.clone(), commit_crop, true);
+                    }),
+                ),
+        );
+    el().key("editor-replace-backdrop")
+        .absolute(0.0, 0.0)
+        .size(vw, vh)
+        .fill(Color::BLACK.alpha(0.42))
+        .center()
+        .hit()
+        .child(dialog)
+}
+
 /// PixPin-style fullscreen 1:1 frozen-desktop selection and in-place translation overlay view.
 pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlayState>) -> El {
     if !state.screenshot_available() && state.extent() == (0, 0) {
@@ -664,11 +879,25 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         .fill(backdrop_fill);
 
     // 1. Canvas image & interactive hit layer
-    let mut canvas_layer = el()
-        .key("editor-canvas")
-        .w_full()
-        .h_full()
-        .child(preview_grid(state, layout));
+    let mut canvas_layer = el().key("editor-canvas").w_full().h_full();
+    if !state.selecting
+        && state.display_extent.0 > 0
+        && let Some(((bw, bh), backdrop)) = state.frozen_backdrop()
+    {
+        let (dw, dh) = state.display_extent;
+        let scale = (vw / dw.max(1) as f32).min(vh / dh.max(1) as f32);
+        let back_w = bw as f32 * scale;
+        let back_h = bh as f32 * scale;
+        let back_x = ((vw - back_w) * 0.5).max(0.0);
+        let back_y = ((vh - back_h) * 0.5).max(0.0);
+        canvas_layer = canvas_layer.child(
+            el().key("editor-frozen-backdrop")
+                .absolute(back_x, back_y)
+                .size(back_w, back_h)
+                .pixels(backdrop),
+        );
+    }
+    canvas_layer = canvas_layer.child(preview_grid(state, layout));
 
     // 2. Dark scrim outside selection / crop
     canvas_layer = add_scrim(
@@ -742,6 +971,11 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
                 ))
                 .child(el().w(6.)),
         );
+        if let Some(prompt) = state.discard_prompt {
+            root = root.child(build_discard_dialog(prompt, (vw, vh)));
+        } else if let Some((path, crop)) = &state.replace_prompt {
+            root = root.child(build_replace_dialog(path, *crop, (vw, vh)));
+        }
         return root;
     }
 
@@ -946,6 +1180,12 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         );
     } else {
         root = root.child(el().key("editor-stale").absolute(0.0, 0.0).size(1., 1.));
+    }
+
+    if let Some(prompt) = state.discard_prompt {
+        root = root.child(build_discard_dialog(prompt, (vw, vh)));
+    } else if let Some((path, crop)) = &state.replace_prompt {
+        root = root.child(build_replace_dialog(path, *crop, (vw, vh)));
     }
 
     root

@@ -35,8 +35,8 @@ impl DesktopCommandHandler for FakeHandler {
     fn take_selection_fallback(&mut self) -> Option<&'static str> {
         self.fallback.take()
     }
-    fn confirm_discard(&self, _: bool, _: bool) -> bool {
-        !self.return_to_editing
+    fn has_unsaved_editor(&self) -> bool {
+        self.return_to_editing
     }
     fn dispatch(&mut self, action: ShellAction) -> String {
         self.actions.push(action);
@@ -191,7 +191,7 @@ fn desktop_bridge_waits_for_presentation_and_keeps_a_committed_copy_across_captu
         fn rgba(&self) -> &[u8] {
             &[1, 2, 3, 255]
         }
-        fn export(&self, _: Option<std::path::PathBuf>, _: Arc<AtomicBool>) -> String {
+        fn export(&self, _: Option<std::path::PathBuf>, _: bool, _: Arc<AtomicBool>) -> String {
             unreachable!()
         }
     }
@@ -210,17 +210,17 @@ fn desktop_bridge_waits_for_presentation_and_keeps_a_committed_copy_across_captu
     wake.recv_timeout(Duration::from_secs(2)).unwrap();
     state.drain_commands();
     assert!(!join.is_finished());
-    assert!(state.stickers.export(1, None).is_none());
+    assert!(state.stickers.export(1, None, false).is_none());
     bridge.sticker_event(Event::Presented(1, true));
     state.drain_commands();
     assert_eq!(join.join().unwrap(), Some(1));
-    assert!(state.stickers.export(1, None).is_some());
+    assert!(state.stickers.export(1, None, false).is_some());
     state.session_changed(false);
     state.session_changed(true);
     state.stickers.resume_after_capture();
-    assert!(state.stickers.export(1, None).is_none());
+    assert!(state.stickers.export(1, None, false).is_none());
     state.stickers.restore();
-    assert!(state.stickers.export(1, None).is_some());
+    assert!(state.stickers.export(1, None, false).is_some());
     bridge.sticker_event(Event::Close(1));
     state.drain_commands();
     assert_eq!(state.stickers.count(), 0);
@@ -288,10 +288,23 @@ fn declining_discard_preserves_the_editor_and_does_not_send_cancel() {
     state.close_editor();
     assert!(state.editor_visible());
     assert_eq!(
+        state.editor_snapshot().unwrap().discard_prompt(),
+        Some(crate::DiscardPrompt::CloseEditor)
+    );
+    assert_eq!(
         state.editor_snapshot().unwrap().preview_pixels(),
         &[1, 2, 3, 255]
     );
     assert!(state.handler.editor_commands.is_empty());
+
+    // Confirming via the self-drawn dialog closes the editor and dispatches Cancel.
+    state
+        .editor_snapshot()
+        .unwrap()
+        .queue_command(EditorCommand::ConfirmDiscard { exit: false });
+    state.drain_commands();
+    assert!(!state.editor_visible());
+    assert_eq!(state.handler.editor_commands, [EditorCommand::Cancel]);
 }
 
 #[test]
@@ -609,4 +622,142 @@ fn capture_surface_bridge_round_trips_worker_request_on_ui_thread() {
     worker
         .join()
         .expect("capture worker should receive acknowledgement");
+}
+
+#[test]
+fn sticker_exit_and_replace_use_self_drawn_desktop_confirm_dialogs() {
+    type ExportLog = Arc<std::sync::Mutex<Vec<(Option<std::path::PathBuf>, bool)>>>;
+    struct ExportImage {
+        exported: ExportLog,
+    }
+    impl StickerSource for ExportImage {
+        fn extent(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn rgba(&self) -> &[u8] {
+            &[1, 2, 3, 255]
+        }
+        fn export(
+            &self,
+            path: Option<std::path::PathBuf>,
+            allow_replace: bool,
+            _: Arc<AtomicBool>,
+        ) -> String {
+            self.exported.lock().unwrap().push((path, allow_replace));
+            "贴图已保存".into()
+        }
+    }
+
+    #[derive(Default)]
+    struct ExportHandler {
+        locked: bool,
+        exports: Vec<StickerExport>,
+    }
+    impl DesktopCommandHandler for ExportHandler {
+        fn session_locked(&mut self) {
+            self.locked = true;
+        }
+        fn export_sticker(&mut self, export: StickerExport) -> bool {
+            self.exports.push(export);
+            true
+        }
+        fn dispatch(&mut self, _: ShellAction) -> String {
+            String::new()
+        }
+        fn poll(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    let exported = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bridge = DesktopSurfaceBridge::new();
+    let mut state = DesktopAppState::new(ExportHandler::default());
+    state.attach_surface_bridge(bridge.clone());
+    state.stickers = Board::new(vec![rune::OverlayHandle::pending().1]);
+    state.hide();
+
+    // Open and present one sticker.
+    let (reply, rx) = mpsc::sync_channel(1);
+    bridge.sticker_event(Event::Open(crate::sticker::Request {
+        image: Arc::new(ExportImage {
+            exported: Arc::clone(&exported),
+        }),
+        valid: Arc::new(AtomicBool::new(true)),
+        reply,
+    }));
+    bridge.sticker_event(Event::Presented(1, true));
+    state.drain_commands();
+    assert_eq!(rx.try_recv().unwrap(), 1);
+    assert_eq!(state.stickers.count(), 1);
+
+    // 1. Exiting with an active sticker opens the self-drawn confirmation card instead of quitting.
+    let mut tx = Tx::default();
+    state.request_exit(&mut tx);
+    assert!(state.is_visible());
+    assert_eq!(
+        state.confirm,
+        Some(DesktopConfirm::ExitStickers { count: 1 })
+    );
+    assert!(!state.handler.locked);
+
+    // Render and click "取消" inside the self-drawn desktop confirmation card.
+    let mut rt = rune::Runtime::new(
+        state,
+        desktop_view::<ExportHandler>,
+        (520.0, 420.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("desktop-confirm-dialog").is_some());
+    let (cx, cy) = rt.find("confirm-cancel").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert!(rt.state.confirm.is_none());
+    assert!(!rt.state.is_visible());
+    assert!(!rt.state.handler.locked);
+
+    // 2. Saving a sticker over an existing PNG opens the self-drawn replace card.
+    let existing = std::env::temp_dir().join(format!(
+        "floatbean-sticker-replace-{}.png",
+        std::process::id()
+    ));
+    std::fs::write(&existing, b"old").unwrap();
+    bridge.sticker_event(Event::Export(1, Some(existing.clone())));
+    rt.update(|s, _| {
+        s.drain_commands();
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.confirm,
+        Some(DesktopConfirm::ReplaceStickerPng {
+            id: 1,
+            path: existing.clone(),
+        })
+    );
+    assert!(rt.state.handler.exports.is_empty());
+
+    // Clicking "替换文件" submits the export with allow_replace = true.
+    let (ax, ay) = rt.find("confirm-accept").unwrap();
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.016);
+    assert!(rt.state.confirm.is_none());
+    assert_eq!(rt.state.handler.exports.len(), 1);
+    rt.state.handler.exports.pop().unwrap().execute();
+    assert_eq!(
+        *exported.lock().unwrap(),
+        vec![(Some(existing.clone()), true)]
+    );
+    let _ = std::fs::remove_file(existing);
+
+    // 3. Requesting exit again and clicking "退出并清除" locks stickers & session.
+    rt.update(|s, tx| s.request_exit(tx));
+    rt.frame(0.016);
+    let (ax, ay) = rt.find("confirm-accept").unwrap();
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.016);
+    assert!(rt.state.confirm.is_none());
+    assert!(rt.state.handler.locked);
 }

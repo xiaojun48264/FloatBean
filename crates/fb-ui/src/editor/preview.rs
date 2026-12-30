@@ -524,7 +524,12 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
         .cursor(cursor)
         .hit()
         .on_pointer_move_local(move |s: &mut EditorOverlayState, ev, _: &mut Tx| {
-            if !s.selecting || !s.screenshot_available() || ev.w <= 0.0 || ev.h <= 0.0 {
+            if s.has_modal()
+                || !s.selecting
+                || !s.screenshot_available()
+                || ev.w <= 0.0
+                || ev.h <= 0.0
+            {
                 return;
             }
             let px = ((ev.x / ev.w) * width as f32)
@@ -540,6 +545,15 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             if !s.screenshot_available() {
                 return;
             }
+            if s.discard_prompt.is_some() {
+                s.discard_prompt = None;
+                return;
+            }
+            if s.replace_prompt.is_some() {
+                s.replace_prompt = None;
+                s.set_status("已取消保存，图片仍在");
+                return;
+            }
             if s.draft_rect.is_some() {
                 s.finish_text(false);
                 return;
@@ -553,14 +567,14 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     s.set_tool(EditorTool::Select);
                     s.set_status("已取消选区，单击截全屏或重新拖拽框选");
                 } else {
-                    s.queue(EditorCommand::Cancel);
+                    s.request_cancel();
                 }
             } else {
-                s.queue(EditorCommand::Cancel);
+                s.request_cancel();
             }
         })
         .on_double_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
-            if !s.screenshot_available() || s.draft_rect.is_some() {
+            if !s.screenshot_available() || s.has_modal() || s.draft_rect.is_some() {
                 return;
             }
             if s.selecting {
@@ -577,7 +591,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             }
         })
         .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
-            if !s.screenshot_available() || s.draft_rect.is_some() {
+            if !s.screenshot_available() || s.has_modal() || s.draft_rect.is_some() {
                 return;
             }
             if drag.cancelled() {

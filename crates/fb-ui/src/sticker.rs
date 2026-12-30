@@ -14,17 +14,18 @@ pub const STICKER_LIMIT: usize = 5;
 pub trait StickerSource: Send + Sync {
     fn extent(&self) -> (u32, u32);
     fn rgba(&self) -> &[u8];
-    fn export(&self, path: Option<PathBuf>, valid: Arc<AtomicBool>) -> String;
+    fn export(&self, path: Option<PathBuf>, allow_replace: bool, valid: Arc<AtomicBool>) -> String;
 }
 
 pub struct StickerExport {
     image: Arc<dyn StickerSource>,
     path: Option<PathBuf>,
+    allow_replace: bool,
     valid: Arc<AtomicBool>,
 }
 impl StickerExport {
     pub fn execute(self) -> String {
-        self.image.export(self.path, self.valid)
+        self.image.export(self.path, self.allow_replace, self.valid)
     }
 }
 
@@ -343,11 +344,17 @@ impl Board {
             slot.handle.resize(size)
         }
     }
-    pub fn export(&mut self, id: u64, path: Option<PathBuf>) -> Option<StickerExport> {
+    pub fn export(
+        &mut self,
+        id: u64,
+        path: Option<PathBuf>,
+        allow_replace: bool,
+    ) -> Option<StickerExport> {
         let copy = self.slot(id)?.copy.as_ref()?;
         (copy.visible && copy.pending.is_none()).then(|| StickerExport {
             image: copy.image.clone(),
             path,
+            allow_replace,
             valid: copy.valid.clone(),
         })
     }
@@ -429,7 +436,7 @@ mod tests {
         fn rgba(&self) -> &[u8] {
             &[0, 0, 0, 255, 1, 2, 3, 255]
         }
-        fn export(&self, _: Option<PathBuf>, _: Arc<AtomicBool>) -> String {
+        fn export(&self, _: Option<PathBuf>, _: bool, _: Arc<AtomicBool>) -> String {
             unreachable!()
         }
     }
@@ -488,12 +495,12 @@ mod tests {
         board.open(req, &bridge, 100);
         board.presented(2, true);
         let id = rx.try_recv().unwrap();
-        let export = board.export(id, None).unwrap();
+        let export = board.export(id, None, false).unwrap();
         board.lock();
         assert!(!export.valid.load(Ordering::Acquire));
-        assert!(board.export(id, None).is_none());
+        assert!(board.export(id, None, false).is_none());
         board.restore();
-        assert!(board.export(id, None).is_some());
+        assert!(board.export(id, None, false).is_some());
         assert!(!export.valid.load(Ordering::Acquire));
     }
 

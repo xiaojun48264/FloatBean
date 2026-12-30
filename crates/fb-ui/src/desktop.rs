@@ -52,6 +52,12 @@ pub struct CaptureFailure {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DesktopConfirm {
+    ExitStickers { count: usize },
+    ReplaceStickerPng { id: u64, path: std::path::PathBuf },
+}
+
 /// Commands emitted by the desktop shell are handled by the product runtime.
 pub trait DesktopCommandHandler: 'static {
     /// Tray and single-instance identities must agree. A separate host (such
@@ -107,14 +113,11 @@ pub trait DesktopCommandHandler: 'static {
         true
     }
     fn session_locked(&mut self) {}
-    fn confirm_sticker_exit(&self, _count: usize) -> bool {
-        true
-    }
     fn export_sticker(&mut self, _: StickerExport) -> bool {
         false
     }
-    fn confirm_discard(&self, _exit: bool, _draft: bool) -> bool {
-        true
+    fn has_unsaved_editor(&self) -> bool {
+        false
     }
     fn dispatch(&mut self, action: ShellAction) -> String;
     /// Dispatch plus an explicit commit bit.  UI mutations must happen only after the
@@ -190,11 +193,14 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     pending: std::collections::VecDeque<ShellAction>,
     capture_failure: Option<CaptureFailure>,
     failure_revealed_shell: bool,
+    pub(crate) confirm: Option<DesktopConfirm>,
+    confirm_revealed_shell: bool,
     status: String,
     ticks: u64,
     shell: ShellState,
     editor: Option<RuneEditorSurface>,
     visible: bool,
+    quit_requested: bool,
     command_wake: Option<DesktopWake>,
     show_callback: Option<DesktopWake>,
     hide_callback: Option<DesktopWake>,
@@ -221,11 +227,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             pending: std::collections::VecDeque::new(),
             capture_failure: None,
             failure_revealed_shell: false,
+            confirm: None,
+            confirm_revealed_shell: false,
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
             ticks: 0,
             shell: ShellState::default(),
             editor: None,
             visible: true,
+            quit_requested: false,
             command_wake: None,
             show_callback: None,
             hide_callback: None,
@@ -469,6 +478,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
             self.status.clear();
             self.capture_failure = None;
+            self.confirm = None;
+            self.confirm_revealed_shell = false;
             self.selection_pending = false;
             self.panel.clear();
             self.panel.unpin();
@@ -509,7 +520,15 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 Event::Close(id) => self.stickers.close(id),
                 Event::Resize(id, size) => self.stickers.resize(id, size),
                 Event::Export(id, path) => {
-                    if let Some(export) = self.stickers.export(id, path)
+                    if let Some(path) = path {
+                        if path.try_exists().unwrap_or(false) {
+                            self.open_confirm(DesktopConfirm::ReplaceStickerPng { id, path });
+                        } else if let Some(export) = self.stickers.export(id, Some(path), false)
+                            && !self.handler.export_sticker(export)
+                        {
+                            self.apply_status("贴图输出繁忙，请重试".into());
+                        }
+                    } else if let Some(export) = self.stickers.export(id, None, false)
                         && !self.handler.export_sticker(export)
                     {
                         self.apply_status("贴图输出繁忙，请重试".into());
@@ -533,16 +552,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         changed
     }
 
-    /// Close only the editor surface. The desktop shell remains available, and Esc is never
-    /// forwarded to hide the whole application from this path.
-    pub fn close_editor(&mut self) {
-        if !self.handler.confirm_discard(
-            false,
-            self.editor_snapshot()
-                .is_some_and(EditorSnapshot::has_draft),
-        ) {
-            return;
-        }
+    fn editor_needs_discard_confirm(&self) -> bool {
+        self.handler.has_unsaved_editor()
+            || self
+                .editor_snapshot()
+                .is_some_and(EditorSnapshot::needs_discard_confirm)
+    }
+
+    fn close_editor_now(&mut self) {
         let dispatch = self.handler.dispatch_editor(EditorCommand::Cancel);
         if dispatch.committed {
             self.handler.overlay_focus(OverlayFocus::Return);
@@ -553,6 +570,105 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.resume_stickers_if_idle();
         }
         self.status = dispatch.status;
+    }
+
+    /// Close only the editor surface. When unsaved edits exist, open the self-drawn discard
+    /// confirmation modal inside the editor overlay instead of a native OS window.
+    pub fn close_editor(&mut self) {
+        if self.editor_needs_discard_confirm() {
+            if let Some(editor) = self.editor.as_mut()
+                && !self.locked
+            {
+                self.shell.open_editor();
+                if !editor.is_visible() {
+                    self.handler.overlay_focus(OverlayFocus::Remember);
+                    editor.show();
+                }
+                editor.prompt_discard(crate::DiscardPrompt::CloseEditor);
+            }
+            return;
+        }
+        self.close_editor_now();
+    }
+
+    fn open_confirm(&mut self, confirm: DesktopConfirm) {
+        if self.locked {
+            return;
+        }
+        if self.confirm.is_none() {
+            self.confirm_revealed_shell = !self.visible;
+        }
+        self.confirm = Some(confirm);
+        self.restore();
+    }
+
+    pub(crate) fn dismiss_confirm(&mut self) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        if matches!(confirm, DesktopConfirm::ReplaceStickerPng { .. }) {
+            self.apply_status("已取消保存贴图".into());
+        }
+        if std::mem::take(&mut self.confirm_revealed_shell)
+            && !self.preferences.open
+            && !self.panel.open
+            && self.capture_failure.is_none()
+        {
+            self.hide();
+        }
+    }
+
+    pub(crate) fn accept_confirm(&mut self, tx: &mut Tx) {
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
+        let should_hide = std::mem::take(&mut self.confirm_revealed_shell);
+        match confirm {
+            DesktopConfirm::ExitStickers { .. } => {
+                self.stickers.lock();
+                self.handler.session_locked();
+                tx.quit();
+            }
+            DesktopConfirm::ReplaceStickerPng { id, path } => {
+                if let Some(export) = self.stickers.export(id, Some(path), true)
+                    && !self.handler.export_sticker(export)
+                {
+                    self.apply_status("贴图输出繁忙，请重试".into());
+                }
+                if should_hide
+                    && !self.preferences.open
+                    && !self.panel.open
+                    && self.capture_failure.is_none()
+                {
+                    self.hide();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn request_exit(&mut self, tx: &mut Tx) {
+        let sticker_count = self.stickers.count();
+        if self.editor_visible() && self.editor_needs_discard_confirm() {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.prompt_discard(crate::DiscardPrompt::ExitApp {
+                    stickers: sticker_count,
+                });
+            }
+            return;
+        }
+        if sticker_count > 0 {
+            self.open_confirm(DesktopConfirm::ExitStickers {
+                count: sticker_count,
+            });
+            return;
+        }
+        self.stickers.lock();
+        self.handler.session_locked();
+        tx.quit();
+    }
+
+    pub(crate) fn take_quit_requested(&mut self) -> bool {
+        std::mem::take(&mut self.quit_requested)
     }
 
     pub fn show_editor(&mut self) {
@@ -697,6 +813,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             if matches!(
                 command,
                 EditorCommand::Cancel
+                    | EditorCommand::ConfirmDiscard { .. }
                     | EditorCommand::CloseLanguage
                     | EditorCommand::Select(_)
                     | EditorCommand::CommitSelection { .. }
@@ -727,6 +844,15 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 {
                     self.panel.unpin();
                 }
+            }
+            if let EditorCommand::ConfirmDiscard { exit } = command {
+                self.close_editor_now();
+                if exit {
+                    self.stickers.lock();
+                    self.handler.session_locked();
+                    self.quit_requested = true;
+                }
+                return true;
             }
             if command == EditorCommand::Cancel {
                 self.close_editor();

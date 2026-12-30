@@ -804,12 +804,21 @@ impl CaptureRuntime {
         revision: Revision,
         requested: impl AsRef<std::path::Path>,
     ) -> Result<std::path::PathBuf, fb_image::SubmitError> {
+        self.export_file_with_replace(revision, requested, false)
+    }
+
+    pub fn export_file_with_replace(
+        &mut self,
+        revision: Revision,
+        requested: impl AsRef<std::path::Path>,
+        allow_replace: bool,
+    ) -> Result<std::path::PathBuf, fb_image::SubmitError> {
         let crop = self.confirmed_output(revision)?;
         let protocol = self
             .submit
             .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
         protocol.set_current_revision(revision);
-        let saved = save_selected(protocol, &crop, requested.as_ref())?;
+        let saved = save_selected(protocol, &crop, requested.as_ref(), allow_replace)?;
         self.saved_revision = Some(revision);
         Ok(saved)
     }

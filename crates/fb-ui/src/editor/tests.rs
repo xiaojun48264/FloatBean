@@ -248,3 +248,24 @@ fn cleared_editor_snapshot_renders_transparent_empty_surface() {
     assert!(rt.find("editor-pixel-grid").is_none());
     assert!(rt.find("editor-select-hint").is_none());
 }
+
+#[test]
+fn escape_opens_and_dismisses_discard_modal_while_blocking_other_keys() {
+    let mut s = EditorSnapshot::new(200, 120, Revision::new(3));
+    s.set_screenshot_available(true);
+    s.unsaved = true;
+
+    key(&mut s, Key::Escape, false);
+    assert_eq!(s.discard_prompt(), Some(DiscardPrompt::CloseEditor));
+    assert!(s.take_commands().is_empty());
+
+    // While the discard modal is open, Enter must not copy or accidentally confirm discard.
+    key(&mut s, Key::Enter, false);
+    assert_eq!(s.discard_prompt(), Some(DiscardPrompt::CloseEditor));
+    assert!(s.take_commands().is_empty());
+
+    // Second Escape dismisses the modal and returns to editing.
+    key(&mut s, Key::Escape, false);
+    assert_eq!(s.discard_prompt(), None);
+    assert!(s.take_commands().is_empty());
+}

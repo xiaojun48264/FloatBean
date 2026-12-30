@@ -9,6 +9,7 @@
   - `rune` is isolated to `fb-ui`.
   - `fb-language` depends only on `fb-wire`; `fb-wire` has zero dependencies.
   - `floatbean` wires all workspace crates together.
+- **No Native OS Windows / Dialogs**: FloatBean MUST NOT use system native windows or dialogs (e.g., Win32 `MessageBoxW` or native prompt windows). All user-facing prompts, confirmations, and UI surfaces must be self-drawn in Rune (`fb-ui`).
 - **Verification**:
   - `cargo fmt --all -- --check`
   - `cargo check --workspace --all-targets --locked`

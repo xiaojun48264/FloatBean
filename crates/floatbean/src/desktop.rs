@@ -254,9 +254,6 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     fn monitor_action(&mut self, action: fb_ui::MonitorAction) {
         self.monitor.action(action)
     }
-    fn confirm_sticker_exit(&self, count: usize) -> bool {
-        count == 0 || cfg!(test) || fb_win::confirm_sticker_exit(count)
-    }
 
     fn export_sticker(&mut self, export: fb_ui::StickerExport) -> bool {
         self.commands.as_ref().is_some_and(|tx| {
@@ -271,8 +268,8 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         cfg!(test) || fb_win::interactive_session()
     }
 
-    fn confirm_discard(&self, exit: bool, draft: bool) -> bool {
-        !(self.unsaved || draft) || cfg!(test) || fb_win::confirm_discard(exit)
+    fn has_unsaved_editor(&self) -> bool {
+        self.unsaved
     }
 
     fn session_locked(&mut self) {
@@ -368,7 +365,10 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 committed: false,
             };
         };
-        let cancel = matches!(command, EditorCommand::Cancel);
+        let cancel = matches!(
+            command,
+            EditorCommand::Cancel | EditorCommand::ConfirmDiscard { .. }
+        );
         let dirty = matches!(
             command,
             EditorCommand::ToggleLanguage(_)
@@ -381,16 +381,23 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 | EditorCommand::SetText(_)
                 | EditorCommand::Undo
                 | EditorCommand::Redo
+                | EditorCommand::CommitSelection {
+                    next: fb_ui::PostSelectAction::ApplyAnnotation { .. }
+                        | fb_ui::PostSelectAction::ApplyDirectedArrow { .. }
+                        | fb_ui::PostSelectAction::ApplyBrushStroke { .. }
+                        | fb_ui::PostSelectAction::AddText { .. },
+                    ..
+                }
         );
         let terminal_submission = matches!(
             &command,
             EditorCommand::SubmitPng
-                | EditorCommand::SaveTo(_)
+                | EditorCommand::SaveTo { .. }
                 | EditorCommand::CopyPng
                 | EditorCommand::CreateSticker
                 | EditorCommand::CommitSelection {
                     next: fb_ui::PostSelectAction::CopyPng
-                        | fb_ui::PostSelectAction::SaveTo(_)
+                        | fb_ui::PostSelectAction::SaveTo { .. }
                         | fb_ui::PostSelectAction::CreateSticker,
                     ..
                 }

@@ -353,17 +353,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                     }
                 }),
                 "exit" => handle.update(|state, tx| {
-                    if state.handler.confirm_discard(
-                        true,
-                        state
-                            .editor_snapshot()
-                            .is_some_and(EditorSnapshot::has_draft),
-                    ) && state.handler.confirm_sticker_exit(state.stickers.count())
-                    {
-                        state.stickers.lock();
-                        state.handler.session_locked();
-                        tx.quit();
-                    }
+                    state.request_exit(tx);
                 }),
                 _ => {}
             },

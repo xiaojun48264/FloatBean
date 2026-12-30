@@ -113,11 +113,16 @@ impl fb_ui::StickerSource for StickerCopy {
     fn rgba(&self) -> &[u8] {
         self.0.rgba8()
     }
-    fn export(&self, path: Option<std::path::PathBuf>, valid: Arc<AtomicBool>) -> String {
+    fn export(
+        &self,
+        path: Option<std::path::PathBuf>,
+        allow_replace: bool,
+        valid: Arc<AtomicBool>,
+    ) -> String {
         let mut protocol = fb_image::SubmissionProtocol::new(self.0.source_revision());
         protocol.authorize_preview(valid);
         if let Some(path) = path {
-            return match save_selected(&mut protocol, &self.0, &path) {
+            return match save_selected(&mut protocol, &self.0, &path, allow_replace) {
                 Ok(_) => "贴图已保存",
                 Err(fb_image::SubmitError::Cancelled) => "已取消保存贴图",
                 Err(_) => "未保存，请换个位置",
@@ -142,10 +147,11 @@ pub(super) fn save_selected(
     protocol: &mut fb_image::SubmissionProtocol,
     image: &fb_image::MaskedCrop,
     path: &std::path::Path,
+    allow_replace: bool,
 ) -> Result<std::path::PathBuf, fb_image::SubmitError> {
     protocol.begin(image)?;
     let replace = path.try_exists()?;
-    if replace && (cfg!(test) || !fb_win::confirm_replace(path)) {
+    if replace && !allow_replace {
         return Err(fb_image::SubmitError::Cancelled);
     }
     #[cfg(windows)]
@@ -342,11 +348,13 @@ pub(super) fn handle_editor_command_with_auth(
                 fb_ui::PostSelectAction::CopyPng => {
                     handle_editor_command_with_auth(runtime, EditorCommand::CopyPng, preview_auth)
                 }
-                fb_ui::PostSelectAction::SaveTo(path) => handle_editor_command_with_auth(
-                    runtime,
-                    EditorCommand::SaveTo(path),
-                    preview_auth,
-                ),
+                fb_ui::PostSelectAction::SaveTo { path, replace } => {
+                    handle_editor_command_with_auth(
+                        runtime,
+                        EditorCommand::SaveTo { path, replace },
+                        preview_auth,
+                    )
+                }
                 fb_ui::PostSelectAction::CreateSticker => handle_editor_command_with_auth(
                     runtime,
                     EditorCommand::CreateSticker,
@@ -496,13 +504,16 @@ pub(super) fn handle_editor_command_with_auth(
             Ok(()) => "已重做".to_owned(),
             Err(error) => format!("重做失败：{error:?}"),
         },
-        EditorCommand::Cancel => {
+        EditorCommand::Cancel | EditorCommand::ConfirmDiscard { .. } => {
             runtime.capture.cancel_editor();
             "编辑器已取消".to_owned()
         }
         EditorCommand::SubmitPng => "请先选择保存位置".into(),
-        EditorCommand::SaveTo(requested) => {
-            match runtime.capture.export_file(revision, requested) {
+        EditorCommand::SaveTo { path, replace } => {
+            match runtime
+                .capture
+                .export_file_with_replace(revision, path, replace)
+            {
                 Ok(_) => "PNG 已保存".to_owned(),
                 Err(fb_image::SubmitError::Cancelled) => "已取消保存，图片仍在".into(),
                 Err(_) => "未保存，请换个位置，图片仍在".into(),
