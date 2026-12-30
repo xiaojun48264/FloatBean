@@ -23,6 +23,7 @@ fn defaults_cover_product_settings_and_validate_ranges() {
         vec![IslandMetric::Cpu, IslandMetric::Gpu]
     );
     assert_eq!(p.language, LanguagePreference::default());
+    assert!(!p.island.hide_during_capture);
     assert!(p.validate().is_ok());
 }
 
@@ -42,6 +43,7 @@ fn island_settings_and_disabled_hotkeys_survive_a_restart() {
             hover_delay_ms: 650,
             show_activity: false,
             hide_in_fullscreen: false,
+            hide_during_capture: true,
             reduced_motion: true,
             placement_mode: IslandPlacementMode::PointerDisplay,
         },

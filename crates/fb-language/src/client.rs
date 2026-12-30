@@ -1,9 +1,10 @@
 //! Nonblocking control plane for the installed language worker. The desktop's
 //! source ticket survives the mapping to a fresh pipe epoch for each child.
-use super::{Language, OcrTicket, WireFrame, read_frame, write_frame};
+use super::{Language, OcrLine, OcrTicket, WireFrame, read_frame, write_frame};
 use fb_wire::{
-    HandshakePayload, MessageType, PROTOCOL_VERSION, PayloadError, decode_translate_result_payload,
-    encode_ocr_payload, encode_translate_request_payload,
+    HandshakePayload, MessageType, PROTOCOL_VERSION, PayloadError,
+    decode_ocr_layout_result_payload, decode_translate_result_payload, encode_ocr_payload,
+    encode_translate_request_payload,
 };
 use std::{
     collections::VecDeque,
@@ -19,9 +20,15 @@ use std::{
 
 static NEXT_EPOCH: AtomicU32 = AtomicU32::new(1);
 
+enum JobKind {
+    Ocr,
+    OcrLayout,
+    Translate { target: u8, version: String },
+}
+
 pub struct Job {
     ticket: OcrTicket,
-    translation: Option<(u8, String)>,
+    kind: JobKind,
     bytes: Vec<u8>,
 }
 impl Job {
@@ -33,7 +40,19 @@ impl Job {
     ) -> Result<Self, PayloadError> {
         Ok(Self {
             ticket,
-            translation: None,
+            kind: JobKind::Ocr,
+            bytes: encode_ocr_payload(width, height, pixels)?,
+        })
+    }
+    pub fn ocr_layout(
+        ticket: OcrTicket,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<Self, PayloadError> {
+        Ok(Self {
+            ticket,
+            kind: JobKind::OcrLayout,
             bytes: encode_ocr_payload(width, height, pixels)?,
         })
     }
@@ -53,7 +72,10 @@ impl Job {
         )?;
         Ok(Self {
             ticket,
-            translation: Some((target.wire_code(), version.into())),
+            kind: JobKind::Translate {
+                target: target.wire_code(),
+                version: version.into(),
+            },
             bytes,
         })
     }
@@ -61,6 +83,7 @@ impl Job {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Recognized(String),
+    RecognizedLines(Vec<OcrLine>),
     Translated(String),
     Unavailable,
     Failed,
@@ -255,15 +278,16 @@ impl Client {
             return;
         }
         while let Some(mut job) = self.pending.pop_front() {
-            let (available, kind, secs) = match job.translation.as_ref() {
-                Some((target, _)) => (
+            let (available, kind, secs) = match &job.kind {
+                JobKind::Translate { target, .. } => (
                     caps.supports_translation_direction(*target),
                     MessageType::Translate,
                     // Both directions share the same lazily loaded model. The first
                     // translation also pays for verification and the 30s cold load.
                     if worker.model_loaded { 15 } else { 30 + 15 },
                 ),
-                None => (caps.supports_ocr, MessageType::Ocr, 10),
+                JobKind::Ocr => (caps.supports_ocr, MessageType::Ocr, 10),
+                JobKind::OcrLayout => (caps.supports_ocr, MessageType::OcrLayout, 10),
             };
             if !available {
                 self.results.push_back((job.ticket, Outcome::Unavailable));
@@ -309,7 +333,8 @@ impl Client {
             } else {
                 let outcome = match h.message_type {
                     MessageType::Error
-                        if job.translation.is_some() && frame.payload == 1u16.to_le_bytes() =>
+                        if matches!(job.kind, JobKind::Translate { .. })
+                            && frame.payload == 1u16.to_le_bytes() =>
                     {
                         // A failed integrity check affects both directions, but OCR
                         // remains available on this worker and can drain the queue.
@@ -323,9 +348,23 @@ impl Client {
                         Outcome::Unavailable
                     }
                     MessageType::Error => Outcome::Failed,
-                    MessageType::Result => match &job.translation {
-                        None => Outcome::Recognized(String::from_utf8(frame.payload).ok()?),
-                        Some((target, version)) => {
+                    MessageType::Result => match &job.kind {
+                        JobKind::Ocr => Outcome::Recognized(String::from_utf8(frame.payload).ok()?),
+                        JobKind::OcrLayout => {
+                            let lines = decode_ocr_layout_result_payload(&frame.payload)
+                                .ok()?
+                                .into_iter()
+                                .map(|line| OcrLine {
+                                    x: line.x,
+                                    y: line.y,
+                                    width: line.width,
+                                    height: line.height,
+                                    text: line.text.to_owned(),
+                                })
+                                .collect();
+                            Outcome::RecognizedLines(lines)
+                        }
+                        JobKind::Translate { target, version } => {
                             let r = decode_translate_result_payload(&frame.payload).ok()?;
                             if r.target != *target
                                 || r.input_version != t.revision

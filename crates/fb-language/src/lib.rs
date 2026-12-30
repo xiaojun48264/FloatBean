@@ -9,9 +9,9 @@ use std::io::{self, Read, Write};
 
 use fb_wire::{
     FrameError, FrameHeader, HEADER_LEN, HandshakePayload, MAX_OCR_DIMENSION, MAX_OCR_RGBA_BYTES,
-    MAX_TEXT_PAYLOAD, MessageType, PROTOCOL_VERSION, PayloadError, decode_translate_payload,
-    encode_translate_result_payload, validate_payload, validate_payload_length,
-    validate_payload_prefix,
+    MAX_TEXT_PAYLOAD, MessageType, OcrLinePayload, PROTOCOL_VERSION, PayloadError,
+    decode_translate_payload, encode_ocr_layout_result_payload, encode_translate_result_payload,
+    validate_payload, validate_payload_length, validate_payload_prefix,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,11 +425,34 @@ impl<P: OcrProcess> OcrCoordinator<P> {
 /// implementation with a packaged offline model without changing the binary protocol.
 pub mod client;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrLine {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub text: String,
+}
+
 pub trait Recognizer {
     fn available(&self) -> bool {
         true
     }
     fn recognize(&mut self, crop: &MaskedCrop) -> Result<String, OcrFailure>;
+    fn recognize_lines(&mut self, crop: &MaskedCrop) -> Result<Vec<OcrLine>, OcrFailure> {
+        let text = self.recognize(crop)?;
+        if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![OcrLine {
+                x: 0,
+                y: 0,
+                width: crop.width(),
+                height: crop.height(),
+                text,
+            }])
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -535,7 +558,10 @@ fn read_header<R: Read>(
     } else {
         matches!(
             header.message_type,
-            MessageType::Ocr | MessageType::Translate | MessageType::Cancel
+            MessageType::Ocr
+                | MessageType::OcrLayout
+                | MessageType::Translate
+                | MessageType::Cancel
         )
     };
     if !allowed {
@@ -549,7 +575,10 @@ fn read_control_payload(
     reader: &mut impl Read,
     header: &FrameHeader,
 ) -> Result<Vec<u8>, ProcessError> {
-    if header.message_type == MessageType::Ocr {
+    if matches!(
+        header.message_type,
+        MessageType::Ocr | MessageType::OcrLayout
+    ) {
         return Err(ProcessError::Protocol("unexpected_image"));
     }
     let mut payload = vec![0; header.payload_len as usize];
@@ -694,6 +723,36 @@ pub fn run_language_process_with_service<R: Read, W: Write, G: Recognizer, T: Tr
                         text.as_bytes(),
                     )?,
                     Ok(_) => write_error(&mut writer, &header, 3)?,
+                    Err(_) => write_error(&mut writer, &header, 1)?,
+                }
+            }
+            MessageType::OcrLayout => {
+                let crop = read_crop(&mut reader, header.payload_len as usize)?;
+                match recognizer.recognize_lines(&crop) {
+                    Ok(lines) => {
+                        let wire_lines: Vec<OcrLinePayload<'_>> = lines
+                            .iter()
+                            .map(|line| OcrLinePayload {
+                                x: line.x,
+                                y: line.y,
+                                width: line.width,
+                                height: line.height,
+                                text: &line.text,
+                            })
+                            .collect();
+                        match encode_ocr_layout_result_payload(&wire_lines) {
+                            Ok(payload) => write_frame(
+                                &mut writer,
+                                MessageType::Result,
+                                header.epoch,
+                                header.session,
+                                header.revision,
+                                header.job,
+                                &payload,
+                            )?,
+                            Err(_) => write_error(&mut writer, &header, 3)?,
+                        }
+                    }
                     Err(_) => write_error(&mut writer, &header, 1)?,
                 }
             }

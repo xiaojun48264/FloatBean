@@ -46,3 +46,5 @@ mod tests {
 
 mod compose;
 pub use compose::*;
+mod layout;
+pub use layout::*;

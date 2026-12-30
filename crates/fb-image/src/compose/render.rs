@@ -2,10 +2,10 @@
 
 use super::{
     DeviceKind, FrozenMetricsSnapshot, GLYPHS, MetricKind, MetricSeriesSnapshot, MetricUnit,
-    SnapshotCoverage,
+    SIZED_GLYPHS, SnapshotCoverage,
 };
 use crate::{Annotation, AnnotationKind, PixelExtent};
-use fb_core::MonoTime;
+use fb_core::{MonoTime, TextBlock};
 
 pub(super) fn draw_series(
     out: &mut [u8],
@@ -160,19 +160,520 @@ pub(super) fn unique_device_count(series: &[MetricSeriesSnapshot]) -> usize {
     devices.len()
 }
 
+pub(super) fn draw_overlay_blocks(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    blocks: &[TextBlock],
+) {
+    const PAD: i64 = 3;
+    let ext_w = i64::from(extent.width);
+    let ext_h = i64::from(extent.height);
+
+    for block in blocks {
+        let Some(raw_text) = block.translation.as_deref() else {
+            continue;
+        };
+        let text = raw_text.trim();
+        if text.is_empty() || block.rect.width == 0 || block.rect.height == 0 {
+            continue;
+        }
+
+        let px0 = (i64::from(block.rect.x) - PAD).clamp(0, ext_w);
+        let py0 = (i64::from(block.rect.y) - PAD).clamp(0, ext_h);
+        let px1 = (i64::from(block.rect.x) + i64::from(block.rect.width) + PAD).clamp(0, ext_w);
+        let py1 = (i64::from(block.rect.y) + i64::from(block.rect.height) + PAD).clamp(0, ext_h);
+        if px1 <= px0 || py1 <= py0 {
+            continue;
+        }
+
+        let box_x = px0 as i32;
+        let box_y = py0 as i32;
+        let box_w = (px1 - px0) as u32;
+        let box_h = (py1 - py0) as u32;
+        let rounded = box_w >= 12 && box_h >= 12;
+
+        fill_rounded_rect(
+            out,
+            row,
+            extent,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            rounded,
+            block.bg_rgba,
+        );
+
+        let inner_pad_x: i32 = if box_w >= 12 { 3 } else { 1 };
+        let inner_pad_y: i32 = if box_h >= 12 { 2 } else { 0 };
+        let inner_x = box_x + inner_pad_x;
+        let inner_y = box_y + inner_pad_y;
+        let inner_w = box_w.saturating_sub((inner_pad_x * 2) as u32).max(1);
+        let inner_h = box_h.saturating_sub((inner_pad_y * 2) as u32).max(1);
+
+        let (font_px, lines) = choose_overlay_layout(text, block.rect.height, inner_w, inner_h);
+        let clip = ClipRect {
+            x0: box_x,
+            y0: box_y,
+            x1: box_x + box_w as i32,
+            y1: box_y + box_h as i32,
+        };
+
+        render_overlay_lines(
+            out,
+            row,
+            extent,
+            inner_x,
+            inner_y,
+            inner_w,
+            inner_h,
+            font_px,
+            &lines,
+            block.fg_rgba,
+            clip,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+enum RasterizedLine {
+    Mask {
+        width: u32,
+        height: u32,
+        alpha: Vec<u8>,
+    },
+    Bitmap(String),
+}
+
+impl RasterizedLine {
+    fn height(&self) -> u32 {
+        match self {
+            Self::Mask { height, .. } => *height,
+            Self::Bitmap(_) => 7,
+        }
+    }
+}
+
+fn line_height_for(font_px: u32) -> u32 {
+    ((font_px as f32) * 1.25).ceil().max((font_px + 2) as f32) as u32
+}
+
+fn choose_overlay_layout(
+    text: &str,
+    block_height: u32,
+    inner_w: u32,
+    inner_h: u32,
+) -> (u32, Vec<String>) {
+    let start_px = block_height.clamp(12, 36);
+    for candidate_px in (11..=start_px).rev() {
+        let lines = wrap_overlay_text(text, inner_w, candidate_px);
+        let line_step = line_height_for(candidate_px);
+        let total_h = (lines.len() as u32).saturating_mul(line_step);
+        if total_h <= inner_h {
+            return (candidate_px, lines);
+        }
+    }
+    (12, wrap_overlay_text(text, inner_w, 12))
+}
+
+fn is_cjk_or_wide(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303f}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7af}'
+            | '\u{ff00}'..='\u{ffef}'
+    )
+}
+
+fn char_advance_px(ch: char, font_px: u32) -> f32 {
+    if ch == ' ' {
+        font_px as f32 * 0.35
+    } else if is_cjk_or_wide(ch) {
+        font_px as f32
+    } else {
+        font_px as f32 * 0.58
+    }
+}
+
+fn measure_str_px(text: &str, font_px: u32) -> f32 {
+    text.chars().map(|ch| char_advance_px(ch, font_px)).sum()
+}
+
+fn tokenize_for_wrap(paragraph: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii_word = String::new();
+
+    for ch in paragraph.chars() {
+        if ch.is_whitespace() {
+            if !ascii_word.is_empty() {
+                tokens.push(std::mem::take(&mut ascii_word));
+            }
+            if tokens.last().is_some_and(|t| t != " ") {
+                tokens.push(" ".to_owned());
+            }
+        } else if is_cjk_or_wide(ch) {
+            if !ascii_word.is_empty() {
+                tokens.push(std::mem::take(&mut ascii_word));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            ascii_word.push(ch);
+        }
+    }
+    if !ascii_word.is_empty() {
+        tokens.push(ascii_word);
+    }
+    tokens
+}
+
+fn push_long_token(
+    token: &str,
+    limit: f32,
+    font_px: u32,
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_w: &mut f32,
+) {
+    for ch in token.chars() {
+        let ch_w = char_advance_px(ch, font_px);
+        if !current.is_empty() && *current_w + ch_w > limit {
+            lines.push(std::mem::take(current));
+            *current_w = 0.0;
+        }
+        current.push(ch);
+        *current_w += ch_w;
+    }
+}
+
+fn wrap_overlay_text(text: &str, max_width: u32, font_px: u32) -> Vec<String> {
+    let limit = max_width.max(1) as f32;
+    let mut lines = Vec::new();
+
+    for raw_paragraph in text.split('\n') {
+        let paragraph = raw_paragraph.trim();
+        if paragraph.is_empty() {
+            continue;
+        }
+        let tokens = tokenize_for_wrap(paragraph);
+        let mut current = String::new();
+        let mut current_w = 0.0f32;
+
+        for token in tokens {
+            let token_w = measure_str_px(&token, font_px);
+            if current.is_empty() {
+                if token == " " {
+                    continue;
+                }
+                if token_w <= limit {
+                    current.push_str(&token);
+                    current_w = token_w;
+                } else {
+                    push_long_token(
+                        &token,
+                        limit,
+                        font_px,
+                        &mut lines,
+                        &mut current,
+                        &mut current_w,
+                    );
+                }
+                continue;
+            }
+
+            if current_w + token_w <= limit {
+                current.push_str(&token);
+                current_w += token_w;
+            } else if token == " " {
+                while current.ends_with(' ') {
+                    current.pop();
+                }
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+                current_w = 0.0;
+            } else {
+                while current.ends_with(' ') {
+                    current.pop();
+                }
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+                current_w = 0.0;
+                if token_w <= limit {
+                    current.push_str(&token);
+                    current_w = token_w;
+                } else {
+                    push_long_token(
+                        &token,
+                        limit,
+                        font_px,
+                        &mut lines,
+                        &mut current,
+                        &mut current_w,
+                    );
+                }
+            }
+        }
+        while current.ends_with(' ') {
+            current.pop();
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    rounded: bool,
+    color: [u8; 4],
+) {
+    let w = width as i32;
+    let h = height as i32;
+    for ly in 0..h {
+        let ry = ly.min(h - 1 - ly);
+        for lx in 0..w {
+            if rounded {
+                let rx = lx.min(w - 1 - lx);
+                if (rx == 0 && ry <= 1) || (rx == 1 && ry == 0) {
+                    continue;
+                }
+            }
+            blend_pixel(out, row, extent, x + lx, y + ly, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_overlay_lines(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    inner_x: i32,
+    inner_y: i32,
+    inner_w: u32,
+    inner_h: u32,
+    font_px: u32,
+    lines: &[String],
+    fg_rgba: [u8; 4],
+    clip: ClipRect,
+) {
+    let mut rasterized = Vec::with_capacity(lines.len());
+    for line in lines {
+        let rendered = SIZED_GLYPHS
+            .get()
+            .and_then(|render| render(line, inner_w, font_px))
+            .or_else(|| GLYPHS.get().and_then(|render| render(line, inner_w)));
+        match rendered {
+            Some((width, height, alpha)) if width > 0 && height > 0 => {
+                rasterized.push(RasterizedLine::Mask {
+                    width,
+                    height,
+                    alpha,
+                });
+            }
+            _ => rasterized.push(RasterizedLine::Bitmap(line.clone())),
+        }
+    }
+
+    let gap: u32 = 2;
+    let total_h: u32 = rasterized
+        .iter()
+        .map(RasterizedLine::height)
+        .sum::<u32>()
+        .saturating_add((rasterized.len().saturating_sub(1) as u32).saturating_mul(gap));
+
+    let mut cursor_y = if total_h <= inner_h {
+        inner_y + ((inner_h - total_h) / 2) as i32
+    } else {
+        inner_y
+    };
+
+    for item in rasterized {
+        let h = item.height();
+        match item {
+            RasterizedLine::Mask {
+                width,
+                height,
+                alpha,
+            } => {
+                blit_mask_clipped(
+                    out, row, extent, inner_x, cursor_y, width, height, &alpha, fg_rgba, clip,
+                );
+            }
+            RasterizedLine::Bitmap(text) => {
+                draw_bitmap_text_clipped(out, row, extent, inner_x, cursor_y, &text, fg_rgba, clip);
+            }
+        }
+        cursor_y = cursor_y.saturating_add(h.saturating_add(gap) as i32);
+        if cursor_y >= clip.y1 {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_mask_clipped(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    mask: &[u8],
+    color: [u8; 4],
+    clip: ClipRect,
+) {
+    let limit = (width as usize).saturating_mul(height as usize);
+    for (i, &alpha) in mask.iter().take(limit).enumerate() {
+        if alpha == 0 {
+            continue;
+        }
+        let px = x + (i as u32 % width) as i32;
+        let py = y + (i as u32 / width) as i32;
+        if px < clip.x0 || px >= clip.x1 || py < clip.y0 || py >= clip.y1 {
+            continue;
+        }
+        let eff_alpha = ((u32::from(alpha) * u32::from(color[3]) + 127) / 255) as u8;
+        blend_pixel(
+            out,
+            row,
+            extent,
+            px,
+            py,
+            [color[0], color[1], color[2], eff_alpha],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bitmap_text_clipped(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 4],
+    clip: ClipRect,
+) {
+    let mut cursor = x;
+    for character in text.chars() {
+        if cursor >= clip.x1 {
+            break;
+        }
+        let seed = character as u32;
+        for gy in 0..7usize {
+            let py = y + gy as i32;
+            if py < clip.y0 || py >= clip.y1 {
+                continue;
+            }
+            let bits = if character.is_whitespace() {
+                0
+            } else if character.is_ascii() {
+                let base = match character.to_ascii_uppercase() {
+                    '0'..='9' => 0b01110,
+                    'A'..='Z' => 0b11111,
+                    ':' | '.' | '%' | '-' | '/' => 0b00100,
+                    _ => 0b10001,
+                };
+                base ^ (((seed as usize + gy * 3) & 0b00101) as u8)
+            } else {
+                0b11111 ^ (((seed as usize + gy) & 0b00101) as u8)
+            };
+            for gx in 0..5usize {
+                if bits & (1 << (4 - gx)) != 0 {
+                    let px = cursor + gx as i32;
+                    if px >= clip.x0 && px < clip.x1 {
+                        blend_pixel(out, row, extent, px, py, color);
+                    }
+                }
+            }
+        }
+        cursor += 6;
+    }
+}
+
+fn blend_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0
+        || y < 0
+        || x >= i32::try_from(extent.width).unwrap_or(i32::MAX)
+        || y >= i32::try_from(extent.height).unwrap_or(i32::MAX)
+    {
+        return;
+    }
+    let alpha = u32::from(color[3]);
+    if alpha == 0 {
+        return;
+    }
+    let index = usize::try_from(y).unwrap_or(0).saturating_mul(row)
+        + usize::try_from(x).unwrap_or(0).saturating_mul(4);
+    if index + 4 > out.len() {
+        return;
+    }
+    if alpha == 255 {
+        out[index..index + 4].copy_from_slice(&color);
+    } else {
+        let inv = 255 - alpha;
+        for ch in 0..3 {
+            out[index + ch] =
+                ((u32::from(color[ch]) * alpha + u32::from(out[index + ch]) * inv + 127) / 255)
+                    as u8;
+        }
+        out[index + 3] = 255;
+    }
+}
+
+fn annotation_metrics(scale_percent: u32) -> (i32, f32, f32, f32, u32) {
+    let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
+    let rect_border_px = (2.5 * dpi).round().max(2.0) as i32;
+    let stroke_px = (3.0 * dpi).round().max(3.0);
+    let head_min_px = 10.0 * dpi;
+    let head_max_px = 28.0 * dpi;
+    let font_px = (16.0 * dpi).round().clamp(14.0, 64.0) as u32;
+    (rect_border_px, stroke_px, head_min_px, head_max_px, font_px)
+}
+
 pub(super) fn draw_annotations(
     out: &mut [u8],
     row: usize,
     extent: PixelExtent,
     annotations: &[Annotation],
+    scale_percent: u32,
 ) -> usize {
+    let (rect_border_px, stroke_px, head_min_px, head_max_px, font_px) =
+        annotation_metrics(scale_percent);
     let mut count = 0;
     for annotation in annotations {
         let color = match annotation.kind {
-            AnnotationKind::Rectangle => [255, 96, 96, 255],
+            AnnotationKind::Rectangle => [255, 71, 65, 255],
             AnnotationKind::Ellipse => [255, 190, 80, 255],
-            AnnotationKind::Arrow => [255, 71, 65, 255],
-            AnnotationKind::Brush => [100, 240, 150, 255],
+            AnnotationKind::Arrow | AnnotationKind::DirectedArrow { .. } => [255, 71, 65, 255],
+            AnnotationKind::Brush | AnnotationKind::Freehand(_) => [255, 71, 65, 255],
             AnnotationKind::Text(_) => [230, 54, 30, 255],
         };
         let rect = annotation.rect;
@@ -184,13 +685,19 @@ pub(super) fn draw_annotations(
                 let bottom = rect
                     .y
                     .saturating_add(i32::try_from(rect.height).unwrap_or(1) - 1);
-                for x in rect.x..=right {
-                    set_pixel(out, row, extent, x, rect.y, color);
-                    set_pixel(out, row, extent, x, bottom, color);
-                }
-                for y in rect.y..=bottom {
-                    set_pixel(out, row, extent, rect.x, y, color);
-                    set_pixel(out, row, extent, right, y, color);
+                for inset in 0..rect_border_px {
+                    let top = (rect.y + inset).min(bottom);
+                    let bot = (bottom - inset).max(rect.y);
+                    let left = (rect.x + inset).min(right);
+                    let rgt = (right - inset).max(rect.x);
+                    for x in rect.x..=right {
+                        set_pixel(out, row, extent, x, top, color);
+                        set_pixel(out, row, extent, x, bot, color);
+                    }
+                    for y in rect.y..=bottom {
+                        set_pixel(out, row, extent, left, y, color);
+                        set_pixel(out, row, extent, rgt, y, color);
+                    }
                 }
             }
             AnnotationKind::Ellipse => {
@@ -216,6 +723,50 @@ pub(super) fn draw_annotations(
                     }
                 }
             }
+            AnnotationKind::DirectedArrow { start, end } => {
+                draw_arrow(
+                    out,
+                    row,
+                    extent,
+                    start.0,
+                    start.1,
+                    end.0,
+                    end.1,
+                    stroke_px,
+                    head_min_px,
+                    head_max_px,
+                    color,
+                );
+            }
+            AnnotationKind::Freehand(points) => {
+                if points.len() == 1 {
+                    draw_capsule(
+                        out,
+                        row,
+                        extent,
+                        points[0].0 as f32,
+                        points[0].1 as f32,
+                        points[0].0 as f32,
+                        points[0].1 as f32,
+                        stroke_px,
+                        color,
+                    );
+                } else {
+                    for seg in points.windows(2) {
+                        draw_capsule(
+                            out,
+                            row,
+                            extent,
+                            seg[0].0 as f32,
+                            seg[0].1 as f32,
+                            seg[1].0 as f32,
+                            seg[1].1 as f32,
+                            stroke_px,
+                            color,
+                        );
+                    }
+                }
+            }
             AnnotationKind::Arrow | AnnotationKind::Brush => {
                 let x0 = rect.x;
                 let y0 = rect.y;
@@ -226,40 +777,28 @@ pub(super) fn draw_annotations(
                     .y
                     .saturating_add(i32::try_from(rect.height).unwrap_or(1) - 1);
                 if matches!(annotation.kind, AnnotationKind::Arrow) {
-                    let dx = f64::from(x1 - x0);
-                    let dy = f64::from(y1 - y0);
-                    let length = dx.hypot(dy).max(1.0);
-                    let head = (length * 0.22).clamp(1.0, 22.0);
-                    let (ux, uy) = (dx / length, dy / length);
-                    let stroke = |out: &mut [u8], x: i32, y: i32, ink| {
-                        for offset in -1..=1 {
-                            let ox = if ux < uy { offset } else { 0 };
-                            let oy = if ux < uy { 0 } else { offset };
-                            draw_line(out, row, extent, x + ox, y + oy, x1 + ox, y1 + oy, ink);
-                        }
-                    };
-                    stroke(out, x0, y0, color);
-                    for side in [-1.0, 1.0] {
-                        let x = f64::from(x1) - head * (ux + side * uy * 0.5);
-                        let y = f64::from(y1) - head * (uy - side * ux * 0.5);
-                        stroke(out, x.round() as i32, y.round() as i32, color);
-                    }
-                } else {
-                    draw_line(out, row, extent, x0, y0, x1, y1, color);
-                    draw_line(
+                    draw_arrow(
                         out,
                         row,
                         extent,
-                        x0.saturating_add(1),
+                        x0,
                         y0,
                         x1,
-                        y1.saturating_sub(1),
+                        y1,
+                        stroke_px,
+                        head_min_px,
+                        head_max_px,
+                        color,
+                    );
+                } else {
+                    draw_capsule(
+                        out, row, extent, x0 as f32, y0 as f32, x1 as f32, y1 as f32, stroke_px,
                         color,
                     );
                 }
             }
             AnnotationKind::Text(text) => {
-                draw_text_at(out, row, extent, rect.x, rect.y, text, color)
+                draw_annotation_text(out, row, extent, rect.x, rect.y, text, font_px, color)
             }
         }
         count += 1;
@@ -279,6 +818,86 @@ fn set_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, co
         + usize::try_from(x).unwrap_or(0).saturating_mul(4);
     if index + 4 <= out.len() {
         out[index..index + 4].copy_from_slice(&color);
+    }
+}
+
+/// Anti-aliased round-capped capsule rasterizer matching Rune's `LineCap::Round` stroke width.
+#[allow(clippy::too_many_arguments)]
+fn draw_capsule(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    diameter_px: f32,
+    color: [u8; 4],
+) {
+    let radius = (diameter_px * 0.5).max(0.5);
+    let pad = (radius + 1.5).ceil() as i32;
+    let min_x = (x0.min(x1).floor() as i32 - pad).max(0);
+    let max_x = (x0.max(x1).ceil() as i32 + pad).min(extent.width.saturating_sub(1) as i32);
+    let min_y = (y0.min(y1).floor() as i32 - pad).max(0);
+    let max_y = (y0.max(y1).ceil() as i32 + pad).min(extent.height.saturating_sub(1) as i32);
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+
+    for py in min_y..=max_y {
+        let cy = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let cx = px as f32 + 0.5;
+            let dist = if len_sq <= 1e-6 {
+                (cx - x0).hypot(cy - y0)
+            } else {
+                let t = (((cx - x0) * dx + (cy - y0) * dy) / len_sq).clamp(0.0, 1.0);
+                (cx - (x0 + t * dx)).hypot(cy - (y0 + t * dy))
+            };
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let alpha = (cov * f32::from(color[3]) + 0.5).clamp(0.0, 255.0) as u8;
+                blend_pixel(
+                    out,
+                    row,
+                    extent,
+                    px,
+                    py,
+                    [color[0], color[1], color[2], alpha],
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arrow(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    stroke_px: f32,
+    head_min_px: f32,
+    head_max_px: f32,
+    color: [u8; 4],
+) {
+    let dx = (x1 - x0) as f32;
+    let dy = (y1 - y0) as f32;
+    let length = dx.hypot(dy).max(1.0);
+    let head = (length * 0.24).clamp(head_min_px, head_max_px);
+    let (ux, uy) = (dx / length, dy / length);
+    draw_capsule(
+        out, row, extent, x0 as f32, y0 as f32, x1 as f32, y1 as f32, stroke_px, color,
+    );
+    for side in [-1.0_f32, 1.0_f32] {
+        let hx = x1 as f32 - head * (ux + side * uy * 0.45);
+        let hy = y1 as f32 - head * (uy - side * ux * 0.45);
+        draw_capsule(
+            out, row, extent, hx, hy, x1 as f32, y1 as f32, stroke_px, color,
+        );
     }
 }
 
@@ -331,6 +950,43 @@ pub(super) fn draw_text(
     let y = i32::try_from(panel_start / row.max(1))
         .unwrap_or(0)
         .saturating_add(i32::try_from(line.saturating_mul(20)).unwrap_or(i32::MAX));
+    draw_text_at(out, row, extent, x, y, text, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_annotation_text(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    x: i32,
+    y: i32,
+    text: &str,
+    font_px: u32,
+    color: [u8; 4],
+) {
+    let available = extent.width.saturating_sub(x.max(0) as u32);
+    if let Some(renderer) = SIZED_GLYPHS.get()
+        && let Some((w, h, mask)) = renderer(text, available, font_px)
+    {
+        for (i, alpha) in mask.into_iter().take(w as usize * h as usize).enumerate() {
+            if alpha == 0 {
+                continue;
+            }
+            let px = x + i as i32 % w as i32;
+            let py = y + i as i32 / w as i32;
+            if px < 0 || py < 0 || px >= extent.width as i32 || py >= extent.height as i32 {
+                continue;
+            }
+            let dst = py as usize * row + px as usize * 4;
+            for ch in 0..3 {
+                out[dst + ch] = ((u32::from(color[ch]) * u32::from(alpha)
+                    + u32::from(out[dst + ch]) * (255 - u32::from(alpha)))
+                    / 255) as u8;
+            }
+            out[dst + 3] = 255;
+        }
+        return;
+    }
     draw_text_at(out, row, extent, x, y, text, color);
 }
 
@@ -476,5 +1132,80 @@ pub(super) fn device_kind_label(kind: DeviceKind) -> &'static str {
         DeviceKind::Disk => "DISK",
         DeviceKind::Volume => "VOL",
         DeviceKind::Network => "NET",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_overlay_text_wraps_ascii_words_and_cjk_chars() {
+        let ascii = wrap_overlay_text("Hello world from FloatBean", 80, 14);
+        assert_eq!(ascii, vec!["Hello", "world from", "FloatBean"]);
+
+        let cjk = wrap_overlay_text("这是一段需要换行的中文翻译", 70, 14);
+        assert_eq!(cjk, vec!["这是一段需", "要换行的中", "文翻译"]);
+
+        let mixed = wrap_overlay_text("使用 Rust 语言开发", 70, 14);
+        assert_eq!(mixed, vec!["使用 Rust", "语言开发"]);
+    }
+
+    #[test]
+    fn choose_overlay_layout_shrinks_font_until_lines_fit() {
+        let (font_px, lines) = choose_overlay_layout(
+            "这是一段很长很长的中文翻译内容用于测试自适应字号",
+            32,
+            120,
+            44,
+        );
+        assert!((11..=32).contains(&font_px));
+        assert!(lines.len() >= 2);
+        let (fallback_px, _) = choose_overlay_layout(&"超长文本".repeat(30), 20, 40, 16);
+        assert_eq!(fallback_px, 12);
+    }
+
+    #[test]
+    fn annotation_metrics_scale_consistently_with_display_dpi() {
+        let m100 = annotation_metrics(100);
+        let m150 = annotation_metrics(150);
+        assert_eq!(m100, (3, 3.0, 10.0, 28.0, 16));
+        assert_eq!(m150, (4, 5.0, 15.0, 42.0, 24));
+
+        // Verify a 150% DPI rectangle renders a 4px border and a 5px arrow shaft.
+        let extent = PixelExtent::new(64, 64);
+        let row = 64 * 4;
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        let annotations = vec![
+            Annotation {
+                id: 1,
+                kind: AnnotationKind::Rectangle,
+                rect: fb_core::RectPx::new(4, 4, 24, 24),
+            },
+            Annotation {
+                id: 2,
+                kind: AnnotationKind::DirectedArrow {
+                    start: (10, 48),
+                    end: (54, 48),
+                },
+                rect: fb_core::RectPx::new(10, 48, 45, 1),
+            },
+        ];
+        assert_eq!(
+            draw_annotations(&mut buf, row, extent, &annotations, 150),
+            2
+        );
+        // Rectangle top border covers y = 4, 5, 6, 7 (4px thick) and leaves y = 8 untouched.
+        for y in 4..8 {
+            let idx = (y * 64 + 12) * 4;
+            assert_eq!(&buf[idx..idx + 4], &[255, 71, 65, 255], "row {y}");
+        }
+        assert_eq!(buf[(8 * 64 + 12) * 4], 0);
+        // Arrow shaft at x = 26 spans 5px vertically around y = 48.
+        let shaft_rows = (44..=52).filter(|&y| buf[(y * 64 + 26) * 4] > 128).count();
+        assert!(
+            (4..=6).contains(&shaft_rows),
+            "expected ~5px shaft at 150% DPI, got {shaft_rows}"
+        );
     }
 }

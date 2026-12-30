@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use super::{CaptureRuntime, Runtime, monitor};
+use super::{CaptureRuntime, Runtime};
 use fb_core::{RectPx, Revision};
 use fb_image::{AnnotationKind, MaskColor};
 use fb_ui::{EditorCommand, EditorSnapshot, EditorTool, PreviewAnnotation, ShellAction};
@@ -31,6 +31,11 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
     {
         let mut snapshot = EditorSnapshot::new(frame.width, frame.height, receipt.revision);
         snapshot.capture_id = receipt.capture_id;
+        snapshot.intent = runtime.capture.capture_intent;
+        snapshot.display_id = runtime.capture.display_id;
+        snapshot.display_extent = runtime.capture.display_extent;
+        snapshot.display_scale_percent = runtime.capture.display_scale_percent;
+        snapshot.crop_origin = runtime.capture.crop_origin;
         snapshot.selecting = true;
         snapshot.set_screenshot_available(true);
         snapshot.set_preview_pixels(frame.rgba8.as_slice());
@@ -42,7 +47,26 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
     let extent = editor.extent();
     let mut snapshot = EditorSnapshot::new(extent.width, extent.height, editor.revision());
     snapshot.capture_id = runtime.capture.active_capture.expect("active editor");
-    snapshot.charts = runtime.capture.charts;
+    snapshot.intent = runtime.capture.capture_intent;
+    snapshot.display_id = runtime.capture.display_id;
+    snapshot.display_extent = runtime.capture.display_extent;
+    snapshot.display_scale_percent = runtime.capture.display_scale_percent;
+    snapshot.crop_origin = runtime.capture.crop_origin;
+    snapshot.overlay_blocks = runtime.capture.overlay_blocks.clone();
+    snapshot.show_translation_overlay = runtime.capture.show_translation_overlay;
+    if !runtime.capture.overlay_blocks.is_empty()
+        && (runtime.capture.active_block_index.is_some()
+            || !runtime.capture.pending_block_translations.is_empty())
+    {
+        let total = runtime.capture.overlay_blocks.len();
+        let done = runtime
+            .capture
+            .overlay_blocks
+            .iter()
+            .filter(|b| b.translation.is_some())
+            .count();
+        snapshot.translation_progress = Some((done, total));
+    }
     snapshot.attached_language = runtime.capture.attach_language;
     snapshot.recognizing = runtime.capture_translation_ticket.is_some();
     snapshot.translating = snapshot.recognizing && runtime.capture.original.is_some();
@@ -50,16 +74,7 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.set_original(*version, text);
         snapshot.target = runtime.capture.original_target;
     }
-    if let Some(frozen) = &runtime.capture.performance {
-        snapshot.frozen_time = frozen.local_time().map(str::to_owned);
-        for series in frozen.series() {
-            if let Some(index) = monitor::group(series.metric()) {
-                snapshot.chart_available[index] = true
-            }
-        }
-    }
     snapshot.unsaved = (runtime.capture.attach_language
-        || runtime.capture.charts.iter().any(|x| *x)
         || editor.has_edits()
         || !runtime.capture.text_input.is_empty())
         && runtime.capture.saved_revision != Some(editor.revision());
@@ -146,6 +161,73 @@ pub(super) fn save_selected(
     protocol.save_exact(image, path, replace)
 }
 
+fn points_bounds(points: &[(i32, i32)]) -> Option<RectPx> {
+    let &(first_x, first_y) = points.first()?;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first_x, first_y, first_x, first_y);
+    for &(x, y) in &points[1..] {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    Some(RectPx::new(
+        min_x,
+        min_y,
+        u32::try_from(max_x.saturating_sub(min_x).saturating_add(1)).unwrap_or(1),
+        u32::try_from(max_y.saturating_sub(min_y).saturating_add(1)).unwrap_or(1),
+    ))
+}
+
+fn apply_directed_arrow(
+    capture: &mut CaptureRuntime,
+    start: (i32, i32),
+    end: (i32, i32),
+) -> String {
+    let Some(rect) = points_bounds(&[start, end]) else {
+        return "标注区域为空".into();
+    };
+    let result = capture
+        .editor_mut()
+        .ok_or(fb_image::EditError::Cancelled)
+        .and_then(|editor| {
+            editor.add_annotation(AnnotationKind::DirectedArrow { start, end }, rect)?;
+            Ok(editor.revision())
+        })
+        .and_then(|next| {
+            capture.rebuild_composite(next)?;
+            capture.submit = Some(fb_image::SubmissionProtocol::new(next));
+            Ok(())
+        });
+    match result {
+        Ok(()) => "标注已添加".into(),
+        Err(fb_image::EditError::StaleRevision { .. }) => "编辑器版本已过期".into(),
+        Err(error) => format!("标注失败：{error:?}"),
+    }
+}
+
+fn apply_brush_stroke(capture: &mut CaptureRuntime, points: Vec<(i32, i32)>) -> String {
+    let Some(rect) = points_bounds(&points) else {
+        return "标注区域为空".into();
+    };
+    let result = capture
+        .editor_mut()
+        .ok_or(fb_image::EditError::Cancelled)
+        .and_then(|editor| {
+            editor.add_annotation(AnnotationKind::Freehand(points), rect)?;
+            Ok(editor.revision())
+        })
+        .and_then(|next| {
+            capture.rebuild_composite(next)?;
+            capture.submit = Some(fb_image::SubmissionProtocol::new(next));
+            Ok(())
+        });
+    match result {
+        Ok(()) => "标注已添加".into(),
+        Err(fb_image::EditError::StaleRevision { .. }) => "编辑器版本已过期".into(),
+        Err(error) => format!("标注失败：{error:?}"),
+    }
+}
+
 fn apply_annotation(
     capture: &mut CaptureRuntime,
     revision: Revision,
@@ -174,7 +256,11 @@ fn apply_annotation(
                 editor.add_annotation(kind, rect)?;
                 Ok(editor.revision())
             })
-            .and_then(|next| capture.rebuild_composite(next))
+            .and_then(|next| {
+                capture.rebuild_composite(next)?;
+                capture.submit = Some(fb_image::SubmissionProtocol::new(next));
+                Ok(())
+            })
     } else {
         capture.add_occlusion(revision, rect, MaskColor::new(0, 0, 0))
     };
@@ -185,7 +271,16 @@ fn apply_annotation(
     }
 }
 
+#[cfg(test)]
 pub(super) fn handle_editor_command(runtime: &mut Runtime, command: EditorCommand) -> String {
+    handle_editor_command_with_auth(runtime, command, None)
+}
+
+pub(super) fn handle_editor_command_with_auth(
+    runtime: &mut Runtime,
+    command: EditorCommand,
+    preview_auth: Option<Arc<AtomicBool>>,
+) -> String {
     let Some(revision) = runtime.capture.current_revision() else {
         return "编辑器未打开".into();
     };
@@ -194,11 +289,88 @@ pub(super) fn handle_editor_command(runtime: &mut Runtime, command: EditorComman
         return "显示器已变更，请重新取景".into();
     }
     if runtime.capture.frozen_frame.is_some()
-        && !matches!(command, EditorCommand::Select(_) | EditorCommand::Cancel)
+        && !matches!(
+            command,
+            EditorCommand::Select(_)
+                | EditorCommand::CommitSelection { .. }
+                | EditorCommand::Cancel
+        )
     {
         return "请先框选需要的区域".into();
     }
     match command {
+        EditorCommand::CommitSelection { rect, next } => {
+            if rect.width == 0 || rect.height == 0 {
+                return "选区为空".to_owned();
+            }
+            if let Err(error) = runtime.capture.select(revision, rect) {
+                return match error {
+                    fb_image::EditError::StaleRevision { .. } => "编辑器版本已过期".to_owned(),
+                    other => format!("选区失败：{other:?}"),
+                };
+            }
+            runtime.capture.translate_after_selection = None;
+            if let (Some(protocol), Some(valid)) =
+                (runtime.capture.submit.as_mut(), preview_auth.clone())
+            {
+                protocol.authorize_preview(valid);
+            }
+            match next {
+                fb_ui::PostSelectAction::EditTool(tool) => format!("已选择编辑工具：{tool:?}"),
+                fb_ui::PostSelectAction::ApplyAnnotation { tool, rect } => {
+                    let next_rev = runtime.capture.current_revision().unwrap_or(revision);
+                    apply_annotation(&mut runtime.capture, next_rev, tool, rect, None)
+                }
+                fb_ui::PostSelectAction::ApplyDirectedArrow { start, end } => {
+                    apply_directed_arrow(&mut runtime.capture, start, end)
+                }
+                fb_ui::PostSelectAction::ApplyBrushStroke { points } => {
+                    apply_brush_stroke(&mut runtime.capture, points)
+                }
+                fb_ui::PostSelectAction::AddText { rect, text } => {
+                    let next_rev = runtime.capture.current_revision().unwrap_or(revision);
+                    apply_annotation(
+                        &mut runtime.capture,
+                        next_rev,
+                        EditorTool::Text,
+                        rect,
+                        Some(text),
+                    )
+                }
+                fb_ui::PostSelectAction::TranslateOverlay => runtime.extract_text(true),
+                fb_ui::PostSelectAction::ExtractText => runtime.extract_text(false),
+                fb_ui::PostSelectAction::CopyPng => {
+                    handle_editor_command_with_auth(runtime, EditorCommand::CopyPng, preview_auth)
+                }
+                fb_ui::PostSelectAction::SaveTo(path) => handle_editor_command_with_auth(
+                    runtime,
+                    EditorCommand::SaveTo(path),
+                    preview_auth,
+                ),
+                fb_ui::PostSelectAction::CreateSticker => handle_editor_command_with_auth(
+                    runtime,
+                    EditorCommand::CreateSticker,
+                    preview_auth,
+                ),
+            }
+        }
+        EditorCommand::TranslateSelection => runtime.extract_text(true),
+        EditorCommand::ToggleTranslationOverlay => {
+            runtime.capture.show_translation_overlay = !runtime.capture.show_translation_overlay;
+            let Some(editor) = runtime.capture.editor_mut() else {
+                return "编辑器未打开".into();
+            };
+            editor.output_options_changed();
+            let next = editor.revision();
+            let _ = runtime.capture.rebuild_composite(next);
+            runtime.capture.submit = Some(fb_image::SubmissionProtocol::new(next));
+            if runtime.capture.show_translation_overlay {
+                "已显示原位译文".into()
+            } else {
+                "已切换为原图视图".into()
+            }
+        }
+        EditorCommand::FlipTranslationTarget => runtime.flip_translation_target(),
         EditorCommand::AddText { rect, text } => apply_annotation(
             &mut runtime.capture,
             revision,
@@ -269,41 +441,6 @@ pub(super) fn handle_editor_command(runtime: &mut Runtime, command: EditorComman
                 "无法附加文字，请缩短内容".into()
             }
         }
-        EditorCommand::ToggleChart(_) | EditorCommand::TogglePerformance => {
-            let capture = &mut runtime.capture;
-            let available = |index| {
-                capture.performance.as_ref().is_some_and(|f| {
-                    f.series()
-                        .iter()
-                        .any(|s| monitor::group(s.metric()) == Some(index))
-                })
-            };
-            if let EditorCommand::ToggleChart(index) = command {
-                if index >= 5 || !available(index) {
-                    return "没有可用的历史读数".into();
-                }
-                capture.charts[index] = !capture.charts[index];
-            } else if capture.charts.iter().any(|v| *v) {
-                capture.charts = [false; 5];
-            } else {
-                let mut defaults = std::array::from_fn(|i| matches!(i, 0 | 1 | 4) && available(i));
-                if !defaults.iter().any(|v| *v) {
-                    let Some(index) = (0..5).find(|&i| available(i)) else {
-                        return "没有可用的历史读数".into();
-                    };
-                    defaults[index] = true;
-                }
-                capture.charts = defaults;
-            }
-            let editor = capture.editor_mut().unwrap();
-            editor.output_options_changed();
-            let next = editor.revision();
-            if capture.rebuild_composite(next).is_ok() {
-                "已更新冻结曲线".into()
-            } else {
-                "合成失败，请取消附加项".into()
-            }
-        }
         EditorCommand::MoveAnnotation(id, _, _) | EditorCommand::DeleteAnnotation(id) => {
             let Some(editor) = runtime.capture.editor_mut() else {
                 return "编辑器未打开".into();
@@ -344,6 +481,12 @@ pub(super) fn handle_editor_command(runtime: &mut Runtime, command: EditorComman
         }
         EditorCommand::ApplyAnnotation { tool, rect } => {
             apply_annotation(&mut runtime.capture, revision, tool, rect, None)
+        }
+        EditorCommand::ApplyDirectedArrow { start, end } => {
+            apply_directed_arrow(&mut runtime.capture, start, end)
+        }
+        EditorCommand::ApplyBrushStroke { points } => {
+            apply_brush_stroke(&mut runtime.capture, points)
         }
         EditorCommand::Undo => match runtime.capture.undo(revision) {
             Ok(()) => "已撤销".to_owned(),

@@ -49,6 +49,7 @@ pub struct IslandPreferences {
     pub hover_delay_ms: u64,
     pub show_activity: bool,
     pub hide_in_fullscreen: bool,
+    pub hide_during_capture: bool,
     pub reduced_motion: bool,
     pub placement_mode: IslandPlacementMode,
 }
@@ -60,6 +61,7 @@ impl Default for IslandPreferences {
             hover_delay_ms: 300,
             show_activity: true,
             hide_in_fullscreen: true,
+            hide_during_capture: false,
             reduced_motion: false,
             placement_mode: IslandPlacementMode::PrimaryDisplay,
         }
@@ -444,7 +446,7 @@ fn serialize_preferences(p: &Preferences) -> String {
             .unwrap_or_else(|| "null".into())
     };
     format!(
-        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\"}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\"}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
         p.schema_version,
         p.general.launch_at_login,
         escape(&p.general.interface_language),
@@ -453,6 +455,7 @@ fn serialize_preferences(p: &Preferences) -> String {
         p.island.hover_delay_ms,
         p.island.show_activity,
         p.island.hide_in_fullscreen,
+        p.island.hide_during_capture,
         p.island.reduced_motion,
         p.island.placement_mode,
         p.monitor.cpu,
@@ -645,6 +648,8 @@ fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
     }
     p.island.show_activity = json_bool(text, "showActivity", p.island.show_activity);
     p.island.hide_in_fullscreen = json_bool(text, "hideInFullscreen", p.island.hide_in_fullscreen);
+    p.island.hide_during_capture =
+        json_bool(text, "hideDuringCapture", p.island.hide_during_capture);
     p.island.reduced_motion = json_bool(text, "reducedMotion", p.island.reduced_motion);
     if let Some(v) = json_raw(text, "sampleIntervalMs") {
         match v.parse() {

@@ -23,6 +23,39 @@ pub const fn api_version() -> u16 {
     API_VERSION
 }
 
+/// One OCR text block positioned in physical pixels relative to the selected crop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBlock {
+    pub rect: RectPx,
+    pub source: String,
+    pub translation: Option<String>,
+    pub bg_rgba: [u8; 4],
+    pub fg_rgba: [u8; 4],
+}
+
+impl TextBlock {
+    pub fn new(rect: RectPx, source: impl Into<String>) -> Self {
+        Self {
+            rect,
+            source: source.into(),
+            translation: None,
+            bg_rgba: [255, 255, 255, 240],
+            fg_rgba: [20, 24, 28, 255],
+        }
+    }
+
+    pub const fn with_colors(mut self, bg_rgba: [u8; 4], fg_rgba: [u8; 4]) -> Self {
+        self.bg_rgba = bg_rgba;
+        self.fg_rgba = fg_rgba;
+        self
+    }
+
+    pub fn with_translation(mut self, translation: impl Into<String>) -> Self {
+        self.translation = Some(translation.into());
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

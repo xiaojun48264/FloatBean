@@ -139,6 +139,7 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
         "island-mode-2",
         "island-activity",
         "island-fullscreen",
+        "island-hide-capture",
         "island-reduce",
         "island-screen",
         "island-screen-2",
@@ -156,7 +157,7 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     );
     assert_eq!(p.interaction_mode, IslandMode::LongPress);
     assert_eq!(p.placement_mode, IslandPlacementMode::EveryDisplay);
-    assert!(p.reduced_motion && !p.hide_in_fullscreen && !p.show_activity);
+    assert!(p.reduced_motion && !p.hide_in_fullscreen && p.hide_during_capture && !p.show_activity);
     assert_eq!(p.hover_delay_ms, 450);
     click(&mut rt, "island-metric-2");
     click(&mut rt, "island-metric-3");

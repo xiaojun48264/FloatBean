@@ -9,6 +9,14 @@ pub fn install_glyph_rasterizer(render: GlyphRasterizer) {
     let _ = GLYPHS.set(render);
 }
 
+/// Rasterizes a single line of text into an alpha coverage mask `(width, height, alpha_bytes)`
+/// for `(text, max_width_px, font_px)`.
+pub type SizedGlyphRasterizer = fn(&str, u32, u32) -> Option<(u32, u32, Vec<u8>)>;
+static SIZED_GLYPHS: std::sync::OnceLock<SizedGlyphRasterizer> = std::sync::OnceLock::new();
+pub fn install_sized_glyph_rasterizer(render: SizedGlyphRasterizer) {
+    let _ = SIZED_GLYPHS.set(render);
+}
+
 const MAX_TEXT_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -185,6 +193,8 @@ pub struct CompositeRequest {
     snapshot: Option<FrozenMetricsSnapshot>,
     selected_metrics: Vec<MetricKind>,
     translation: Option<String>,
+    overlay_blocks: Vec<fb_core::TextBlock>,
+    annotation_scale_percent: u32,
     status: Vec<StatusEntry>,
     island_summary: Option<String>,
     cancelled: bool,
@@ -211,6 +221,8 @@ impl CompositeRequest {
             snapshot: None,
             selected_metrics: Vec::new(),
             translation: None,
+            overlay_blocks: Vec::new(),
+            annotation_scale_percent: 100,
             status: Vec::new(),
             island_summary: None,
             cancelled: false,
@@ -257,6 +269,14 @@ impl CompositeRequest {
         }
         self.translation = Some(text);
         Ok(self)
+    }
+    pub fn with_overlay_blocks(mut self, blocks: Vec<fb_core::TextBlock>) -> Self {
+        self.overlay_blocks = blocks;
+        self
+    }
+    pub fn with_annotation_scale(mut self, scale_percent: u32) -> Self {
+        self.annotation_scale_percent = scale_percent.clamp(100, 400);
+        self
     }
     pub fn with_status(mut self, entry: StatusEntry) -> Self {
         self.status.push(entry);
@@ -431,8 +451,22 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         .map_err(|_| ComposeError::InvalidBase)?
         .saturating_mul(4);
     let mut base = request.base.rgba8().to_vec();
-    let rendered_annotations =
-        draw_annotations(&mut base, base_row, base_extent, request.base.annotations());
+    let has_overlay_translation = request.overlay_blocks.iter().any(|block| {
+        block
+            .translation
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+    });
+    if !request.overlay_blocks.is_empty() {
+        draw_overlay_blocks(&mut base, base_row, base_extent, &request.overlay_blocks);
+    }
+    let rendered_annotations = draw_annotations(
+        &mut base,
+        base_row,
+        base_extent,
+        request.base.annotations(),
+        request.annotation_scale_percent,
+    );
     request.base.seal_masks(&mut base);
     let inset = (output_width - base_extent.width) as usize / 2 * 4;
     if output_width != base_extent.width {
@@ -550,7 +584,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         revision: request.revision,
         coverage,
         attached_metrics: metrics,
-        has_translation: request.translation.is_some(),
+        has_translation: request.translation.is_some() || has_overlay_translation,
         status_count: request.status.len(),
         has_island_summary: request.island_summary.is_some(),
         trigger_time,
@@ -560,6 +594,6 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
 
 mod render;
 use render::{
-    device_kind_label, draw_annotations, draw_series, draw_text, selected_coverage,
-    series_has_sample_until, unique_device_count, visible_series,
+    device_kind_label, draw_annotations, draw_overlay_blocks, draw_series, draw_text,
+    selected_coverage, series_has_sample_until, unique_device_count, visible_series,
 };

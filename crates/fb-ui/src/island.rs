@@ -179,6 +179,7 @@ pub struct RuneIslandSurface {
     placement: IslandPlacement,
     pending_placement: Option<IslandPlacement>,
     visible: bool,
+    hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
     window_creations: u32,
     animation_starts: u32,
     readings: HashMap<String, String>,
@@ -281,6 +282,10 @@ impl RuneIslandSurface {
         });
     }
     pub(crate) fn hide_confirmed(&mut self, done: impl FnOnce() + Send + 'static) {
+        if self.hidden.load(std::sync::atomic::Ordering::Acquire) {
+            done();
+            return;
+        }
         self.hide();
         self.handle.after_hidden(move |_, _| done());
     }
@@ -294,6 +299,7 @@ impl RuneIslandSurface {
             placement,
             pending_placement: None,
             visible: false,
+            hidden: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             window_creations: 1,
             animation_starts: 0,
             readings: HashMap::new(),
@@ -348,6 +354,7 @@ impl IslandSurface for RuneIslandSurface {
             state.progress = None;
             state.completion = None;
         });
+        self.hidden = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.handle.show();
         if let Some(ready) = self.on_presented {
             self.handle.after_presented(move |_, surface, _| {
@@ -365,7 +372,15 @@ impl IslandSurface for RuneIslandSurface {
             self.handle.release_keys();
             self.keys = false;
         }
-        self.handle.hide();
+        if self.visible {
+            let hidden = self.hidden.clone();
+            self.handle.hide();
+            self.handle.after_hidden(move |_, _| {
+                hidden.store(true, std::sync::atomic::Ordering::Release);
+            });
+        } else {
+            self.handle.hide();
+        }
         self.handle.update(|state, _| {
             state.expanded = false;
             state.frame = None;

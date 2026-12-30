@@ -387,9 +387,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             request.respond(Err("会话已锁定".into()));
             return;
         }
+        let hide_island = self.preferences.value.island.hide_during_capture;
         let visible = match surface {
             DesktopSurface::MainWindow => self.visible,
-            DesktopSurface::Island => self.island_visible(),
+            DesktopSurface::Island => hide_island && self.island_visible(),
             DesktopSurface::Editor => false,
             DesktopSurface::Stickers => self.stickers.count() > 0 || self.panel.pinned,
         };
@@ -399,7 +400,13 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 self.set_native_visibility(false);
                 request.respond(Ok(()));
             }
-            DesktopSurface::Island => self.islands.hide_confirmed(request),
+            DesktopSurface::Island => {
+                if hide_island {
+                    self.islands.hide_confirmed(request);
+                } else {
+                    request.respond(Ok(()));
+                }
+            }
             DesktopSurface::Editor => match self.editor.as_mut() {
                 Some(editor) => editor.hide_confirmed(move || request.respond(Ok(()))),
                 None => request.respond(Err("缺少编辑器窗口".into())),
@@ -642,8 +649,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 }
                 return true;
             }
-            if command == EditorCommand::CreateSticker
-                && self.stickers.count() >= sticker::STICKER_LIMIT
+            if matches!(
+                command,
+                EditorCommand::CreateSticker
+                    | EditorCommand::CommitSelection {
+                        next: crate::PostSelectAction::CreateSticker,
+                        ..
+                    }
+            ) && self.stickers.count() >= sticker::STICKER_LIMIT
             {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.choose_sticker_to_close(self.stickers.ids());
@@ -686,7 +699,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 EditorCommand::Cancel
                     | EditorCommand::CloseLanguage
                     | EditorCommand::Select(_)
+                    | EditorCommand::CommitSelection { .. }
                     | EditorCommand::ExtractText
+                    | EditorCommand::TranslateSelection
+                    | EditorCommand::FlipTranslationTarget
                     | EditorCommand::Undo
                     | EditorCommand::Redo
                     | EditorCommand::MoveAnnotation(..)
@@ -705,6 +721,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                         EditorCommand::Cancel
                             | EditorCommand::CloseLanguage
                             | EditorCommand::ExtractText
+                            | EditorCommand::TranslateSelection
+                            | EditorCommand::FlipTranslationTarget
                     )
                 {
                     self.panel.unpin();

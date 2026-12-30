@@ -197,12 +197,16 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     let editor_handle = app.overlay(
         OverlaySpec::new("floatbean-editor", (900.0, 680.0), editor_overlay_view)
             .options(rune::OverlayOptions {
+                placement: Some(rune::OverlayPlacement::FullScreen),
+                level: rune::OverlayLevel::AboveOverlays,
                 keys: rune::KeyPolicy::OnDemand,
+                input: rune::OverlayInput::All,
                 ..Default::default()
             })
             .on_key(crate::editor::editor_key)
-            .interactive(true),
-        EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
+            .interactive(true)
+            .release_gpu_when_hidden(),
+        EditorSnapshot::new(0, 0, fb_core::Revision::new(0)),
     );
     let pin = app.overlay(
         OverlaySpec::new(
@@ -240,7 +244,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         state.environment_changed(H::island_environment());
         state.attach_editor(RuneEditorSurface::new(
             editor_handle,
-            EditorSnapshot::new(640, 480, fb_core::Revision::new(0)),
+            EditorSnapshot::new(0, 0, fb_core::Revision::new(0)),
         ));
     });
     if let Some(bridge) = capture_surface_bridge {

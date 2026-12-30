@@ -19,12 +19,6 @@ pub(crate) fn hud_surface() -> Color {
 pub(crate) fn hud_window() -> Color {
     Color::srgb(0x0B0D0F)
 }
-pub(crate) fn hud_bar() -> Color {
-    Color::srgb(0x101316)
-}
-pub(crate) fn hud_subbar() -> Color {
-    Color::srgb(0x14181B)
-}
 pub(crate) fn hud_elevated() -> Color {
     Color::srgb(0x242426)
 }
@@ -33,12 +27,6 @@ pub(crate) fn hud_elevated_hover() -> Color {
 }
 pub(crate) fn hud_notice_bg() -> Color {
     Color::srgb(0x171B1E)
-}
-pub(crate) fn hud_divider() -> Color {
-    Color::WHITE.alpha(0.11)
-}
-pub(crate) fn hud_divider_soft() -> Color {
-    Color::WHITE.alpha(0.08)
 }
 pub(crate) fn hud_ink_primary() -> Color {
     Color::WHITE
@@ -54,9 +42,6 @@ pub(crate) fn hud_mint() -> Color {
 }
 pub(crate) fn hud_mint_hover() -> Color {
     Color::srgb(0xBBFFC1)
-}
-pub(crate) fn hud_metric_gpu() -> Color {
-    Color::srgb(0x90B3FF)
 }
 pub(crate) fn hud_metric_disk() -> Color {
     Color::srgb(0xFFBE70)
@@ -152,9 +137,15 @@ pub(crate) const ICON_OCCLUDE: &str = "M3 5 H17 V15 H3 Z M3 15 L17 5";
 pub(crate) const ICON_UNDO: &str = "M8 6 L4 10 L8 14 M4 10 H12.5 A3.5 3.5 0 0 1 12.5 17 H10";
 pub(crate) const ICON_REDO: &str = "M12 6 L16 10 L12 14 M16 10 H7.5 A3.5 3.5 0 0 0 7.5 17 H10";
 pub(crate) const ICON_TRANSLATE: &str = "M7 14 H2 V2 H13 V6 M4 6 H9 M6 4 V6 M8 6 Q7 9 4 11 M5 8 L7 10 M8 7 H19 V18 H8 Z M11 15 L13.5 10 L16 15 M12 13.5 H15";
-pub(crate) const ICON_PERF: &str = "M2.5 13 L6.5 9 L9.5 12 L13.5 6 L17.5 10";
 pub(crate) const ICON_PIN: &str = "M12.5 3.5 L16.5 7.5 L11.5 12.5 L7.5 8.5 Z M9.5 10.5 L4 16";
 pub(crate) const ICON_COPY: &str = "M7 7 H16.5 V16.5 H7 Z M13 7 V4 H4 V13 H7";
+pub(crate) const ICON_SAVE: &str =
+    "M4 3.5 H13.5 L16.5 6.5 V16.5 H4 Z M7 3.5 V8 H13 V3.5 M6.5 16.5 V11.5 H13.5 V16.5";
+pub(crate) const ICON_CHECK: &str = "M4 10.5 L8.2 14.8 L16 6";
+pub(crate) const ICON_SWAP: &str = "M4 7 H15 M12 4 L15 7 L12 10 M16 13 H5 M8 10 L5 13 L8 16";
+pub(crate) const ICON_EYE: &str =
+    "M2.5 10 Q10 4 17.5 10 Q10 16 2.5 10 Z M10 7.8 A2.2 2.2 0 1 0 10.01 7.8";
+pub(crate) const ICON_TEXT_LIST: &str = "M4 5.5 H16 M4 10 H16 M4 14.5 H11";
 pub(crate) const ICON_CLOSE: &str = "M5 5 L15 15 M15 5 L5 15";
 pub(crate) const ICON_WARN: &str = "M10 3 L18 17 H2 Z M10 8 V12 M10 14.8 V15.2";
 
@@ -204,14 +195,6 @@ pub(crate) fn label(value: impl Into<String>, size: f32, weight: f32, ink: Color
 
 pub(crate) fn tnum_label(value: impl Into<String>, size: f32, weight: f32, ink: Color) -> El {
     label(value, size, weight, ink).font_features([(*b"tnum", 1)])
-}
-
-pub(crate) fn metric_tint(index: usize) -> Color {
-    match index {
-        0 | 1 => hud_mint(),
-        2 | 4 => hud_metric_gpu(),
-        _ => hud_metric_disk(),
-    }
 }
 
 #[cfg(test)]

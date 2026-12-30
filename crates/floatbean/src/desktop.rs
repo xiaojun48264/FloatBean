@@ -19,7 +19,7 @@ use fb_ui::{DesktopDispatch, DesktopSurfaceBridge, EditorCommand, EditorSnapshot
 use crate::capture::RuneOverlayController;
 #[cfg(windows)]
 use crate::desktop_preferences;
-use crate::editor::{handle_editor_command, publish_editor_snapshot};
+use crate::editor::{handle_editor_command_with_auth, publish_editor_snapshot};
 use crate::{Runtime, RuntimeCommand, RuntimeLanguageBridge, RuntimeLanguageEvent, monitor};
 
 /// Run the current process contract.
@@ -328,16 +328,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
             .expect("runtime worker sender exists")
             .try_send((
                 self.privacy_epoch.load(Ordering::Acquire),
-                RuntimeCommand::Shell(
-                    action,
-                    matches!(
-                        action,
-                        ShellAction::CaptureRegion | ShellAction::CaptureTranslation
-                    )
-                    .then(|| self.monitor.freeze()),
-                    generation,
-                    focus,
-                ),
+                RuntimeCommand::Shell(action, generation, focus),
             )) {
             Ok(()) => {
                 if let Some(slot) = inbox.as_mut() {
@@ -380,10 +371,10 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         let cancel = matches!(command, EditorCommand::Cancel);
         let dirty = matches!(
             command,
-            EditorCommand::TogglePerformance
-                | EditorCommand::ToggleLanguage(_)
-                | EditorCommand::ToggleChart(_)
+            EditorCommand::ToggleLanguage(_)
                 | EditorCommand::ApplyAnnotation { .. }
+                | EditorCommand::ApplyDirectedArrow { .. }
+                | EditorCommand::ApplyBrushStroke { .. }
                 | EditorCommand::MoveAnnotation(..)
                 | EditorCommand::DeleteAnnotation(_)
                 | EditorCommand::AddText { .. }
@@ -397,6 +388,12 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 | EditorCommand::SaveTo(_)
                 | EditorCommand::CopyPng
                 | EditorCommand::CreateSticker
+                | EditorCommand::CommitSelection {
+                    next: fb_ui::PostSelectAction::CopyPng
+                        | fb_ui::PostSelectAction::SaveTo(_)
+                        | fb_ui::PostSelectAction::CreateSticker,
+                    ..
+                }
         );
         if !terminal_submission {
             valid.store(false, Ordering::Release);
@@ -536,6 +533,13 @@ pub(crate) fn runtime_worker(
                     suspended = false;
                 }
                 let mut failed_action = None;
+                let skip_snapshot = matches!(
+                    &command,
+                    RuntimeCommand::Editor {
+                        command: EditorCommand::SetTool(_),
+                        ..
+                    }
+                );
                 let status = match command {
                     RuntimeCommand::Translate(input) => {
                         runtime.cancel_panel();
@@ -576,7 +580,7 @@ pub(crate) fn runtime_worker(
                         }
                         continue;
                     }
-                    RuntimeCommand::Shell(action, performance, generation, focus) => {
+                    RuntimeCommand::Shell(action, generation, focus) => {
                         if action == ShellAction::TranslateSelection {
                             selection_generation = generation;
                             runtime.cancel_panel();
@@ -593,14 +597,9 @@ pub(crate) fn runtime_worker(
                         }
                         match action {
                             ShellAction::CaptureRegion | ShellAction::CaptureTranslation => {
-                                if !runtime.capture.capture_active() {
-                                    runtime.capture.performance =
-                                        performance.map(monitor::Trigger::resolve);
-                                }
                                 let status = runtime.handle_capture_action(action, ticket);
                                 if !runtime.capture.capture_active() {
                                     failed_action = Some(action);
-                                    runtime.capture.performance = None;
                                 }
                                 status
                             }
@@ -648,9 +647,9 @@ pub(crate) fn runtime_worker(
                             "截图已更改，请核对预览后重试".into()
                         } else {
                             if let Some(protocol) = runtime.capture.submit.as_mut() {
-                                protocol.authorize_preview(valid);
+                                protocol.authorize_preview(valid.clone());
                             }
-                            handle_editor_command(&mut runtime, command)
+                            handle_editor_command_with_auth(&mut runtime, command, Some(valid))
                         }
                     }
                 };
@@ -679,7 +678,7 @@ pub(crate) fn runtime_worker(
                 if results.send((epoch, feedback)).is_err() {
                     return;
                 }
-                if !suspended {
+                if !suspended && !skip_snapshot {
                     publish_editor_snapshot(&runtime, &editor_snapshot, &privacy_epoch, epoch);
                 }
                 wake_runtime(&wake);

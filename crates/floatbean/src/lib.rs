@@ -51,12 +51,7 @@ pub struct Runtime {
 pub(crate) enum RuntimeCommand {
     Translate(Option<fb_ui::TranslationInput>),
     StickerExport(fb_ui::StickerExport),
-    Shell(
-        ShellAction,
-        Option<monitor::Trigger>,
-        u64,
-        Option<fb_win::SelectionFocus>,
-    ),
+    Shell(ShellAction, u64, Option<fb_win::SelectionFocus>),
     Editor {
         command: EditorCommand,
         capture: CaptureId,
@@ -182,9 +177,12 @@ impl Runtime {
             return capture_error_message(error).into();
         }
         if let Some(frame) = &self.capture.frozen_frame {
-            if action == ShellAction::CaptureTranslation {
+            self.capture.capture_intent = if action == ShellAction::CaptureTranslation {
                 self.capture.translate_after_selection = Some(ticket);
-            }
+                fb_ui::CaptureIntent::Translate
+            } else {
+                fb_ui::CaptureIntent::Screenshot
+            };
             if frame.status == FrameStatus::ProtectedContent {
                 return "部分内容已由系统遮蔽，请拖动框选需要的区域".into();
             }
@@ -199,14 +197,20 @@ impl Runtime {
     pub(crate) fn close_language(&mut self) {
         self.cancel_pending_capture();
         self.capture.original = None;
+        let had_overlay = !self.capture.overlay_blocks.is_empty();
+        self.capture.overlay_blocks.clear();
+        self.capture.pending_block_translations.clear();
+        self.capture.active_block_index = None;
+        self.capture.show_translation_overlay = true;
         let attached = std::mem::take(&mut self.capture.attach_language);
         if let Some(editor) = self.capture.editor_mut() {
             editor.clear_language_result();
-            if attached {
+            if attached || had_overlay {
                 editor.output_options_changed();
                 let revision = editor.revision();
                 self.capture.last_composite = None;
                 let _ = self.capture.rebuild_composite(revision);
+                self.capture.submit = Some(fb_image::SubmissionProtocol::new(revision));
             }
         }
     }
@@ -214,6 +218,8 @@ impl Runtime {
         if let Some((ticket, ..)) = self.capture_translation_ticket.take() {
             self.language.cancel(ticket);
         }
+        self.capture.pending_block_translations.clear();
+        self.capture.active_block_index = None;
     }
     pub(crate) fn extract_text(&mut self, translate: bool) -> String {
         if self.capture.attach_language {
@@ -240,7 +246,15 @@ impl Runtime {
         if self.capture.backend_status == CaptureBackendStatus::OfflineMemory {
             let value = MemoryOcrProvider.recognize(&crop).unwrap_or_default();
             if translate && !value.is_empty() {
-                return self.translate_original(ticket, capture, revision, value);
+                let extent = crop.extent();
+                let lines = vec![fb_language::OcrLine {
+                    x: 0,
+                    y: 0,
+                    width: extent.width,
+                    height: extent.height,
+                    text: value,
+                }];
+                return self.start_block_translations(capture, revision, lines, None);
             }
             self.language
                 .fixtures
@@ -248,7 +262,11 @@ impl Runtime {
             return "正在本地识别".into();
         }
         let size = crop.extent();
-        let job = Job::ocr(route(ticket), size.width, size.height, crop.rgba8());
+        let job = if translate {
+            Job::ocr_layout(route(ticket), size.width, size.height, crop.rgba8())
+        } else {
+            Job::ocr(route(ticket), size.width, size.height, crop.rgba8())
+        };
         if job.is_err() {
             self.capture_translation_ticket = None;
             return "选区过大，请缩小范围后重试".into();
@@ -258,6 +276,203 @@ impl Runtime {
             return "无法启动本地语言服务，可重试或继续编辑".into();
         }
         "正在本地识别".into()
+    }
+    pub(crate) fn start_block_translations(
+        &mut self,
+        capture: CaptureId,
+        revision: Revision,
+        lines: Vec<fb_language::OcrLine>,
+        forced_target: Option<SelectionLanguage>,
+    ) -> String {
+        let Some(editor) = self.capture.editor() else {
+            self.capture_translation_ticket = None;
+            return "选区不可用".into();
+        };
+        if editor.language_revision() != revision {
+            self.capture_translation_ticket = None;
+            return "截图已更改，旧识别已丢弃".into();
+        }
+        let Ok(crop) = editor.masked_crop() else {
+            self.capture_translation_ticket = None;
+            return "选区不可用".into();
+        };
+        let raw_lines = lines
+            .into_iter()
+            .map(|l| (fb_core::RectPx::new(l.x, l.y, l.width, l.height), l.text))
+            .collect();
+        let blocks = fb_image::prepare_text_blocks(raw_lines, crop.rgba8(), crop.extent());
+        if blocks.is_empty() {
+            self.capture_translation_ticket = None;
+            return "未识别到文字，可重新框选".into();
+        }
+        let combined = blocks
+            .iter()
+            .map(|b| b.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (default_source, default_target) = match forced_target {
+            Some(SelectionLanguage::Chinese) => {
+                (SelectionLanguage::English, SelectionLanguage::Chinese)
+            }
+            Some(SelectionLanguage::English) => {
+                (SelectionLanguage::Chinese, SelectionLanguage::English)
+            }
+            _ => match fb_language::detect_language(&combined) {
+                Some(ProcessLanguage::Chinese) => {
+                    (SelectionLanguage::Chinese, SelectionLanguage::English)
+                }
+                Some(ProcessLanguage::English) => {
+                    (SelectionLanguage::English, SelectionLanguage::Chinese)
+                }
+                _ => {
+                    self.capture.original = Some((revision, combined));
+                    self.capture_translation_ticket = None;
+                    return "已提取原文，未识别到中英文".into();
+                }
+            },
+        };
+        self.capture.original = Some((revision, combined));
+        self.capture.original_target = default_target;
+        self.capture.overlay_blocks = blocks;
+        self.capture.show_translation_overlay = true;
+        self.capture.pending_block_translations.clear();
+        self.capture.active_block_index = None;
+        #[cfg(not(test))]
+        if !self
+            .language
+            .client
+            .as_ref()
+            .is_some_and(|client| client.supports_target(process_language(default_target)))
+        {
+            self.capture.overlay_blocks.clear();
+            self.capture_translation_ticket = None;
+            return "已提取原文，离线翻译资源不可用".into();
+        }
+        for (idx, block) in self.capture.overlay_blocks.iter().enumerate() {
+            let block_source = match fb_language::detect_language(&block.source) {
+                Some(ProcessLanguage::Chinese) if default_target == SelectionLanguage::English => {
+                    SelectionLanguage::Chinese
+                }
+                Some(ProcessLanguage::English) if default_target == SelectionLanguage::Chinese => {
+                    SelectionLanguage::English
+                }
+                _ => default_source,
+            };
+            self.capture
+                .pending_block_translations
+                .push_back((idx, block_source, default_target));
+        }
+        self.dispatch_next_block_translation(capture, revision)
+    }
+    pub(crate) fn dispatch_next_block_translation(
+        &mut self,
+        capture: CaptureId,
+        revision: Revision,
+    ) -> String {
+        while let Some((idx, source, target)) = self.capture.pending_block_translations.pop_front()
+        {
+            let Some(text) = self
+                .capture
+                .overlay_blocks
+                .get(idx)
+                .map(|b| b.source.clone())
+            else {
+                continue;
+            };
+            self.language.sequence += 1;
+            let ticket = Ticket::new(
+                1,
+                capture.value(),
+                revision.value(),
+                (1 << 63) | self.language.sequence,
+            );
+            self.capture.active_block_index = Some(idx);
+            self.capture_translation_ticket = Some((ticket, capture, revision, false));
+            if self
+                .language
+                .submit(SelectionTranslationRequest {
+                    ticket,
+                    source,
+                    target,
+                    text,
+                })
+                .is_err()
+            {
+                self.capture.active_block_index = None;
+                self.capture.pending_block_translations.clear();
+                self.capture_translation_ticket = None;
+                return "已保留原文，翻译暂不可用".into();
+            }
+            return "截图已捕获，正在翻译".into();
+        }
+        self.capture.active_block_index = None;
+        self.capture_translation_ticket = None;
+        "截图翻译完成".into()
+    }
+    pub(crate) fn flip_translation_target(&mut self) -> String {
+        let Some(capture) = self.capture.active_capture else {
+            return "编辑器未打开".into();
+        };
+        let Some(editor) = self.capture.editor() else {
+            return "请先框选".into();
+        };
+        let revision = editor.language_revision();
+        let next_target = match self.capture.original_target {
+            SelectionLanguage::Chinese => SelectionLanguage::English,
+            _ => SelectionLanguage::Chinese,
+        };
+        let next_source = match next_target {
+            SelectionLanguage::Chinese => SelectionLanguage::English,
+            _ => SelectionLanguage::Chinese,
+        };
+        self.cancel_pending_capture();
+        self.capture.original_target = next_target;
+        if !self.capture.overlay_blocks.is_empty() {
+            for block in &mut self.capture.overlay_blocks {
+                block.translation = None;
+            }
+            if let Some(editor) = self.capture.editor_mut() {
+                editor.clear_language_result();
+                editor.output_options_changed();
+                let next_rev = editor.revision();
+                let _ = self.capture.rebuild_composite(next_rev);
+                self.capture.submit = Some(fb_image::SubmissionProtocol::new(next_rev));
+            }
+            for idx in 0..self.capture.overlay_blocks.len() {
+                self.capture
+                    .pending_block_translations
+                    .push_back((idx, next_source, next_target));
+            }
+            return self.dispatch_next_block_translation(capture, revision);
+        }
+        if let Some((orig_rev, text)) = self.capture.original.clone()
+            && orig_rev == revision
+            && !text.trim().is_empty()
+        {
+            self.language.sequence += 1;
+            let ticket = Ticket::new(
+                1,
+                capture.value(),
+                revision.value(),
+                (1 << 63) | self.language.sequence,
+            );
+            self.capture_translation_ticket = Some((ticket, capture, revision, false));
+            if self
+                .language
+                .submit(SelectionTranslationRequest {
+                    ticket,
+                    source: next_source,
+                    target: next_target,
+                    text,
+                })
+                .is_err()
+            {
+                self.capture_translation_ticket = None;
+                return "已保留原文，翻译暂不可用".into();
+            }
+            return "正在切换方向重新翻译".into();
+        }
+        "请先提取或翻译文字".into()
     }
     pub(crate) fn translate_original(
         &mut self,
@@ -377,6 +592,9 @@ impl Runtime {
             };
             self.capture_translation_ticket = None;
             let status = match outcome {
+                Outcome::RecognizedLines(lines) => {
+                    self.start_block_translations(capture, revision, lines, None)
+                }
                 Outcome::Recognized(text) if text.trim().is_empty() => {
                     "未识别到文字，可重新框选".into()
                 }
@@ -392,8 +610,43 @@ impl Runtime {
                     "已提取文字，可更正和复制".into()
                 }
                 Outcome::Translated(text) => {
-                    events.push(RuntimeLanguageEvent::CaptureTranslation { text, revision });
-                    continue;
+                    if let Some(idx) = self.capture.active_block_index.take() {
+                        if self.capture.editor().map(EditorSession::language_revision)
+                            == Some(revision)
+                            && let Some(block) = self.capture.overlay_blocks.get_mut(idx)
+                        {
+                            block.translation = Some(text);
+                            if let Some(editor) = self.capture.editor_mut() {
+                                editor.output_options_changed();
+                                let next_rev = editor.revision();
+                                let _ = self.capture.rebuild_composite(next_rev);
+                                self.capture.submit =
+                                    Some(fb_image::SubmissionProtocol::new(next_rev));
+                            }
+                            if !self.capture.pending_block_translations.is_empty() {
+                                let status =
+                                    self.dispatch_next_block_translation(capture, revision);
+                                events.push(RuntimeLanguageEvent::Status(status));
+                                continue;
+                            }
+                            let combined = self
+                                .capture
+                                .overlay_blocks
+                                .iter()
+                                .filter_map(|b| b.translation.as_deref())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            events.push(RuntimeLanguageEvent::CaptureTranslation {
+                                text: combined,
+                                revision,
+                            });
+                            continue;
+                        }
+                    } else {
+                        events.push(RuntimeLanguageEvent::CaptureTranslation { text, revision });
+                        continue;
+                    }
+                    "已忽略过期截图翻译结果".into()
                 }
                 Outcome::Timeout => "本地处理超时，可重试".into(),
                 Outcome::Unavailable if self.capture.original.is_some() => {
@@ -437,7 +690,10 @@ impl Runtime {
 /// Construct process state without reading a selection. Reading starts only after a shortcut.
 pub fn startup() -> Runtime {
     #[cfg(windows)]
-    fb_image::install_glyph_rasterizer(fb_win::glyphs::rasterize);
+    {
+        fb_image::install_glyph_rasterizer(fb_win::glyphs::rasterize);
+        fb_image::install_sized_glyph_rasterizer(fb_win::glyphs::rasterize_sized);
+    }
     let capture = {
         #[cfg(all(windows, not(test)))]
         {

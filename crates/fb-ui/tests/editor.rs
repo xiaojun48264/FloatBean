@@ -1,5 +1,8 @@
-use fb_core::{RectPx, Revision};
-use fb_ui::{EditorCommand, EditorSnapshot, EditorTool, PhysicalSelection, editor_overlay_view};
+use fb_core::{RectPx, Revision, TextBlock};
+use fb_ui::{
+    CaptureIntent, EditorCommand, EditorSnapshot, EditorTool, PhysicalSelection, PostSelectAction,
+    editor_overlay_view,
+};
 
 #[test]
 fn physical_drag_is_clamped_and_uses_half_open_pixels() {
@@ -50,7 +53,7 @@ fn screenshot_outputs_are_reachable_with_a_full_height_preview() {
     rt.frame(0.0);
     for key in ["editor-cancel", "editor-copy", "editor-submit-png"] {
         let (x, y) = rt.find(key).unwrap();
-        assert!(y <= 664.0, "{key} is clipped at {y}");
+        assert!(y <= 672.0, "{key} is clipped at {y}");
         if key == "editor-copy" {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -61,7 +64,7 @@ fn screenshot_outputs_are_reachable_with_a_full_height_preview() {
 }
 
 #[test]
-fn frozen_selection_has_eight_adjustable_handles_before_confirm() {
+fn frozen_selection_has_eight_adjustable_handles_and_pixpin_floating_toolbar() {
     let mut state = EditorSnapshot::new(100, 100, Revision::new(1));
     state.selecting = true;
     state.set_screenshot_available(true);
@@ -73,12 +76,19 @@ fn frozen_selection_has_eight_adjustable_handles_before_confirm() {
         rune::Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let (x, y) = rt.find("editor-pixel-grid").unwrap();
-    rt.pointer_down(x - 64.0, y - 64.0);
-    rt.pointer_move(x + 64.0, y + 64.0);
-    rt.pointer_up(x + 64.0, y + 64.0);
+    let [gx0, gy0, gw, gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let cx = gx0 + gw * 0.5;
+    let cy = gy0 + gh * 0.5;
+    let scale = gw / 100.0;
+    // Drag a 40x40 selection centered at (50, 50) => [30..70, 30..70]
+    rt.pointer_down(cx - 20.0 * scale, cy - 20.0 * scale);
+    rt.pointer_move(cx + 20.0 * scale, cy + 20.0 * scale);
+    rt.pointer_up(cx + 20.0 * scale, cy + 20.0 * scale);
     rt.frame(0.016);
     assert!(rt.state.take_commands().is_empty());
+    assert_eq!(rt.state.selection(), RectPx::new(30, 30, 40, 40));
+
+    // All 8 grips resize smoothly in physical pixels
     for (i, (dx, dy)) in [
         (-1, -1),
         (0, -1),
@@ -95,8 +105,8 @@ fn frozen_selection_has_eight_adjustable_handles_before_confirm() {
         let key = format!("crop-grip-{i}");
         for sign in [1, -1] {
             let (gx, gy) = rt.find(&key).unwrap();
-            let ex = gx + (sign * dx * 32) as f32;
-            let ey = gy + (sign * dy * 32) as f32;
+            let ex = gx + (sign * dx * 10) as f32 * scale;
+            let ey = gy + (sign * dy * 10) as f32 * scale;
             rt.pointer_down(gx, gy);
             rt.pointer_move(ex, ey);
             rt.pointer_up(ex, ey);
@@ -114,17 +124,112 @@ fn frozen_selection_has_eight_adjustable_handles_before_confirm() {
             );
         }
     }
-    rt.pointer_down(x + 64.0, y + 64.0);
-    rt.pointer_move(x + 96.0, y + 96.0);
-    rt.pointer_up(x + 96.0, y + 96.0);
-    rt.frame(0.016);
-    let (x, y) = rt.find("confirm-crop").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
+
+    // PixPin floating toolbar is immediately anchored and clicking Copy commits + copies in 1 step
+    let (copy_x, copy_y) = rt.find("editor-copy").unwrap();
+    assert!(copy_x < 900.0 && copy_y < 680.0);
+    rt.pointer_down(copy_x, copy_y);
+    rt.pointer_up(copy_x, copy_y);
     rt.frame(0.016);
     assert_eq!(
         rt.state.take_commands(),
-        [EditorCommand::Select(RectPx::new(30, 30, 50, 50))]
+        [EditorCommand::CommitSelection {
+            rect: RectPx::new(30, 30, 40, 40),
+            next: PostSelectAction::CopyPng,
+        }]
+    );
+}
+
+#[test]
+fn right_click_clears_selection_first_and_cancels_on_second_click() {
+    let mut state = EditorSnapshot::new(100, 100, Revision::new(1));
+    state.selecting = true;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![128; 40000]);
+    state.set_crop_for_preview(RectPx::new(20, 20, 40, 40));
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("editor-pixel-grid").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.016);
+    assert!(rt.state.crop_rect().is_none());
+    assert!(rt.state.take_commands().is_empty());
+
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.take_commands(), [EditorCommand::Cancel]);
+}
+
+#[test]
+fn translate_intent_drag_release_commits_selection_immediately() {
+    let mut state = EditorSnapshot::new(100, 100, Revision::new(1));
+    state.selecting = true;
+    state.intent = CaptureIntent::Translate;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![128; 40000]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let [gx0, gy0, gw, _gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let scale = gw / 100.0;
+    rt.pointer_down(gx0 + 10.0 * scale, gy0 + 20.0 * scale);
+    rt.pointer_move(gx0 + 60.0 * scale, gy0 + 50.0 * scale);
+    rt.pointer_up(gx0 + 60.0 * scale, gy0 + 50.0 * scale);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::Select(RectPx::new(10, 20, 50, 30))]
+    );
+}
+
+#[test]
+fn in_place_translation_blocks_render_over_crop_and_toggle_cleanly() {
+    let mut state = EditorSnapshot::new(400, 200, Revision::new(2));
+    state.set_screenshot_available(true);
+    state.can_translate = true;
+    state.set_preview_pixels(vec![240; 400 * 200 * 4]);
+    state.overlay_blocks = vec![
+        TextBlock::new(RectPx::new(20, 24, 180, 28), "Request timed out.")
+            .with_translation("请求超时。"),
+        TextBlock::new(RectPx::new(20, 90, 220, 32), "Please try again later.")
+            .with_translation("请稍后重试。"),
+    ];
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let grid = rt.presented("editor-pixel-grid").unwrap().0;
+    let b0 = rt.presented("translation-overlay-0").unwrap().0;
+    let b1 = rt.presented("translation-overlay-1").unwrap().0;
+    assert!(b0[0] >= grid[0] && b0[1] >= grid[1] && b0[1] < b1[1]);
+    assert!(b1[0] + b1[2] <= grid[0] + grid[2] + 1.0);
+    assert!(rt.find("editor-flip-target").is_some());
+    assert!(rt.find("editor-toggle-overlay").is_some());
+
+    // Toggling in-place overlay hides the overlaid blocks and emits ToggleTranslationOverlay
+    let (tx, ty) = rt.find("editor-toggle-overlay").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    assert!(!rt.state.show_translation_overlay);
+    assert!(rt.find("translation-overlay-0").is_none());
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ToggleTranslationOverlay]
     );
 }
 
@@ -141,12 +246,15 @@ fn drag_on_the_image_emits_one_local_mask_only_on_release() {
         rune::Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    let (x, y) = rt.find("editor-pixel-grid").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_move(x + 32.0, y + 32.0);
+    let [gx0, gy0, gw, _gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let scale = gw / 100.0;
+    let sx = gx0 + 50.0 * scale;
+    let sy = gy0 + 50.0 * scale;
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 10.0 * scale, sy + 10.0 * scale);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.take_commands().is_empty());
-    rt.pointer_up(x + 32.0, y + 32.0);
+    rt.pointer_up(sx + 10.0 * scale, sy + 10.0 * scale);
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.take_commands(),
@@ -191,11 +299,10 @@ fn editor_view_exposes_tools_history_submission_and_status() {
 }
 
 #[test]
-fn editor_shows_only_available_curves_and_requires_explicit_text_attachment() {
+fn editor_omits_performance_overlay_controls_and_requires_explicit_text_attachment() {
     let mut state = EditorSnapshot::new(100, 100, Revision::new(3));
     state.set_screenshot_available(true);
     state.set_preview_pixels(vec![255; 40000]);
-    state.chart_available[2] = true;
     state.set_original(Revision::new(3), "测试原文");
     let mut rt = rune::Runtime::new(
         state,
@@ -204,11 +311,12 @@ fn editor_shows_only_available_curves_and_requires_explicit_text_attachment() {
         rune::Env::new(false, 1.),
     );
     rt.frame(0.);
+    assert!(rt.find("performance-toggle").is_none());
+    assert!(rt.find("editor-perf-bar").is_none());
     assert!(rt.find("chart-0").is_none());
     assert!(rt.find("editor-original").is_some());
     assert!(rt.state.take_commands().is_empty());
     for (key, command) in [
-        ("chart-2", EditorCommand::ToggleChart(2)),
         (
             "attach-language",
             EditorCommand::ToggleLanguage("测试原文".into()),
@@ -309,4 +417,123 @@ fn editor_canvas_retains_full_resolution_color_data() {
         &runtime.state.preview_pixels()[..8],
         &[255, 0, 0, 255, 0, 255, 0, 255]
     );
+}
+
+#[test]
+fn single_click_before_selection_captures_full_screen() {
+    // Screenshot intent: single click selects full screen and exposes floating toolbar
+    let mut state = EditorSnapshot::new(100, 80, Revision::new(1));
+    state.selecting = true;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![128; 100 * 80 * 4]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("editor-pixel-grid").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.crop_rect(), Some(RectPx::new(0, 0, 100, 80)));
+    assert!(rt.find("editor-copy").is_some());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Translate intent: single click immediately commits full screen for translation
+    let mut tr = EditorSnapshot::new(100, 80, Revision::new(1));
+    tr.selecting = true;
+    tr.intent = CaptureIntent::Translate;
+    tr.set_screenshot_available(true);
+    tr.set_preview_pixels(vec![128; 100 * 80 * 4]);
+    let mut rt = rune::Runtime::new(
+        tr,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("editor-pixel-grid").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::Select(RectPx::new(0, 0, 100, 80))]
+    );
+}
+
+#[test]
+fn clicking_tool_during_selection_does_not_reload_and_draws_live_before_release() {
+    let mut state = EditorSnapshot::new(100, 100, Revision::new(1));
+    state.selecting = true;
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![200; 100 * 100 * 4]);
+    state.set_crop_for_preview(RectPx::new(10, 10, 80, 80));
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Clicking Rectangle tool switches tool locally with ZERO command / image reload
+    let (tx, ty) = rt.find("editor-tool-rectangle").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    assert_eq!(rt.state.tool(), EditorTool::Rectangle);
+    assert!(rt.state.take_commands().is_empty());
+
+    // Dragging inside the selection shows live preview BEFORE release
+    let [gx0, gy0, gw, _gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let scale = gw / 100.0;
+    rt.pointer_down(gx0 + 20.0 * scale, gy0 + 20.0 * scale);
+    rt.pointer_move(gx0 + 50.0 * scale, gy0 + 40.0 * scale);
+    rt.frame(0.016);
+    assert!(rt.find("live-annotation-draft").is_some());
+    assert!(rt.state.take_commands().is_empty());
+
+    // Releasing commits selection + local rectangle atomically and retains pending overlay
+    rt.pointer_up(gx0 + 50.0 * scale, gy0 + 40.0 * scale);
+    rt.frame(0.016);
+    assert!(rt.state.pending_live_marks_len() == 1);
+    assert!(rt.find("pending-annotation-0").is_some());
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::CommitSelection {
+            rect: RectPx::new(10, 10, 80, 80),
+            next: PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Rectangle,
+                rect: RectPx::new(10, 10, 30, 20),
+            },
+        }]
+    );
+}
+
+#[test]
+fn text_tool_opens_inline_input_directly_on_canvas_at_click_point() {
+    let mut state = EditorSnapshot::new(200, 120, Revision::new(2));
+    state.set_tool(EditorTool::Text);
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![240; 200 * 120 * 4]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let [gx0, gy0, gw, gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let click_x = gx0 + gw * 0.25;
+    let click_y = gy0 + gh * 0.30;
+    rt.pointer_down(click_x, click_y);
+    rt.pointer_up(click_x, click_y);
+    rt.frame(0.016);
+    let [dx, dy, dw, dh] = rt.presented("editor-draft").unwrap().0;
+    assert!(dx >= gx0 && dx + dw <= gx0 + gw);
+    assert!(dy >= gy0 && dy + dh <= gy0 + gh);
+    assert!((dx - click_x).abs() < 12.0 && (dy - click_y).abs() < 12.0);
 }

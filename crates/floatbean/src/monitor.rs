@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::capture::RuntimeClock;
 use crate::desktop::wake_runtime;
 use fb_core::{MonoTime, MonotonicClock};
+#[cfg(test)]
 use fb_image::{FrozenMetricsSnapshot as Frozen, MetricKind as ImageMetric, MetricUnit as Unit};
 use fb_metrics::{DeviceIdentity as Device, DeviceKind as Kind, MetricKind as M, MetricsSnapshot};
 use fb_ui::{MonitorAction, MonitorView};
@@ -26,6 +27,7 @@ const PRIMARY: [M; 5] = [
     M::DiskActivityFraction,
     M::NetworkReceiveBytesPerSecond,
 ];
+#[cfg(test)]
 const METRICS: [(usize, M, ImageMetric); 8] = [
     (0, M::CpuTotal, ImageMetric::CpuTotal),
     (1, M::MemoryFraction, ImageMetric::MemoryFraction),
@@ -56,6 +58,7 @@ const METRICS: [(usize, M, ImageMetric); 8] = [
         ImageMetric::NetworkTransmitBytesPerSecond,
     ),
 ];
+#[cfg(test)]
 pub fn group(metric: ImageMetric) -> Option<usize> {
     METRICS.iter().find(|(_, _, m)| *m == metric).map(|x| x.0)
 }
@@ -301,6 +304,7 @@ impl Data {
         }
         view
     }
+    #[cfg(test)]
     fn freeze(&self, at: MonoTime, picks: &Picks) -> Frozen {
         let series = METRICS
             .into_iter()
@@ -345,22 +349,6 @@ impl Data {
     }
 }
 
-pub struct Trigger {
-    at: MonoTime,
-    local: String,
-    data: Option<Arc<Data>>,
-    picks: Picks,
-}
-impl Trigger {
-    pub fn resolve(self) -> Frozen {
-        self.data
-            .map_or_else(
-                || Frozen::new(self.at, Vec::new()),
-                |data| data.freeze(self.at, &self.picks),
-            )
-            .with_local_time(self.local)
-    }
-}
 pub struct Monitor {
     cpu_page: usize,
     clock: RuntimeClock,
@@ -490,22 +478,6 @@ impl Monitor {
         view.paused = self.paused.load(Ordering::Acquire);
         Some(view)
     }
-    pub fn freeze(&self) -> Trigger {
-        let (at, data) = {
-            let slot = self.latest.lock().unwrap();
-            (self.clock.now(), slot.clone())
-        };
-        #[cfg(windows)]
-        let local = fb_win::metrics::local_time();
-        #[cfg(not(windows))]
-        let local = format!("{}ms", at.as_millis());
-        Trigger {
-            at,
-            local,
-            data,
-            picks: self.picks,
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -607,9 +579,11 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::CaptureRuntime;
+    #[cfg(windows)]
     use crate::capture::RuntimeCaptureFrames;
-    use crate::editor::{build_editor_snapshot, handle_editor_command};
-    use crate::{CaptureRuntime, EditorCommand, startup};
+    #[cfg(windows)]
     use fb_core::Revision;
     #[test]
     fn rates_and_disk_totals_preserve_small_values_and_gaps() {
@@ -789,16 +763,11 @@ mod tests {
                     })
                     .count();
                 missing += usize::from(groups != 5);
-                runtime.performance = Some(frozen);
                 let before = start.elapsed();
                 runtime.capture(Revision::new(second)).unwrap();
                 assert!(runtime.editor().is_some());
                 runtime.cancel_editor();
-                assert!(
-                    !runtime.capture_active()
-                        && runtime.editor().is_none()
-                        && runtime.performance.is_none()
-                );
+                assert!(!runtime.capture_active() && runtime.editor().is_none());
                 cycle_ms = (start.elapsed() - before).as_millis();
                 cycles += 1;
             }
@@ -893,38 +862,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn chart_roundtrip_has_no_effect_after_deselection() {
-        let mut runtime = startup();
-        let clock = fb_core::TestClock::new(100);
-        let mut collector = fb_metrics::MetricsCollector::new(clock);
-        let device = Device::memory(98765, fb_core::DeviceGeneration::new(8));
-        collector.sample_memory(device, fb_core::MemoryCounterSnapshot::new(100, 60));
-        let data = Data {
-            interfaces: Default::default(),
-            logical: vec![],
-            free_gib: Default::default(),
-            snapshot: collector.snapshot(),
-            devices: vec![device],
-        };
-        let frozen = data.freeze(MonoTime::from_millis(101), &[None; 5]);
-        assert_ne!(frozen.series()[0].device().id, 98765);
-        runtime.capture.performance = Some(frozen);
-        runtime.capture.capture(Revision::new(5)).unwrap();
-        let plain = runtime.capture.submit_png(Revision::new(5)).unwrap();
-        assert_eq!(
-            build_editor_snapshot(&runtime).chart_available,
-            [false, true, false, false, false]
-        );
-        handle_editor_command(&mut runtime, EditorCommand::TogglePerformance);
-        let preview = runtime.capture.last_composite().unwrap();
-        assert_eq!(preview.attached_metrics(), &[ImageMetric::MemoryFraction]);
-        let version = preview.revision();
-        assert_ne!(runtime.capture.submit_png(version).unwrap(), plain);
-        handle_editor_command(&mut runtime, EditorCommand::ToggleChart(1));
-        let version = runtime.capture.current_revision().unwrap();
-        assert_eq!(runtime.capture.submit_png(version).unwrap(), plain);
-    }
     #[test]
     fn frozen_export_uses_only_selected_devices_and_trigger_window() {
         let clock = fb_core::TestClock::new(100);

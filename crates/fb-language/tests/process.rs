@@ -3,8 +3,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use fb_wire::{
-    FrameHeader, HEADER_LEN, HandshakePayload, MessageType, PROTOCOL_VERSION,
-    decode_translate_result_payload, encode_ocr_payload, encode_translate_request_payload,
+    FrameHeader, HEADER_LEN, HandshakePayload, MessageType, OcrLinePayload, PROTOCOL_VERSION,
+    decode_ocr_layout_result_payload, decode_translate_result_payload, encode_ocr_payload,
+    encode_translate_request_payload,
 };
 
 fn frame(
@@ -182,4 +183,81 @@ fn installed_process_echoes_handshake_and_cancel() {
     assert_eq!(HandshakePayload::decode(&frames[0].1).unwrap().epoch, 7);
     assert_eq!(frames[1].0.message_type, MessageType::CancelAck);
     assert_eq!(frames[1].0.job, 3);
+}
+
+#[test]
+fn fixture_round_trips_ocr_layout_lines_with_exact_coordinates() {
+    struct LayoutRecognizer(Vec<fb_language::OcrLine>);
+    impl fb_language::Recognizer for LayoutRecognizer {
+        fn recognize(
+            &mut self,
+            _crop: &fb_language::MaskedCrop,
+        ) -> Result<String, fb_language::OcrFailure> {
+            Ok(String::new())
+        }
+        fn recognize_lines(
+            &mut self,
+            _crop: &fb_language::MaskedCrop,
+        ) -> Result<Vec<fb_language::OcrLine>, fb_language::OcrFailure> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let epoch = 11;
+    let handshake = HandshakePayload::new(PROTOCOL_VERSION, epoch, true, false).encode();
+    let crop = encode_ocr_payload(2, 2, &[255; 16]).unwrap();
+    let mut input = frame(MessageType::Handshake, epoch, 0, 0, 0, &handshake);
+    input.extend(frame(MessageType::OcrLayout, epoch, 9, 10, 12, &crop));
+
+    let expected_lines = vec![
+        fb_language::OcrLine {
+            x: 12,
+            y: 34,
+            width: 120,
+            height: 24,
+            text: "Hello".into(),
+        },
+        fb_language::OcrLine {
+            x: 14,
+            y: 64,
+            width: 88,
+            height: 22,
+            text: "浮豆".into(),
+        },
+    ];
+    let mut out = Vec::new();
+    fb_language::run_language_process_with_service(
+        input.as_slice(),
+        &mut out,
+        LayoutRecognizer(expected_lines),
+        None::<fb_language::TranslationService<fb_language::DeterministicTranslator>>,
+    )
+    .unwrap();
+
+    let frames = read_frames(&out);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1].0.message_type, MessageType::Result);
+    assert_eq!(frames[1].0.session, 9);
+    assert_eq!(frames[1].0.revision, 10);
+    assert_eq!(frames[1].0.job, 12);
+    let decoded = decode_ocr_layout_result_payload(&frames[1].1).unwrap();
+    assert_eq!(
+        decoded,
+        vec![
+            OcrLinePayload {
+                x: 12,
+                y: 34,
+                width: 120,
+                height: 24,
+                text: "Hello",
+            },
+            OcrLinePayload {
+                x: 14,
+                y: 64,
+                width: 88,
+                height: 22,
+                text: "浮豆",
+            },
+        ]
+    );
 }

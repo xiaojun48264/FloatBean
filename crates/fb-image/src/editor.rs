@@ -22,7 +22,9 @@ pub enum AnnotationKind {
     Rectangle,
     Ellipse,
     Arrow,
+    DirectedArrow { start: (i32, i32), end: (i32, i32) },
     Brush,
+    Freehand(Vec<(i32, i32)>),
     Text(String),
 }
 
@@ -257,6 +259,11 @@ impl EditorSession {
         {
             return Err(EditError::EmptyText);
         }
+        if let AnnotationKind::Freehand(points) = &kind
+            && points.is_empty()
+        {
+            return Err(EditError::ZeroAreaSelection);
+        }
         if !rect_within_extent(rect, self.extent) {
             return Err(EditError::OutOfBounds);
         }
@@ -292,6 +299,23 @@ impl EditorSession {
             return Err(EditError::OutOfBounds);
         }
         if mark.rect != rect {
+            let dx = rect.x - mark.rect.x;
+            let dy = rect.y - mark.rect.y;
+            match &mut mark.kind {
+                AnnotationKind::DirectedArrow { start, end } => {
+                    start.0 = start.0.saturating_add(dx);
+                    start.1 = start.1.saturating_add(dy);
+                    end.0 = end.0.saturating_add(dx);
+                    end.1 = end.1.saturating_add(dy);
+                }
+                AnnotationKind::Freehand(points) => {
+                    for p in points {
+                        p.0 = p.0.saturating_add(dx);
+                        p.1 = p.1.saturating_add(dy);
+                    }
+                }
+                _ => {}
+            }
             mark.rect = rect;
             self.commit_edit(InvalidationReason::AnnotationChanged);
         }

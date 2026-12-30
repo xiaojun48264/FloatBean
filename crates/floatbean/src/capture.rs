@@ -14,7 +14,6 @@ use fb_image::{
 use fb_ui::{DesktopSurface, DesktopSurfaceBridge};
 
 use crate::editor::{StickerCopy, save_selected};
-use crate::monitor;
 
 /// A deterministic capture adapter used by the desktop runtime until the Windows frame source
 /// is installed. It exercises the same capture, editor, and composition contracts without
@@ -310,8 +309,6 @@ impl FrameSource for RuntimeCaptureFrames {
 
 #[derive(Debug)]
 pub struct CaptureRuntime {
-    pub(crate) performance: Option<fb_image::FrozenMetricsSnapshot>,
-    pub(crate) charts: [bool; 5],
     pub(crate) sticker_bridge: Option<DesktopSurfaceBridge>,
     pub(crate) clock: RuntimeClock,
     pub(crate) topology: DisplayTopology,
@@ -323,6 +320,16 @@ pub struct CaptureRuntime {
     pub(crate) next_capture: u64,
     pub(crate) last_receipt: Option<RuntimeCaptureReceipt>,
     pub(crate) frozen_frame: Option<DesktopFrame>,
+    pub(crate) capture_intent: fb_ui::CaptureIntent,
+    pub(crate) display_id: Option<u64>,
+    pub(crate) display_extent: (u32, u32),
+    pub(crate) display_scale_percent: u32,
+    pub(crate) crop_origin: (i32, i32),
+    pub(crate) overlay_blocks: Vec<fb_core::TextBlock>,
+    pub(crate) show_translation_overlay: bool,
+    pub(crate) pending_block_translations:
+        std::collections::VecDeque<(usize, SelectionLanguage, SelectionLanguage)>,
+    pub(crate) active_block_index: Option<usize>,
     pub(crate) translate_after_selection: Option<Ticket>,
     pub(crate) last_editor: Option<EditorSession>,
     pub(crate) last_composite: Option<Composite>,
@@ -373,8 +380,6 @@ impl Default for CaptureRuntime {
     fn default() -> Self {
         Self {
             sticker_bridge: None,
-            performance: None,
-            charts: [false; 5],
             clock: RuntimeClock::default(),
             topology: DisplayTopology::new(
                 1,
@@ -388,6 +393,15 @@ impl Default for CaptureRuntime {
             next_capture: 1,
             last_receipt: None,
             frozen_frame: None,
+            capture_intent: fb_ui::CaptureIntent::Screenshot,
+            display_id: None,
+            display_extent: (0, 0),
+            display_scale_percent: 100,
+            crop_origin: (0, 0),
+            overlay_blocks: Vec::new(),
+            show_translation_overlay: true,
+            pending_block_translations: std::collections::VecDeque::new(),
+            active_block_index: None,
             translate_after_selection: None,
             last_editor: None,
             last_composite: None,
@@ -511,13 +525,20 @@ impl CaptureRuntime {
         self.restore_capture_surfaces();
         self.active_capture = None;
         self.last_receipt = None;
-        self.performance = None;
-        self.charts = [false; 5];
         self.original = None;
         self.attach_language = false;
         self.last_snapshot = None;
         self.last_target = None;
         self.frozen_frame = None;
+        self.capture_intent = fb_ui::CaptureIntent::Screenshot;
+        self.display_id = None;
+        self.display_extent = (0, 0);
+        self.display_scale_percent = 100;
+        self.crop_origin = (0, 0);
+        self.overlay_blocks.clear();
+        self.show_translation_overlay = true;
+        self.pending_block_translations.clear();
+        self.active_block_index = None;
         self.translate_after_selection = None;
         self.last_editor = None;
         self.last_composite = None;
@@ -552,21 +573,9 @@ impl CaptureRuntime {
         let crop = editor
             .masked_crop()
             .map_err(|_| fb_image::EditError::Cancelled)?;
-        let mut request =
-            CompositeRequest::new(crop, revision).map_err(|_| fb_image::EditError::Cancelled)?;
-        if let Some(frozen) = &self.performance
-            && self.charts.iter().any(|v| *v)
-        {
-            let metrics = frozen
-                .series()
-                .iter()
-                .map(|s| s.metric())
-                .filter(|m| monitor::group(*m).is_some_and(|i| self.charts[i]));
-            request = request
-                .with_performance(frozen.clone())
-                .with_metrics(metrics)
-                .map_err(|_| fb_image::EditError::Cancelled)?;
-        }
+        let mut request = CompositeRequest::new(crop, revision)
+            .map_err(|_| fb_image::EditError::Cancelled)?
+            .with_annotation_scale(self.display_scale_percent);
         if self
             .original
             .as_ref()
@@ -574,6 +583,14 @@ impl CaptureRuntime {
         {
             self.original = None;
             self.attach_language = false;
+            self.overlay_blocks.clear();
+            self.pending_block_translations.clear();
+            self.active_block_index = None;
+        }
+        if self.show_translation_overlay
+            && self.overlay_blocks.iter().any(|b| b.translation.is_some())
+        {
+            request = request.with_overlay_blocks(self.overlay_blocks.clone());
         }
         if self.attach_language {
             let text = editor
@@ -657,6 +674,11 @@ impl CaptureRuntime {
                 return Err(fb_image::EditError::OutOfBounds);
             }
             let frame = self.frozen_frame.take().unwrap();
+            self.crop_origin = (rect.x, rect.y);
+            self.overlay_blocks.clear();
+            self.pending_block_translations.clear();
+            self.active_block_index = None;
+            self.show_translation_overlay = true;
             self.last_editor = Some(EditorSession::new(
                 PixelExtent::new(frame.width, frame.height),
                 frame.rgba8,
@@ -679,6 +701,13 @@ impl CaptureRuntime {
             });
         }
         editor.select_crop(rect)?;
+        self.crop_origin = (
+            self.crop_origin.0.saturating_add(rect.x),
+            self.crop_origin.1.saturating_add(rect.y),
+        );
+        self.overlay_blocks.clear();
+        self.pending_block_translations.clear();
+        self.active_block_index = None;
         let next_revision = editor.revision();
         self.rebuild_composite(next_revision)?;
         self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
@@ -864,7 +893,7 @@ impl CaptureRuntime {
         }
         let capture_id = CaptureId::new(self.next_capture);
         self.next_capture = self.next_capture.saturating_add(1);
-        let output = match &self.frames {
+        let mut output = match &self.frames {
             RuntimeCaptureFrames::Memory(_) | RuntimeCaptureFrames::Injected(_) => {
                 self.topology.outputs.first().copied()
             }
@@ -872,60 +901,58 @@ impl CaptureRuntime {
             RuntimeCaptureFrames::Windows(native) => self.topology.output(native.pointer_output()?),
         }
         .ok_or(CaptureError::DisplayUnavailable)?;
-        let series = self
-            .performance
-            .iter()
-            .flat_map(|f| f.series())
-            .map(|s| fb_core::MetricSeries {
-                device: s.device().id,
-                metric: format!("{:?}", s.metric()),
-                points: s
-                    .points()
-                    .iter()
-                    .map(|p| fb_core::Sample {
-                        at: p.at(),
-                        value: p.value(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let snapshot = Snapshot::at(
-            self.performance
-                .as_ref()
-                .map_or_else(|| self.clock.now(), |f| f.end_time()),
-            self.performance
-                .as_ref()
-                .and_then(|s| s.local_time())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("display-{}", output.id)),
-            series,
-        );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let session = match self.backend_status {
-            CaptureBackendStatus::Native(backend) => Some(backend.open()?),
-            _ => None,
-        };
         let secure = {
-            let mut coordinator =
-                CaptureCoordinator::new(self.clock.clone(), &mut self.overlays, &mut self.frames);
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(session) = session {
-                coordinator.capture_selected(
-                    capture_id.value(),
-                    capture_id,
-                    snapshot,
-                    |_, started| session.acquire(&self.clock, started, capture_id.value()),
-                )?
-            } else {
+            let attempt = |runtime: &mut Self,
+                           output_id: u64|
+             -> Result<fb_image::SecureCapture, CaptureError> {
+                let snapshot = Snapshot::at(
+                    runtime.clock.now(),
+                    format!("display-{output_id}"),
+                    Vec::new(),
+                );
+                let mut coordinator = CaptureCoordinator::new(
+                    runtime.clock.clone(),
+                    &mut runtime.overlays,
+                    &mut runtime.frames,
+                );
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(session) = match runtime.backend_status {
+                    CaptureBackendStatus::Native(backend) => Some(backend.open()?),
+                    _ => None,
+                } {
+                    return coordinator.capture_selected(
+                        capture_id.value(),
+                        capture_id,
+                        snapshot,
+                        |_, started| session.acquire(&runtime.clock, started, capture_id.value()),
+                    );
+                }
                 coordinator.capture_output(
-                    self.topology.clone(),
+                    runtime.topology.clone(),
                     capture_id,
-                    output.id,
+                    output_id,
                     snapshot,
-                )?
+                )
+            };
+            match attempt(self, output.id) {
+                Ok(secure) => secure,
+                #[cfg(windows)]
+                Err(CaptureError::TopologyChanged)
+                    if matches!(self.frames, RuntimeCaptureFrames::Windows(_)) =>
+                {
+                    let refreshed = fb_win::WindowsCapture::new()
+                        .map_err(|_| CaptureError::DisplayUnavailable)?;
+                    self.topology = refreshed.topology(self.topology.generation.saturating_add(1));
+                    let next_output = self
+                        .topology
+                        .output(refreshed.pointer_output()?)
+                        .ok_or(CaptureError::DisplayUnavailable)?;
+                    self.frames = RuntimeCaptureFrames::Windows(refreshed);
+                    output = next_output;
+                    attempt(self, output.id)?
+                }
+                Err(error) => return Err(error),
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            coordinator.capture_output(self.topology.clone(), capture_id, output.id, snapshot)?
         };
         let hidden = secure.hidden().to_vec();
         let target = secure.target();
@@ -937,6 +964,16 @@ impl CaptureRuntime {
             revision,
             extent,
         };
+        if self.backend_status != CaptureBackendStatus::OfflineMemory {
+            self.display_id = Some(output.id);
+            self.display_extent = (frame.width, frame.height);
+            self.display_scale_percent = u32::from(output.dpi_percent).max(100);
+        } else {
+            self.display_id = None;
+            self.display_extent = (0, 0);
+            self.display_scale_percent = 100;
+        }
+        self.crop_origin = (0, 0);
         if require_selection || self.backend_status != CaptureBackendStatus::OfflineMemory {
             self.frozen_frame = Some(frame);
             self.active_capture = Some(capture_id);

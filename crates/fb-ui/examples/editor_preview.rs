@@ -1,30 +1,27 @@
 //! Offline fixture for the production editor and related transient surfaces.
 //! No desktop capture or command dispatch.
-use fb_core::{RectPx, Revision};
+use fb_core::{RectPx, Revision, TextBlock};
 use fb_ui::{EditorSnapshot, EditorTool, editor_overlay_view};
 use rune::AppSpec;
 
 fn sample() -> EditorSnapshot {
-    let mut s = EditorSnapshot::new(640, 240, Revision::new(2));
-    let pixels: Vec<u8> = (0..640 * 240)
+    let mut s = EditorSnapshot::new(640, 280, Revision::new(2));
+    let pixels: Vec<u8> = (0..640 * 280)
         .flat_map(|i| {
             let (x, y) = (i % 640, i / 640);
             match (x, y) {
-                (32..=320, 52..=68) => [25, 44, 40, 255],
-                (32..=560, 102..=120) | (32..=420, 134..=148) => [98, 113, 110, 255],
-                (32..=168, 176..=208) => [35, 155, 113, 255],
+                (0..=639, 0..=44) => [24, 28, 34, 255],
+                (28..=320, 72..=96) => [25, 44, 40, 255],
+                (28..=560, 128..=154) | (28..=440, 162..=182) => [98, 113, 110, 255],
+                (28..=168, 210..=244) => [35, 155, 113, 255],
                 _ => [244, 248, 246, 255],
             }
         })
         .collect();
     s.set_preview_pixels(pixels);
     s.set_screenshot_available(true);
-    s.frozen_time = Some("14:31:22".into());
     s.set_tool(EditorTool::Arrow);
-    s.chart_available = [true; 5];
-    s.charts[0] = true;
-    s.charts[2] = true;
-    s.set_status("已选择 640 × 240 像素区域");
+    s.set_status("已选择 640 × 280 像素区域");
     s
 }
 
@@ -39,20 +36,38 @@ fn main() {
     rune::run(AppSpec::<EditorSnapshot> {
         scenes: &[
             ("edit", |_| {}),
-            ("select", |s| {
+            ("select-loupe", |s| {
                 s.selecting = true;
-                s.set_selection(RectPx::new(80, 40, 460, 150));
-                s.set_crop_for_preview(RectPx::new(80, 40, 460, 150));
+                s.set_pointer_for_preview((180, 110));
             }),
-            ("result", |s| {
+            ("select-toolbar", |s| {
+                s.selecting = true;
+                s.can_translate = true;
+                s.set_selection(RectPx::new(60, 36, 480, 170));
+                s.set_crop_for_preview(RectPx::new(60, 36, 480, 170));
+            }),
+            ("translate-overlay", |s| {
                 s.can_translate = true;
                 s.set_tool(EditorTool::Select);
                 s.set_original(
                     Revision::new(2),
-                    "The request timed out. Please try again later.",
+                    "Connection Settings\nThe request timed out. Please try again later.\nRetry",
                 );
-                s.set_translation("请求超时，请稍后重试。");
-                s.set_status("本地离线翻译完成 · Enter 直接复制图片，Esc 关闭译文");
+                s.set_translation("连接设置\n请求超时，请稍后重试。\n重试");
+                s.overlay_blocks = vec![
+                    TextBlock::new(RectPx::new(24, 10, 220, 26), "Connection Settings")
+                        .with_colors([24, 28, 34, 248], [245, 247, 250, 255])
+                        .with_translation("连接设置"),
+                    TextBlock::new(
+                        RectPx::new(28, 124, 532, 62),
+                        "The request timed out. Please try again later.",
+                    )
+                    .with_colors([244, 248, 246, 248], [20, 24, 28, 255])
+                    .with_translation("请求超时，请稍后重试。"),
+                    TextBlock::new(RectPx::new(28, 210, 140, 34), "Retry")
+                        .with_colors([35, 155, 113, 248], [255, 255, 255, 255])
+                        .with_translation("重试"),
+                ];
             }),
             ("ocr", |s| {
                 s.can_translate = false;
@@ -66,7 +81,7 @@ fn main() {
             ("loading", |s| {
                 s.can_translate = true;
                 s.recognizing = true;
-                s.set_status("正在本地识别并翻译…");
+                s.set_status("正在本地识别并原位翻译…");
             }),
             ("stale", |s| {
                 s.set_tool(EditorTool::Occlusion);

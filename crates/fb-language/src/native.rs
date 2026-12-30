@@ -1,6 +1,6 @@
 //! Only the language executable loads an engine. Resolve the versioned ABI from
 //! the installation directory, never from PATH or the document's directory.
-use fb_language::{MaskedCrop, OcrFailure, Recognizer};
+use fb_language::{MaskedCrop, OcrFailure, OcrLine, Recognizer};
 
 #[derive(Default)]
 pub struct NativeOcr {
@@ -26,6 +26,14 @@ impl Recognizer for NativeOcr {
         #[cfg(windows)]
         if let Some(engine) = &self.engine {
             return engine.run(crop);
+        }
+        let _ = crop;
+        Err(OcrFailure::ResourceMissing)
+    }
+    fn recognize_lines(&mut self, crop: &MaskedCrop) -> Result<Vec<OcrLine>, OcrFailure> {
+        #[cfg(windows)]
+        if let Some(engine) = &self.engine {
+            return engine.run_lines(crop);
         }
         let _ = crop;
         Err(OcrFailure::ResourceMissing)
@@ -56,6 +64,7 @@ mod loader {
     pub struct Engine {
         _module: Module,
         entry: Entry,
+        layout_entry: Option<Entry>,
         close: unsafe extern "C" fn(),
     }
     impl Drop for Engine {
@@ -84,11 +93,16 @@ mod loader {
             if unsafe { entry(0, 0, ptr::null(), ptr::null_mut(), 0) } != 0 {
                 return None;
             }
+            let layout_addr =
+                unsafe { GetProcAddress(handle, c"floatbean_ocr_layout_v1".as_ptr().cast()) };
+            let layout_entry = (!layout_addr.is_null())
+                .then(|| unsafe { std::mem::transmute::<*mut c_void, Entry>(layout_addr) });
             let close =
                 unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(release) };
             Some(Self {
                 _module: module,
                 entry,
+                layout_entry,
                 close,
             })
         }
@@ -109,5 +123,80 @@ mod loader {
             text.truncate(n as usize);
             String::from_utf8(text).map_err(|_| OcrFailure::Protocol)
         }
+        pub fn run_lines(&self, crop: &MaskedCrop) -> Result<Vec<OcrLine>, OcrFailure> {
+            let Some(layout_entry) = self.layout_entry else {
+                let text = self.run(crop)?;
+                return if text.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![OcrLine {
+                        x: 0,
+                        y: 0,
+                        width: crop.width(),
+                        height: crop.height(),
+                        text,
+                    }])
+                };
+            };
+            let mut buf = vec![0; fb_wire::MAX_TEXT_PAYLOAD];
+            let n = unsafe {
+                layout_entry(
+                    crop.width(),
+                    crop.height(),
+                    crop.rgba8().as_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            if n < 0 || n as usize > buf.len() {
+                return Err(OcrFailure::ProcessUnavailable);
+            }
+            decode_native_layout(&buf[..n as usize])
+        }
+    }
+
+    fn decode_native_layout(bytes: &[u8]) -> Result<Vec<OcrLine>, OcrFailure> {
+        if bytes.len() < 4 {
+            return Err(OcrFailure::Protocol);
+        }
+        let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        if count > fb_wire::MAX_OCR_LAYOUT_LINES {
+            return Err(OcrFailure::Protocol);
+        }
+        let mut lines = Vec::with_capacity(count);
+        let mut offset = 4usize;
+        for _ in 0..count {
+            let header_end = offset.checked_add(20).ok_or(OcrFailure::Protocol)?;
+            if header_end > bytes.len() {
+                return Err(OcrFailure::Protocol);
+            }
+            let x = i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            let y = i32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+            let width = u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+            let height = u32::from_le_bytes(bytes[offset + 12..offset + 16].try_into().unwrap());
+            let text_len =
+                u32::from_le_bytes(bytes[offset + 16..header_end].try_into().unwrap()) as usize;
+            let text_end = header_end
+                .checked_add(text_len)
+                .ok_or(OcrFailure::Protocol)?;
+            if text_end > bytes.len() {
+                return Err(OcrFailure::Protocol);
+            }
+            let text = std::str::from_utf8(&bytes[header_end..text_end])
+                .map_err(|_| OcrFailure::Protocol)?
+                .to_owned();
+            lines.push(OcrLine {
+                x,
+                y,
+                width,
+                height,
+                text,
+            });
+            offset = text_end;
+        }
+        if offset != bytes.len() {
+            return Err(OcrFailure::Protocol);
+        }
+        Ok(lines)
     }
 }

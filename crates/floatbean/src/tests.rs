@@ -822,3 +822,101 @@ fn desktop_handler_captures_and_translates_region_through_offline_bridge() {
     );
     assert!(statuses.iter().any(|status| status == "截图翻译完成"));
 }
+
+#[test]
+fn commit_selection_translate_overlays_blocks_in_place_and_preserves_crop_origin() {
+    let mut runtime = startup();
+    runtime.handle_capture_action(ShellAction::CaptureRegion, Ticket::new(1, 1, 7, 1));
+    assert_eq!(
+        build_editor_snapshot(&runtime).intent,
+        fb_ui::CaptureIntent::Screenshot
+    );
+    let rect = RectPx::new(0, 0, 24, 16);
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::CommitSelection {
+            rect,
+            next: fb_ui::PostSelectAction::TranslateOverlay,
+        },
+    );
+    let events = runtime.poll_language_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RuntimeLanguageEvent::CaptureTranslation { text, .. } if text == "你好"
+    )));
+    let snap = build_editor_snapshot(&runtime);
+    assert!(!snap.selecting);
+    assert_eq!(snap.crop_origin, (0, 0));
+    assert_eq!(snap.overlay_blocks.len(), 1);
+    assert_eq!(snap.overlay_blocks[0].translation.as_deref(), Some("你好"));
+    assert_eq!(
+        runtime.capture.last_composite().unwrap().extent(),
+        PixelExtent::new(24, 16)
+    );
+    let overlaid_pixels = runtime.capture.last_composite().unwrap().rgba8().to_vec();
+
+    // Toggling in-place overlay restores the clean original pixels without losing blocks
+    handle_editor_command(&mut runtime, EditorCommand::ToggleTranslationOverlay);
+    assert!(!runtime.capture.show_translation_overlay);
+    assert_ne!(
+        runtime.capture.last_composite().unwrap().rgba8(),
+        overlaid_pixels.as_slice()
+    );
+
+    // Adding an occlusion invalidates all overlaid blocks for privacy
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Occlusion,
+            rect: RectPx::new(0, 0, 6, 6),
+        },
+    );
+    assert!(runtime.capture.overlay_blocks.is_empty());
+}
+
+#[test]
+fn flip_translation_target_retranslates_all_overlay_blocks() {
+    let mut runtime = startup();
+    runtime.capture.capture(Revision::new(3)).unwrap();
+    handle_editor_command(&mut runtime, EditorCommand::TranslateSelection);
+    runtime.poll_language_events();
+    assert_eq!(runtime.capture.original_target, SelectionLanguage::Chinese);
+    assert_eq!(
+        runtime.capture.overlay_blocks[0].translation.as_deref(),
+        Some("你好")
+    );
+
+    handle_editor_command(&mut runtime, EditorCommand::FlipTranslationTarget);
+    assert_eq!(runtime.capture.original_target, SelectionLanguage::English);
+    let events = runtime.poll_language_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, RuntimeLanguageEvent::CaptureTranslation { .. }))
+    );
+    assert!(runtime.capture.overlay_blocks[0].translation.is_some());
+}
+
+#[test]
+fn commit_selection_with_directed_arrow_and_freehand_brush_renders_first_mark() {
+    let mut runtime = startup();
+    runtime.handle_capture_action(ShellAction::CaptureRegion, Ticket::new(1, 1, 7, 1));
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::CommitSelection {
+            rect: RectPx::new(10, 10, 60, 40),
+            next: fb_ui::PostSelectAction::ApplyDirectedArrow {
+                start: (45, 30),
+                end: (5, 5),
+            },
+        },
+    );
+    assert_eq!(runtime.capture.editor().unwrap().annotations().len(), 1);
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::ApplyBrushStroke {
+            points: vec![(2, 20), (12, 22), (24, 18)],
+        },
+    );
+    assert_eq!(runtime.capture.editor().unwrap().annotations().len(), 2);
+}

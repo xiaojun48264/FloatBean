@@ -1,6 +1,7 @@
-//! Editor keyboard navigation and shortcut unit tests.
+//! Editor keyboard navigation, loupe color pick, and floating layout unit tests.
 
 use super::*;
+
 fn key(s: &mut EditorSnapshot, key: Key, shift: bool) {
     let event = KeyEvent {
         key,
@@ -11,14 +12,14 @@ fn key(s: &mut EditorSnapshot, key: Key, shift: bool) {
     };
     assert!(editor_key(s, &event, &mut Tx::default()));
 }
+
 #[test]
-fn translated_portrait_is_centered_and_keeps_actions_inside_editor() {
+fn translated_portrait_keeps_floating_controls_inside_editor() {
     let mut s = EditorSnapshot::new(240, 640, Revision::new(1));
     s.set_screenshot_available(true);
     s.set_original(Revision::new(1), "Retry.");
     s.set_translation("请重试。".repeat(80));
     s.can_translate = true;
-    s.chart_available = [true; 5];
     let mut rt = rune::Runtime::new(
         s,
         editor_overlay_view,
@@ -27,15 +28,20 @@ fn translated_portrait_is_centered_and_keeps_actions_inside_editor() {
     );
     rt.frame(0.);
     let bounds = |key: &str| rt.presented(key).unwrap().0;
-    let [x, y, w, h] = bounds("editor-pixel-grid");
-    let [cx, cy, cw, _] = bounds("screenshot-translation-card");
-    assert!((x + w / 2. - cx - cw / 2.).abs() < 1.);
-    assert!(y + h <= cy);
-    let close = bounds("editor-close-language");
-    let copy = bounds("copy-language");
-    assert!(((close[0] + close[2]) - (copy[0] + copy[2])).abs() < 1.5);
-    let [_, top, _, height] = bounds("editor-copy");
-    assert!(top + height <= 680.);
+    for key in [
+        "editor-pixel-grid",
+        "editor-copy",
+        "editor-flip-target",
+        "editor-toggle-overlay",
+        "editor-pin",
+        "copy-language",
+    ] {
+        let [x, y, w, h] = bounds(key);
+        assert!(
+            x >= 0. && y >= 0. && x + w <= 900. && y + h <= 680.,
+            "{key} out of bounds: [{x}, {y}, {w}, {h}]"
+        );
+    }
 }
 
 #[test]
@@ -53,11 +59,11 @@ fn screenshot_result_exposes_direct_actions_only_for_valid_pixels() {
     );
     rt.frame(0.);
     for key in [
-        "editor-card",
+        "editor-flip-target",
+        "editor-toggle-overlay",
+        "editor-toggle-drawer",
         "editor-pin",
         "copy-language",
-        "editor-close-language",
-        "attach-language",
     ] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
         assert!(x < 900. && y < 680.);
@@ -93,6 +99,7 @@ fn correction_field_owns_enter_and_delete_and_escape_only_closes_the_result() {
     key(&mut s, Key::Escape, false);
     assert_eq!(s.take_commands(), [EditorCommand::CloseLanguage]);
 }
+
 #[test]
 fn keyboard_shortcuts_and_sticker_limit_do_not_conflict() {
     let mut s = EditorSnapshot::new(20, 20, Revision::new(1));
@@ -121,11 +128,13 @@ fn keyboard_shortcuts_and_sticker_limit_do_not_conflict() {
 }
 
 #[test]
-fn keyboard_selection_never_copies_the_frozen_screen() {
+fn keyboard_selection_never_copies_the_frozen_screen_and_commits_on_enter() {
     let mut s = EditorSnapshot::new(100, 50, Revision::new(2));
     s.selecting = true;
     s.set_screenshot_available(true);
+    // Enter before any selection must NOT copy or emit anything
     key(&mut s, Key::Enter, false);
+    assert!(s.take_commands().is_empty());
     key(&mut s, Key::Right, false);
     key(&mut s, Key::Text(" ".into()), false);
     key(&mut s, Key::Right, true);
@@ -135,9 +144,28 @@ fn keyboard_selection_never_copies_the_frozen_screen() {
     key(&mut s, Key::Enter, false);
     assert_eq!(
         s.take_commands(),
-        [EditorCommand::Select(RectPx::new(1, 0, 10, 10))]
+        [EditorCommand::CommitSelection {
+            rect: RectPx::new(1, 0, 10, 10),
+            next: PostSelectAction::CopyPng,
+        }]
     );
 }
+
+#[test]
+fn pressing_c_in_selection_mode_copies_hovered_pixel_hex() {
+    let mut s = EditorSnapshot::new(4, 4, Revision::new(1));
+    s.selecting = true;
+    s.set_screenshot_available(true);
+    let mut px = vec![0u8; 4 * 4 * 4];
+    // Pixel (2, 1) = #12AB34
+    let idx = (4 + 2) * 4;
+    px[idx..idx + 4].copy_from_slice(&[0x12, 0xAB, 0x34, 0xFF]);
+    s.set_preview_pixels(px);
+    s.set_pointer_for_preview((2, 1));
+    key(&mut s, Key::Text("c".into()), false);
+    assert_eq!(s.loupe_copied_hex(), Some("#12AB34"));
+}
+
 #[test]
 fn enter_commits_a_text_draft_once_and_escape_only_discards_the_draft() {
     let mut s = EditorSnapshot::new(100, 50, Revision::new(2));
@@ -169,7 +197,6 @@ fn ocr_only_card_and_stale_notice_fit_within_editor_at_double_scale() {
     s.set_screenshot_available(true);
     s.can_translate = false;
     s.set_original(Revision::new(3), "Please check network.");
-    s.chart_available = [true; 5];
     let mut rt = rune::Runtime::new(
         s,
         editor_overlay_view,
@@ -204,4 +231,20 @@ fn ocr_only_card_and_stale_notice_fit_within_editor_at_double_scale() {
     rt.frame(0.);
     let [_, y, _, h] = rt.presented("editor-stale-reextract").unwrap().0;
     assert!(y + h <= 680.);
+}
+
+#[test]
+fn cleared_editor_snapshot_renders_transparent_empty_surface() {
+    let empty = EditorSnapshot::new(0, 0, Revision::new(0));
+    let mut rt = rune::Runtime::new(
+        empty,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    assert!(rt.presented("editor-surface").is_some());
+    assert!(rt.find("editor-toolbar").is_none());
+    assert!(rt.find("editor-pixel-grid").is_none());
+    assert!(rt.find("editor-select-hint").is_none());
 }

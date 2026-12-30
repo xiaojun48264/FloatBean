@@ -254,7 +254,7 @@ fn button<H: DesktopCommandHandler>(
 fn setting(name: &'static str, value: El) -> El {
     row()
         .w_full()
-        .h(48.)
+        .h(42.)
         .center_y()
         .border_sides([0., 0., 1., 0.], Color::BLACK.alpha(0.055))
         .child(el().w(16.))
@@ -559,6 +559,12 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
             "全屏时隐藏",
             p.hide_in_fullscreen,
             |p| &mut p.hide_in_fullscreen,
+        ))
+        .child(toggle::<H>(
+            "island-hide-capture",
+            "截图时隐藏",
+            p.hide_during_capture,
+            |p| &mut p.hide_during_capture,
         ))
         .child(toggle::<H>(
             "island-reduce",

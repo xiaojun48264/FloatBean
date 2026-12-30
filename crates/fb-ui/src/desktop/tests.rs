@@ -493,6 +493,46 @@ fn toggle_action_drives_the_attached_rune_island_surface() {
 }
 
 #[test]
+fn island_stays_visible_during_capture_unless_hide_during_capture_is_enabled() {
+    let (_, handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+    let mut state = DesktopAppState::new(FakeHandler::default());
+    state.attach_island(RuneIslandSurface::new(
+        handle,
+        IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
+    ));
+    assert!(state.enqueue(ShellAction::ToggleIsland));
+    assert!(state.drain_commands());
+    assert!(state.island_visible());
+    assert!(!state.preferences.value.island.hide_during_capture);
+
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    state.apply_surface_request(DesktopSurfaceRequest {
+        capture: fb_core::CaptureId::new(1),
+        surface: DesktopSurface::Island,
+        visible: false,
+        reply: reply_tx,
+    });
+    assert_eq!(reply_rx.recv().unwrap(), Ok(()));
+    assert!(
+        state.island_visible(),
+        "island must remain visible by default during capture"
+    );
+
+    state.preferences.value.island.hide_during_capture = true;
+    let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+    state.apply_surface_request(DesktopSurfaceRequest {
+        capture: fb_core::CaptureId::new(2),
+        surface: DesktopSurface::Island,
+        visible: false,
+        reply: reply_tx,
+    });
+    assert!(
+        !state.island_visible(),
+        "island must hide during capture when hide_during_capture is enabled"
+    );
+}
+
+#[test]
 fn tray_restore_reveals_and_focuses_the_shell() {
     let shown = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let shown_counter = std::sync::Arc::clone(&shown);

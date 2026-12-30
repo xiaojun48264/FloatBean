@@ -7,8 +7,10 @@ pub const MAX_HANDSHAKE_PAYLOAD: usize = 4 * 1024;
 pub const MAX_OCR_DIMENSION: u32 = 8192;
 pub const MAX_OCR_RGBA_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_TEXT_PAYLOAD: usize = 256 * 1024;
+pub const MAX_OCR_LAYOUT_LINES: usize = 4096;
 const TRANSLATE_REQUEST_TAG: u8 = 0xf1;
 const TRANSLATE_RESULT_TAG: u8 = 0xf2;
+const OCR_LAYOUT_RESULT_TAG: u8 = 0xf3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -20,6 +22,7 @@ pub enum MessageType {
     Result = 5,
     Error = 6,
     CancelAck = 7,
+    OcrLayout = 8,
 }
 
 impl MessageType {
@@ -32,6 +35,7 @@ impl MessageType {
             5 => Some(Self::Result),
             6 => Some(Self::Error),
             7 => Some(Self::CancelAck),
+            8 => Some(Self::OcrLayout),
             _ => None,
         }
     }
@@ -80,7 +84,7 @@ pub const fn validate_payload_length(
 ) -> Result<(), PayloadError> {
     let max = match message_type {
         MessageType::Handshake => HandshakePayload::LEN,
-        MessageType::Ocr => 8 + MAX_OCR_RGBA_BYTES,
+        MessageType::Ocr | MessageType::OcrLayout => 8 + MAX_OCR_RGBA_BYTES,
         MessageType::Translate | MessageType::Result => MAX_TEXT_PAYLOAD,
         MessageType::Cancel | MessageType::CancelAck => 0,
         MessageType::Error => 2,
@@ -107,7 +111,7 @@ pub fn validate_payload_prefix(
     payload_len: usize,
 ) -> Result<(), PayloadError> {
     validate_payload_length(message_type, payload_len)?;
-    if message_type != MessageType::Ocr {
+    if !matches!(message_type, MessageType::Ocr | MessageType::OcrLayout) {
         return Ok(());
     }
     if prefix.len() < 8 {
@@ -273,7 +277,7 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
     validate_payload_prefix(message_type, payload, payload.len())?;
     match message_type {
         MessageType::Handshake => Ok(()),
-        MessageType::Ocr => Ok(()),
+        MessageType::Ocr | MessageType::OcrLayout => Ok(()),
         MessageType::Translate => {
             if payload.len() < 3 {
                 return Err(PayloadError::TooShort);
@@ -291,14 +295,14 @@ pub fn validate_payload(message_type: MessageType, payload: &[u8]) -> Result<(),
             std::str::from_utf8(text).map_err(|_| PayloadError::InvalidUtf8)?;
             Ok(())
         }
-        MessageType::Result => {
-            if payload.first().copied() == Some(TRANSLATE_RESULT_TAG) {
-                validate_translate_result_payload(payload)
-            } else {
+        MessageType::Result => match payload.first().copied() {
+            Some(TRANSLATE_RESULT_TAG) => validate_translate_result_payload(payload),
+            Some(OCR_LAYOUT_RESULT_TAG) => validate_ocr_layout_result_payload(payload),
+            _ => {
                 std::str::from_utf8(payload).map_err(|_| PayloadError::InvalidUtf8)?;
                 Ok(())
             }
-        }
+        },
         MessageType::Cancel | MessageType::CancelAck => {
             if payload.is_empty() {
                 Ok(())
@@ -495,6 +499,115 @@ pub fn decode_translate_result_payload(
             .map_err(|_| PayloadError::InvalidUtf8)?,
         text: std::str::from_utf8(&payload[text_start..]).map_err(|_| PayloadError::InvalidUtf8)?,
     })
+}
+
+/// Borrowed view of one OCR line with its crop-relative physical bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrLinePayload<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub text: &'a str,
+}
+
+fn validate_ocr_layout_result_payload(payload: &[u8]) -> Result<(), PayloadError> {
+    if payload.len() < 5 || payload[0] != OCR_LAYOUT_RESULT_TAG {
+        return Err(PayloadError::TooShort);
+    }
+    let count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    if count > MAX_OCR_LAYOUT_LINES {
+        return Err(PayloadError::TooLarge);
+    }
+    let mut offset = 5usize;
+    for _ in 0..count {
+        let header_end = offset.checked_add(20).ok_or(PayloadError::TooLarge)?;
+        if header_end > payload.len() {
+            return Err(PayloadError::TooShort);
+        }
+        let text_len = u32::from_le_bytes(
+            payload[offset + 16..header_end]
+                .try_into()
+                .expect("validated line header"),
+        ) as usize;
+        let text_end = header_end
+            .checked_add(text_len)
+            .ok_or(PayloadError::TooLarge)?;
+        if text_end > payload.len() {
+            return Err(PayloadError::TooShort);
+        }
+        std::str::from_utf8(&payload[header_end..text_end])
+            .map_err(|_| PayloadError::InvalidUtf8)?;
+        offset = text_end;
+    }
+    if offset != payload.len() {
+        return Err(PayloadError::LengthMismatch);
+    }
+    Ok(())
+}
+
+pub fn encode_ocr_layout_result_payload(
+    lines: &[OcrLinePayload<'_>],
+) -> Result<Vec<u8>, PayloadError> {
+    if lines.len() > MAX_OCR_LAYOUT_LINES {
+        return Err(PayloadError::TooLarge);
+    }
+    let mut total = 5usize;
+    for line in lines {
+        total = total
+            .checked_add(20)
+            .and_then(|n| n.checked_add(line.text.len()))
+            .ok_or(PayloadError::TooLarge)?;
+    }
+    if total > MAX_TEXT_PAYLOAD {
+        return Err(PayloadError::TooLarge);
+    }
+    let mut payload = Vec::with_capacity(total);
+    payload.push(OCR_LAYOUT_RESULT_TAG);
+    payload.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+    for line in lines {
+        payload.extend_from_slice(&line.x.to_le_bytes());
+        payload.extend_from_slice(&line.y.to_le_bytes());
+        payload.extend_from_slice(&line.width.to_le_bytes());
+        payload.extend_from_slice(&line.height.to_le_bytes());
+        payload.extend_from_slice(&(line.text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(line.text.as_bytes());
+    }
+    validate_payload(MessageType::Result, &payload)?;
+    Ok(payload)
+}
+
+pub fn decode_ocr_layout_result_payload(
+    payload: &[u8],
+) -> Result<Vec<OcrLinePayload<'_>>, PayloadError> {
+    validate_payload(MessageType::Result, payload)?;
+    if payload.len() < 5 || payload[0] != OCR_LAYOUT_RESULT_TAG {
+        return Err(PayloadError::TooShort);
+    }
+    let count = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
+    let mut lines = Vec::with_capacity(count);
+    let mut offset = 5usize;
+    for _ in 0..count {
+        let x = i32::from_le_bytes(payload[offset..offset + 4].try_into().expect("x"));
+        let y = i32::from_le_bytes(payload[offset + 4..offset + 8].try_into().expect("y"));
+        let width = u32::from_le_bytes(payload[offset + 8..offset + 12].try_into().expect("w"));
+        let height = u32::from_le_bytes(payload[offset + 12..offset + 16].try_into().expect("h"));
+        let text_len =
+            u32::from_le_bytes(payload[offset + 16..offset + 20].try_into().expect("len")) as usize;
+        let text_start = offset + 20;
+        let text_end = text_start + text_len;
+        let text = std::str::from_utf8(&payload[text_start..text_end])
+            .map_err(|_| PayloadError::InvalidUtf8)?;
+        lines.push(OcrLinePayload {
+            x,
+            y,
+            width,
+            height,
+            text,
+        });
+        offset = text_end;
+    }
+    Ok(lines)
 }
 impl FrameHeader {
     /// Construct a valid handshake frame with zero routing identifiers.
@@ -847,4 +960,34 @@ fn versioned_translation_request_and_result_round_trip() {
     assert_eq!(decoded.input_version, 17);
     assert_eq!(decoded.resource_version, "1.0.0");
     assert_eq!(decoded.text, "你好");
+}
+
+#[test]
+fn ocr_layout_result_round_trips_and_rejects_trailing_bytes() {
+    let lines = [
+        OcrLinePayload {
+            x: 12,
+            y: 24,
+            width: 180,
+            height: 22,
+            text: "Request timed out.",
+        },
+        OcrLinePayload {
+            x: 12,
+            y: 50,
+            width: 140,
+            height: 22,
+            text: "Please retry.",
+        },
+    ];
+    let encoded = encode_ocr_layout_result_payload(&lines).unwrap();
+    assert_eq!(decode_ocr_layout_result_payload(&encoded).unwrap(), lines);
+    let mut bad = encoded.clone();
+    bad.push(0);
+    assert_eq!(
+        decode_ocr_layout_result_payload(&bad),
+        Err(PayloadError::LengthMismatch)
+    );
+    let empty = encode_ocr_layout_result_payload(&[]).unwrap();
+    assert!(decode_ocr_layout_result_payload(&empty).unwrap().is_empty());
 }
