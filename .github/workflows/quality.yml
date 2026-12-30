@@ -66,11 +66,6 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-RuntimeHarness.ps1
 
-      - name: Aggregate release evidence
-        if: always()
-        shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
-
       - name: Production Q6 build gate
         shell: pwsh
         run: |
@@ -117,4 +112,26 @@ jobs:
         with:
           name: floatbean-quality-reports
           path: artifacts/**/*.json
+          if-no-files-found: warn
+
+  release-evidence:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    # Advisory on regular push/PR so code/Q6 gates stay actionable;
+    # strictly blocking on release tags (v*) and manual workflow_dispatch.
+    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Aggregate release evidence
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
+
+      - name: Upload release evidence report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatbean-release-evidence
+          path: artifacts/release-evidence.json
           if-no-files-found: warn
