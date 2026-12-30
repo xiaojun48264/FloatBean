@@ -66,6 +66,40 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File ./scripts/Test-RuntimeHarness.ps1
 
+      - name: Verification build comparison checks
+        shell: pwsh
+        run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1
+
+      - name: Upload quality reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatbean-quality-reports
+          path: artifacts/**/*.json
+          if-no-files-found: warn
+
+  q6-build-gate:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
+
+      - name: Verify pinned toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((rustc -V) -notmatch '^rustc 1\.99\.1') { throw 'rustc 1.99.1 is required' }
+          if ((cargo -V) -notmatch '^cargo 1\.99\.1') { throw 'cargo 1.99.1 is required' }
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
       - name: Production Q6 build gate
         shell: pwsh
         run: |
@@ -102,16 +136,12 @@ jobs:
           }
           pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline $baseline -Sample $sample -Recheck $recheck -AllowBuildInputMismatch -FailOnSlowdown -ReportPath ./artifacts/q6-production/q6-report.json
 
-      - name: Verification build comparison checks
-        shell: pwsh
-        run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1
-
-      - name: Upload quality reports
+      - name: Upload Q6 reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: floatbean-quality-reports
-          path: artifacts/**/*.json
+          name: floatbean-q6-reports
+          path: artifacts/q6-production*
           if-no-files-found: warn
 
   release-evidence:
