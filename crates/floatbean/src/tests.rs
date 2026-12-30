@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "only run under scripts/verification/x11_fixture.py in isolated Xvfb"]
+#[ignore = "only run under scripts/test/verification/x11_fixture.py in isolated Xvfb"]
 fn x11_fixture_capture() {
     use fb_win::unix_capture::Backend;
     assert_eq!(std::env::var("FB_XVFB_FIXTURE").as_deref(), Ok("yes"));

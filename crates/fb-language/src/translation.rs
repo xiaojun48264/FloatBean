@@ -13,14 +13,6 @@ pub enum Language {
 pub const HY_MT3_VERSION: &str = "hy-mt3-1.8b-ort-int4-v1";
 pub const HY_MT3_FILES: &str = include_str!("../../../engines/hy-mt3/files.sha256");
 
-// The archived Marian ABI still checks its own identity. It is never selected by the worker.
-#[path = "../../../engines/marian/src/identity.rs"]
-mod identity;
-
-pub fn engine_digest() -> [u8; 32] {
-    sha256(identity::inputs().as_bytes())
-}
-
 /// Resolve only the exact install-relative paths pinned into the binaries.
 pub fn hy_mt3_files() -> Option<Vec<(&'static str, u64, &'static str)>> {
     const REQUIRED: [&str; 15] = [

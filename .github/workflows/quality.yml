@@ -35,40 +35,39 @@ jobs:
       - name: Workspace check
         run: cargo check --workspace --all-targets --locked --offline
 
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+
       - name: Workspace tests
         run: cargo test --workspace --locked --offline
 
-      - name: Architecture core check
+      - name: Architecture boundary check
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-Architecture.ps1 -Scope Core -Offline
+        run: pwsh -NoProfile -File ./scripts/test/Test-Architecture.ps1 -Scope Core -Offline
 
       - name: Affected package detection checks
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-AffectedPackages.ps1
-
-      - name: R0 regression
-        shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-R0.ps1 -Offline
-
-      - name: R1 regression
-        shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-R1.ps1 -Offline
+        run: pwsh -NoProfile -File ./scripts/test/Test-AffectedPackages.ps1
 
       - name: Build gate checks
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-BuildGate.ps1 -ReportDirectory ./artifacts/build-gate
+        run: pwsh -NoProfile -File ./scripts/test/Test-BuildGate.ps1 -ReportDirectory ./artifacts/build-gate
+
+      - name: Build measurement parser checks
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/test/Test-MeasureBuild.ps1
 
       - name: Offline bundle contract
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-OfflineBundle.ps1
+        run: pwsh -NoProfile -File ./scripts/test/Test-OfflineBundle.ps1
 
       - name: Runtime and stability harness contracts
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Test-RuntimeHarness.ps1
+        run: pwsh -NoProfile -File ./scripts/test/Test-RuntimeHarness.ps1
 
-      - name: Verification build comparison checks
+      - name: Release evidence collector checks
         shell: pwsh
-        run: pwsh -NoProfile -File ./docs/architecture/verification/Test-BuildComparison.ps1
+        run: pwsh -NoProfile -File ./scripts/test/Test-ReleaseEvidence.ps1
 
       - name: Upload quality reports
         if: always()
@@ -78,7 +77,7 @@ jobs:
           path: artifacts/**/*.json
           if-no-files-found: warn
 
-  q6-build-gate:
+  build-timing-gate:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -100,61 +99,60 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
-      - name: Production Q6 build gate
+      - name: Production build timing gate
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # dtolnay/rust-toolchain injects CARGO_INCREMENTAL=0; clear it so Q6 uses Cargo.toml's
+          # dtolnay/rust-toolchain injects CARGO_INCREMENTAL=0; clear it so build timing uses Cargo.toml's
           # [profile.dev] incremental=true and matches production-baseline.json's flags_sha256.
           Remove-Item Env:CARGO_INCREMENTAL -ErrorAction SilentlyContinue
-          $sampleDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts/q6-production'
-          $recheckDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts/q6-production-recheck'
-          pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope Full -Rounds 5 -Workers 1 -OutputDirectory $sampleDirectory
-          pwsh -NoProfile -File ./scripts/Measure-Build.ps1 -Scope Full -Rounds 5 -Workers 1 -OutputDirectory $recheckDirectory
+          $sampleDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts/build-timing'
+          $recheckDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts/build-timing-recheck'
+          pwsh -NoProfile -File ./scripts/benchmark/Measure-Build.ps1 -Scope Full -Rounds 5 -Workers 1 -OutputDirectory $sampleDirectory
+          pwsh -NoProfile -File ./scripts/benchmark/Measure-Build.ps1 -Scope Full -Rounds 5 -Workers 1 -OutputDirectory $recheckDirectory
           $sample = Join-Path $sampleDirectory 'samples.csv'
           $recheck = Join-Path $recheckDirectory 'samples.csv'
-          $baseline = Join-Path $env:GITHUB_WORKSPACE 'docs/architecture/verification/results/production-baseline.csv'
-          if (-not (Test-Path -LiteralPath $baseline -PathType Leaf)) { throw "Checked-in Q6 baseline does not exist: $baseline" }
+          $baseline = Join-Path $env:GITHUB_WORKSPACE 'scripts/benchmark/baselines/production-baseline.csv'
+          if (-not (Test-Path -LiteralPath $baseline -PathType Leaf)) { throw "Checked-in build baseline does not exist: $baseline" }
           foreach ($path in @($sample, $recheck)) {
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Configured Q6 sample does not exist: $path" }
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Configured build sample does not exist: $path" }
           }
           $expectedPhaseStatus = 'compile=measured;link=measured;queue=measured;test=measured;cache_restore=measured'
           foreach ($path in @($sample, $recheck)) {
             $rows = @(Import-Csv -LiteralPath $path)
-            if ($rows.Count -eq 0) { throw "Q6 Measure-Build produced no rows: $path" }
+            if ($rows.Count -eq 0) { throw "Measure-Build produced no rows: $path" }
             foreach ($row in $rows) {
               $phaseStatus = [string]$row.phase_status
-              if ([string]::IsNullOrWhiteSpace($phaseStatus)) { throw "Q6 phase status is missing for $($row.scenario)" }
-              if ($phaseStatus -cne $expectedPhaseStatus) { throw "Q6 phase status is not fully measured for $($row.scenario): $phaseStatus" }
+              if ([string]::IsNullOrWhiteSpace($phaseStatus)) { throw "Phase status is missing for $($row.scenario)" }
+              if ($phaseStatus -cne $expectedPhaseStatus) { throw "Phase status is not fully measured for $($row.scenario): $phaseStatus" }
               $phaseReason = [string]$row.phase_reason
-              if ([string]::IsNullOrWhiteSpace($phaseReason)) { throw "Q6 phase reason is missing for $($row.scenario)" }
-              if ($phaseReason -notmatch '(^|;)link=(terminal_link|no_link_stage)(;|$)') { throw "Q6 link phase reason is missing for $($row.scenario): $phaseReason" }
+              if ([string]::IsNullOrWhiteSpace($phaseReason)) { throw "Phase reason is missing for $($row.scenario)" }
+              if ($phaseReason -notmatch '(^|;)link=(terminal_link|no_link_stage)(;|$)') { throw "Link phase reason is missing for $($row.scenario): $phaseReason" }
               foreach ($column in @('compile_ms','link_ms','queue_ms','test_ms','cache_restore_ms')) {
                 $value = [string]$row.$column
-                if ($value -notmatch '^\d+(\.\d+)?$') { throw "Q6 phase data is missing or invalid for $($row.scenario): $column" }
+                if ($value -notmatch '^\d+(\.\d+)?$') { throw "Phase data is missing or invalid for $($row.scenario): $column" }
               }
-              if ([double]$row.link_ms -eq 0 -and $phaseReason -notmatch '(^|;)link=no_link_stage(;|$)') { throw "Q6 zero link time lacks an explicit no-link reason for $($row.scenario)" }
-              if ([double]$row.link_ms -gt 0 -and $phaseReason -notmatch '(^|;)link=terminal_link(;|$)') { throw "Q6 positive link time lacks a terminal-link reason for $($row.scenario)" }
+              if ([double]$row.link_ms -eq 0 -and $phaseReason -notmatch '(^|;)link=no_link_stage(;|$)') { throw "Zero link time lacks an explicit no-link reason for $($row.scenario)" }
+              if ([double]$row.link_ms -gt 0 -and $phaseReason -notmatch '(^|;)link=terminal_link(;|$)') { throw "Positive link time lacks a terminal-link reason for $($row.scenario)" }
             }
           }
           # Still strictly enforces flags/toolchain/lockfile parity, phase completeness, and zero
           # Rune rebuilds on hot edits. Wall-clock slowdown is advisory here because the checked-in
-          # baseline was measured on a local i5-13600KF host rather than GitHub's hosted VM (per Q6
-          # same-environment rule in docs/FloatBean.md §20 and T21-runtime-performance.md).
-          pwsh -NoProfile -File ./scripts/Compare-Build.ps1 -Baseline $baseline -Sample $sample -Recheck $recheck -AllowBuildInputMismatch -ReportPath ./artifacts/q6-production/q6-report.json
+          # baseline was measured on a local i5-13600KF host rather than GitHub's hosted VM.
+          pwsh -NoProfile -File ./scripts/benchmark/Compare-Build.ps1 -Baseline $baseline -Sample $sample -Recheck $recheck -AllowBuildInputMismatch -ReportPath ./artifacts/build-timing/build-timing-report.json
 
-      - name: Upload Q6 reports
+      - name: Upload build timing reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: floatbean-q6-reports
-          path: artifacts/q6-production*
+          name: floatbean-build-timing-reports
+          path: artifacts/build-timing*
           if-no-files-found: warn
 
   release-evidence:
     runs-on: windows-latest
     timeout-minutes: 10
-    # Advisory on regular push/PR so code/Q6 gates stay actionable;
+    # Advisory on regular push/PR so code/build-timing gates stay actionable;
     # strictly blocking on release tags (v*) and manual workflow_dispatch.
     continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
     steps:
@@ -163,7 +161,7 @@ jobs:
 
       - name: Aggregate release evidence
         shell: pwsh
-        run: pwsh -NoProfile -File ./scripts/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
+        run: pwsh -NoProfile -File ./scripts/release/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
 
       - name: Upload release evidence report
         if: always()

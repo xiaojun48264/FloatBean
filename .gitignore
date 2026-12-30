@@ -4,9 +4,11 @@ output/
 docs/**/*.html
 docs/**/*.pdf
 docs/**/*.mp4
-/target/
-/engines/marian/target/
+target/
 /artifacts/
 /cache_dir/
-/docs/architecture/verification/target/
 metadata-first.txt
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
