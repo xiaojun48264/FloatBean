@@ -1,0 +1,313 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (defaults to Cargo.toml workspace version)'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Create a GitHub Release on workflow_dispatch'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Publish as a draft GitHub Release'
+        required: false
+        type: boolean
+        default: true
+      enforce_evidence:
+        description: 'Fail release if T18-T23 release evidence is blocked or failed'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      bundle_kind: ${{ steps.package.outputs.bundle_kind }}
+      signed: ${{ steps.sign.outputs.signed }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -LiteralPath ./Cargo.toml -Raw -Encoding utf8
+          if ($cargoToml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Unable to read [workspace.package] version from Cargo.toml'
+          }
+          $workspaceVersion = $Matches[1]
+
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+            $version = $tag.Substring(1)
+            if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
+              throw "Release tag '$tag' must follow semantic versioning (vX.Y.Z or vX.Y.Z-prerelease)"
+            }
+            $baseVersion = $Matches[1]
+            if ($baseVersion -cne $workspaceVersion) {
+              throw "Tag base version '$baseVersion' does not match Cargo.toml workspace version '$workspaceVersion'"
+            }
+          } else {
+            $inputVersion = '${{ inputs.version }}'.Trim()
+            $version = if ($inputVersion) { $inputVersion.TrimStart('v') } else { $workspaceVersion }
+            if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
+              throw "Invalid release version '$version'"
+            }
+            $tag = "v$version"
+          }
+
+          $prerelease = if ($version -match '-') { 'true' } else { 'false' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "prerelease=$prerelease"
+          Write-Output "Resolved release version=$version tag=$tag prerelease=$prerelease"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Verify pinned toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((rustc -V) -notmatch '^rustc 1\.99\.1') { throw 'rustc 1.99.1 is required' }
+          if ((cargo -V) -notmatch '^cargo 1\.99\.1') { throw 'cargo 1.99.1 is required' }
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Pre-release quality checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File ./scripts/test/Test-Architecture.ps1 -Scope Core -Offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File ./scripts/test/Test-OfflineBundle.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File ./scripts/test/Test-ReleaseEvidence.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked --offline
+
+      - name: Sign Windows binaries and release scripts (optional)
+        id: sign
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64)) {
+            Write-Output 'No WINDOWS_SIGN_PFX_BASE64 secret configured; skipping Authenticode signing.'
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=false'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+            throw 'WINDOWS_SIGN_PASSWORD secret is required when WINDOWS_SIGN_PFX_BASE64 is configured'
+          }
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in Windows SDK' }
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WINDOWS_SIGN_TIMESTAMP_URL }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'floatbean-codesign.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+            $targets = @(
+              'target/release/floatbean.exe',
+              'target/release/fb-language.exe',
+              'target/release/fb_win.dll',
+              'scripts/release/Install-WindowsBundle.ps1',
+              'scripts/release/Verify-OfflineBundle.ps1'
+            )
+            foreach ($target in $targets) {
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD /tr $timestampUrl /td SHA256 $target
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $target" }
+            }
+          } finally {
+            if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
+
+      - name: Package and verify Windows release bundle
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.meta.outputs.version }}'
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts/release'
+          $bundleDir = Join-Path $env:RUNNER_TEMP "floatbean-$version-bundle"
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
+
+          $hasStagedModel = Test-Path -LiteralPath 'target/release/language/hy-mt3/model.onnx.data' -PathType Leaf
+          $bundleKind = if ($hasStagedModel) { 'full-offline' } else { 'core' }
+          $zipName = "floatbean-$version-windows-x64.zip"
+          $zipPath = Join-Path $releaseDir $zipName
+
+          $packArgs = @(
+            '-NoProfile', '-File', './scripts/release/New-WindowsBundle.ps1',
+            '-Profile', 'release',
+            '-Version', $version,
+            '-OutputDirectory', $bundleDir,
+            '-ArchivePath', $zipPath
+          )
+          if (-not $hasStagedModel) { $packArgs += '-CoreOnly' }
+          & pwsh @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $verifyReport = Join-Path $releaseDir 'bundle-verification.json'
+          pwsh -NoProfile -File ./scripts/release/Verify-OfflineBundle.ps1 `
+            -BundleDirectory $bundleDir `
+            -TrustedSignature FloatBean `
+            -ReportPath $verifyReport
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item -LiteralPath (Join-Path $bundleDir 'manifest.json') -Destination (Join-Path $releaseDir 'manifest.json') -Force
+          Copy-Item -LiteralPath './scripts/release/Install-WindowsBundle.ps1' -Destination (Join-Path $releaseDir 'Install-WindowsBundle.ps1') -Force
+          Copy-Item -LiteralPath './scripts/release/Verify-OfflineBundle.ps1' -Destination (Join-Path $releaseDir 'Verify-OfflineBundle.ps1') -Force
+
+          $sumFiles = @(
+            $zipName,
+            'manifest.json',
+            'bundle-verification.json',
+            'Install-WindowsBundle.ps1',
+            'Verify-OfflineBundle.ps1'
+          )
+          $lines = foreach ($name in $sumFiles) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_kind=$bundleKind"
+          Write-Output "Packaged $zipName (bundle_kind=$bundleKind)"
+
+      - name: Collect release evidence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $argsList = @('-NoProfile', '-File', './scripts/release/Collect-ReleaseEvidence.ps1', '-OutputPath', './artifacts/release/release-evidence.json')
+          if ('${{ inputs.enforce_evidence }}' -ne 'true') {
+            $argsList += '-AllowBlocked'
+          }
+          & pwsh @argsList
+          if ($LASTEXITCODE -ne 0) {
+            if ('${{ inputs.enforce_evidence }}' -eq 'true') {
+              exit $LASTEXITCODE
+            }
+            Write-Warning 'Release evidence contains failed/blocked items; continuing because enforce_evidence=false.'
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: floatbean-${{ steps.meta.outputs.version }}-windows-x64
+          path: artifacts/release/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-and-package
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: floatbean-${{ needs.build-and-package.outputs.version }}-windows-x64
+          path: release-assets
+
+      - name: Verify asset checksums before publishing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($line in Get-Content -LiteralPath './release-assets/SHA256SUMS.txt') {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $expected = $parts[0].ToLowerInvariant()
+            $file = Join-Path './release-assets' $parts[1].Trim()
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $expected) { throw "Checksum mismatch for $($parts[1]): expected $expected, got $actual" }
+          }
+          Write-Output 'All release asset SHA-256 checksums verified.'
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ needs.build-and-package.outputs.tag }}'
+          $version = '${{ needs.build-and-package.outputs.version }}'
+          $bundleKind = '${{ needs.build-and-package.outputs.bundle_kind }}'
+          $signed = '${{ needs.build-and-package.outputs.signed }}'
+
+          $notes = @(
+            "FloatBean $tag (Windows x64)"
+            ""
+            "- **Bundle kind**: ``$bundleKind``"
+            "- **Authenticode signed**: ``$signed``"
+            "- **Checksums**: verify downloads against ``SHA256SUMS.txt`` and ``manifest.json``"
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [IO.File]::WriteAllText($notesFile, $notes, [Text.UTF8Encoding]::new($false))
+
+          $files = @(Get-ChildItem -LiteralPath './release-assets' -File | Sort-Object Name | ForEach-Object FullName)
+          $exists = $false
+          & gh release view $tag --repo ${{ github.repository }} *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            & gh release upload $tag @files --clobber --repo ${{ github.repository }}
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @(
+              'release', 'create', $tag
+              '--repo', '${{ github.repository }}'
+              '--target', '${{ github.sha }}'
+              '--title', "FloatBean $tag"
+              '--notes-file', $notesFile
+              '--generate-notes'
+            )
+            if ('${{ needs.build-and-package.outputs.prerelease }}' -eq 'true') {
+              $createArgs += '--prerelease'
+            }
+            if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.draft }}' -eq 'true') {
+              $createArgs += '--draft'
+            }
+            & gh @createArgs @files
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

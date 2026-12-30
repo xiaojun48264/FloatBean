@@ -90,3 +90,11 @@ pwsh -NoProfile -File ./scripts/benchmark/Compare-Build.ps1 -Baseline ./scripts/
 # 汇总 T18–T23 验收证据（阻断时默认返回非零，CI 非发布分支使用 -AllowBlocked）
 pwsh -NoProfile -File ./scripts/release/Collect-ReleaseEvidence.ps1 -OutputPath ./artifacts/release-evidence.json -AllowBlocked
 ```
+
+### 发布 CI（GitHub Actions）
+
+[release.yml](.github/workflows/release.yml) 支持通过推送语义化版本标签（`vX.Y.Z` 或 `vX.Y.Z-rc.1`）自动触发，或在 GitHub Actions 页面手动 `workflow_dispatch` 试跑或发布：
+
+- **构建与门禁**：固定 Rust `1.99.1-x86_64-pc-windows-msvc`，依次校验标签与 `Cargo.toml` 版本一致、运行 `fmt` / `clippy -D warnings` / `cargo test` / 架构边界与离线包契约测试，随后执行 Release 构建并打包校验。
+- **可选代码签名**：若仓库配置了 `WINDOWS_SIGN_PFX_BASE64` 与 `WINDOWS_SIGN_PASSWORD` Secret（以及可选变量 `WINDOWS_SIGN_TIMESTAMP_URL`），会在生成清单前自动对可执行文件、DLL 与安装脚本进行 Authenticode 签名。
+- **发布产物**：自动生成并校验 `floatbean-<version>-windows-x64.zip`、`manifest.json`、`bundle-verification.json`、`SHA256SUMS.txt`、`release-evidence.json` 及安装/校验脚本并上传至 GitHub Release。
