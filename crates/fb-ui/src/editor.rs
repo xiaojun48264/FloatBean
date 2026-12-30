@@ -13,12 +13,13 @@ use rune::{Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use rune::{Key, KeyEvent};
 
 mod language_card;
+mod preview;
 #[cfg(test)]
 mod tests;
 mod view;
 
+use preview::shift_rect;
 pub use view::editor_overlay_view;
-use view::shift_rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorTool {
