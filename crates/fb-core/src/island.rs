@@ -22,8 +22,6 @@ pub enum IslandState {
     Active,
     Completed,
 }
-pub type Island = IslandState;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IslandMode {
     /// The user can hover over the compact island to expand it.
@@ -34,11 +32,7 @@ pub enum IslandMode {
     #[default]
     HoverAndLongPress,
 }
-#[allow(non_upper_case_globals)]
 impl IslandMode {
-    pub const HoverOnly: Self = Self::Hover;
-    pub const LongPressOnly: Self = Self::LongPress;
-    pub const Both: Self = Self::HoverAndLongPress;
     fn accepts_hover(self) -> bool {
         matches!(self, Self::Hover | Self::HoverAndLongPress)
     }
@@ -105,7 +99,6 @@ pub struct IslandStateMachine {
     escape_suppressed: bool,
     interaction_generation: u64,
 }
-pub type IslandController = IslandStateMachine;
 
 impl fmt::Debug for IslandStateMachine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -366,13 +359,7 @@ pub enum IslandPlacementMode {
     PointerDisplay,
     EveryDisplay,
 }
-pub type PlacementMode = IslandPlacementMode;
-#[allow(non_upper_case_globals)]
 impl IslandPlacementMode {
-    pub const Primary: Self = Self::PrimaryDisplay;
-    pub const Mouse: Self = Self::PointerDisplay;
-    pub const Every: Self = Self::EveryDisplay;
-
     pub fn parse(value: &str) -> Result<Self, PlacementModeParseError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "primary" | "primary-display" | "main" | "main-display" => Ok(Self::PrimaryDisplay),

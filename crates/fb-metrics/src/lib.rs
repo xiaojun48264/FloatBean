@@ -114,9 +114,6 @@ pub enum MetricKind {
     NetworkTransmitBytesPerSecond,
 }
 
-/// Alias used by callers that describe the metric as a key.
-pub type MetricKey = MetricKind;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SampleQuality {
     Valid,
@@ -128,8 +125,6 @@ pub enum SampleQuality {
     Unsupported,
     PermissionDenied,
 }
-
-pub type MetricQuality = SampleQuality;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricUnit {
@@ -244,9 +239,6 @@ impl MetricsSnapshot {
     }
 }
 
-pub type HistorySnapshot = MetricsSnapshot;
-pub type MetricSnapshot = MetricsSnapshot;
-
 /// The devices and metric kinds captured at the screenshot trigger instant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotRequest {
@@ -348,8 +340,6 @@ impl FrozenMetricsSnapshot {
     }
 }
 
-pub type PerformanceSnapshot = FrozenMetricsSnapshot;
-
 /// A screenshot editing session owns one frozen snapshot. Device changes, text edits and
 /// export retries only change presentation state and never query the live collector again.
 #[derive(Debug, Clone, PartialEq)]
@@ -421,8 +411,6 @@ impl SnapshotSession {
         &self.selected_metrics
     }
 }
-
-pub type SnapshotHandle = SnapshotSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SeriesKey {
@@ -639,8 +627,6 @@ pub struct MetricsCollector<C> {
     paused: bool,
     last_now: Cell<MonoTime>,
 }
-
-pub type MetricsHistory<C> = MetricsCollector<C>;
 
 fn valid_capacity(used: Option<u64>, total: Option<u64>) -> Option<()> {
     match (used, total) {

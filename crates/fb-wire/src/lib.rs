@@ -22,9 +22,6 @@ pub enum MessageType {
     CancelAck = 7,
 }
 
-/// Alias used by callers that refer to the routed field as a frame type.
-pub type FrameType = MessageType;
-
 impl MessageType {
     const fn from_u8(value: u8) -> Option<Self> {
         match value {

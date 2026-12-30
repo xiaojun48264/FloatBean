@@ -1,8 +1,8 @@
 //! Windows-only integration probe. No shortcuts, clipboard, user settings, or desktop images.
 #![allow(dead_code, unused_imports)]
-#[path = "../../crates/fb-ui/src/island.rs"]
+#[path = "../../../crates/fb-ui/src/island.rs"]
 mod island;
-#[path = "../../crates/fb-ui/src/island_motion.rs"]
+#[path = "../../../crates/fb-ui/src/island_motion.rs"]
 mod island_motion;
 
 use fb_core::{IslandPlacementMode, PlacementResolver};

@@ -593,10 +593,6 @@ pub struct MemoryInstanceBroker {
     state: Arc<Mutex<InstanceState>>,
 }
 
-pub type MemorySingleInstance = MemoryInstanceBroker;
-pub type SingleInstanceBroker = MemoryInstanceBroker;
-pub type EscapeResult = EscapeOutcome;
-pub type EscapePolicy = ShellState;
 impl MemoryInstanceBroker {
     pub fn new() -> Self {
         Self::default()

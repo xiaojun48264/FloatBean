@@ -77,7 +77,7 @@ impl PlatformBackend {
     pub const fn new() -> Self {
         #[cfg(windows)]
         {
-            return Self {
+            Self {
                 kind: BackendKind::Dxgi,
                 capabilities: BackendCapabilities {
                     frame_capture: true,
@@ -86,11 +86,11 @@ impl PlatformBackend {
                     protected_content_reporting: true,
                     permission_required: false,
                 },
-            };
+            }
         }
         #[cfg(target_os = "macos")]
         {
-            return Self {
+            Self {
                 kind: BackendKind::ScreenCaptureKit,
                 capabilities: BackendCapabilities {
                     frame_capture: false,
@@ -99,11 +99,11 @@ impl PlatformBackend {
                     protected_content_reporting: true,
                     permission_required: true,
                 },
-            };
+            }
         }
         #[cfg(target_os = "linux")]
         {
-            return Self {
+            Self {
                 kind: BackendKind::PipeWire,
                 capabilities: BackendCapabilities {
                     frame_capture: false,
@@ -112,12 +112,14 @@ impl PlatformBackend {
                     protected_content_reporting: true,
                     permission_required: true,
                 },
-            };
+            }
         }
-        #[allow(unreachable_code)]
-        Self {
-            kind: BackendKind::Unsupported,
-            capabilities: BackendCapabilities::unavailable(),
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            Self {
+                kind: BackendKind::Unsupported,
+                capabilities: BackendCapabilities::unavailable(),
+            }
         }
     }
 

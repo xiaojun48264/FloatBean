@@ -231,6 +231,6 @@ mod tests {
             }
         );
         // Compact island occupies y in [13, 50]; pinned card starts at y >= 76 and aligns right.
-        assert!(PIN_SAFE_TOP_MARGIN >= 76.0);
+        const { assert!(PIN_SAFE_TOP_MARGIN >= 76.0) };
     }
 }

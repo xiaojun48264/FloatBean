@@ -8,7 +8,7 @@ use std::sync::{
 
 use fb_core::Revision;
 
-use crate::{MaskedCrop, PixelExtent};
+use crate::MaskedCrop;
 
 pub const MAX_STICKERS: usize = 5;
 pub const CLIPBOARD_MAX_RETRIES: u8 = 2;
@@ -43,12 +43,6 @@ impl From<io::Error> for SubmitError {
     fn from(value: io::Error) -> Self {
         Self::Io(value.to_string())
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PngImage {
-    pub extent: PixelExtent,
-    pub byte_len: usize,
 }
 
 pub trait ClipboardSink {
@@ -489,6 +483,7 @@ fn unique_path(requested: &Path) -> Result<PathBuf, SubmitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PixelExtent;
 
     #[test]
     fn zero_dimension_pixels_are_rejected_before_png_encoding() {

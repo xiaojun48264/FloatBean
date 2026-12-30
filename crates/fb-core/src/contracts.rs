@@ -14,8 +14,6 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct MonoTime(u64);
 
-pub type MonotonicTime = MonoTime;
-
 impl MonoTime {
     pub const fn from_millis(value: u64) -> Self {
         Self(value)
@@ -31,9 +29,6 @@ impl MonoTime {
 pub trait MonotonicClock: Send + Sync {
     fn now(&self) -> MonoTime;
 }
-
-pub trait Clock: MonotonicClock {}
-impl<T: MonotonicClock + ?Sized> Clock for T {}
 
 #[derive(Debug)]
 pub struct SystemMonotonicClock {
@@ -82,8 +77,6 @@ impl MonotonicClock for TestClock {
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
 
-pub type Cancellation = CancellationToken;
-
 impl CancellationToken {
     pub fn new() -> Self {
         Self::default()
@@ -113,10 +106,6 @@ impl ErrorCode {
     pub const fn as_u16(self) -> u16 {
         self as u16
     }
-    #[allow(non_upper_case_globals)]
-    pub const Timeout: Self = Self::TimedOut;
-    #[allow(non_upper_case_globals)]
-    pub const Canceled: Self = Self::Cancelled;
 }
 
 impl From<ErrorCode> for u16 {
@@ -173,11 +162,6 @@ impl Revision {
         Self(self.0.saturating_add(1))
     }
 }
-
-/// Semantic aliases keep call sites explicit while sharing one monotonic value representation.
-pub type InputRevision = Revision;
-pub type TranslationRevision = Revision;
-pub type ExportRevision = Revision;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct DeviceGeneration(u64);
@@ -300,7 +284,6 @@ impl TicketGate {
         }
     }
 }
-pub type ResultGate = TicketGate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RevisionSet {
@@ -313,8 +296,6 @@ pub struct RevisionSet {
     export_counter: Revision,
 }
 
-pub type LanguageVersions = RevisionSet;
-pub type VersionSet = RevisionSet;
 impl RevisionSet {
     pub const fn new(input: Revision) -> Self {
         Self {
@@ -619,16 +600,6 @@ pub enum LanguageJobStage {
     Completed,
     Failed,
     Cancelled,
-}
-impl LanguageJobStage {
-    #[allow(non_upper_case_globals)]
-    pub const Recognize: Self = Self::Recognizing;
-    #[allow(non_upper_case_globals)]
-    pub const Translate: Self = Self::Translating;
-    #[allow(non_upper_case_globals)]
-    pub const Complete: Self = Self::Completed;
-    #[allow(non_upper_case_globals)]
-    pub const Cancel: Self = Self::Cancelled;
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanguageJobTransitionError {
@@ -967,9 +938,6 @@ pub trait MemoryMetricsSource {
     ) -> AdapterResult<MemoryCounterSnapshot>;
 }
 
-pub type CpuSource = dyn CpuMetricsSource;
-pub type MemorySource = dyn MemoryMetricsSource;
-
 #[derive(Debug, Default)]
 pub struct TestCpuMetricsSource {
     responses: VecDeque<AdapterResult<CpuCounterSnapshot>>,
@@ -1004,9 +972,6 @@ impl CpuMetricsSource for TestCpuMetricsSource {
 pub struct TestMemoryMetricsSource {
     responses: VecDeque<AdapterResult<MemoryCounterSnapshot>>,
 }
-
-pub type InMemoryCpuSource = TestCpuMetricsSource;
-pub type InMemoryMemorySource = TestMemoryMetricsSource;
 
 impl TestMemoryMetricsSource {
     pub fn new() -> Self {

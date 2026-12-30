@@ -1,6 +1,6 @@
 //! Runs the production desktop host with an isolated identity and settings.
 //! The worker deliberately has no screen, selection or clipboard access.
-#[path = "../../crates/floatbean/src/desktop_preferences.rs"]
+#[path = "../../../crates/floatbean/src/desktop_preferences.rs"]
 mod desktop_preferences;
 use desktop_preferences::DesktopPreferences;
 use fb_ui::*;
