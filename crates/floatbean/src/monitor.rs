@@ -1,4 +1,13 @@
-use super::*;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::thread;
+use std::time::Duration;
+
+use crate::capture::RuntimeClock;
+use crate::desktop::wake_runtime;
+use fb_core::{MonoTime, MonotonicClock};
 use fb_image::{FrozenMetricsSnapshot as Frozen, MetricKind as ImageMetric, MetricUnit as Unit};
 use fb_metrics::{DeviceIdentity as Device, DeviceKind as Kind, MetricKind as M, MetricsSnapshot};
 use fb_ui::{MonitorAction, MonitorView};
@@ -598,7 +607,10 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::build_editor_snapshot;
+    use crate::capture::RuntimeCaptureFrames;
+    use crate::editor::{build_editor_snapshot, handle_editor_command};
+    use crate::{CaptureRuntime, EditorCommand, startup};
+    use fb_core::Revision;
     #[test]
     fn rates_and_disk_totals_preserve_small_values_and_gaps() {
         assert_eq!(format_rate(0.), "0 B/s");

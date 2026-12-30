@@ -76,9 +76,21 @@ fn x11_cycle(runtime: &mut CaptureRuntime, revision: u64) {
 
 use super::editor::build_editor_snapshot;
 use super::*;
-use fb_core::{AutomationSelection, FocusId};
-use fb_image::{AnnotationKind, MaskColor};
+use crate::capture::{CaptureRuntime, MemoryCaptureFrames, MemoryCaptureOverlays};
+use crate::desktop::RuntimeDesktopHandler;
+use crate::editor::{StickerCopy, handle_editor_command, publish_editor_snapshot};
+use fb_core::{AutomationSelection, FocusId, RectPx, SelectionFallbackReason};
+use fb_image::{
+    AnnotationKind, CaptureError, DisplayOutput, FrameStatus, HideReceipt, MaskColor,
+    OverlayController, PixelExtent, SurfaceId,
+};
 use fb_ui::DesktopCommandHandler;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64},
+    mpsc,
+};
+use std::time::Duration;
 
 #[test]
 fn startup_exposes_current_contract_without_output() {
