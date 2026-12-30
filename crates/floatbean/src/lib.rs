@@ -2426,6 +2426,7 @@ fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.target = runtime.capture.original_target;
     }
     if let Some(frozen) = &runtime.capture.performance {
+        snapshot.frozen_time = frozen.local_time().map(str::to_owned);
         for series in frozen.series() {
             if let Some(index) = monitor::group(series.metric()) {
                 snapshot.chart_available[index] = true

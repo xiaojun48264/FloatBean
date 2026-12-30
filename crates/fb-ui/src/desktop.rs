@@ -999,40 +999,66 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 }
 
 fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
-    use rune::{Color, el, row};
+    use crate::theme;
+    use rune::{Color, TextStyle, el, row};
     let panel = &state.panel;
     let enabled = state.handler.translation_directions()[usize::from(panel.english)];
-    let button =
-        |key: &'static str, label: &'static str, action: fn(&mut DesktopAppState<H>, &mut Tx)| {
-            el().key(key)
-                .role("button")
-                .label(label)
-                .w(96.)
-                .h(32.)
-                .radius(8.)
-                .hit()
-                .fill(Color {
-                    r: 0.45,
-                    g: 0.65,
-                    b: 0.54,
-                    a: 0.17,
-                })
-                .padding(6.)
-                .center_y()
-                .child(text(label))
-                .on_press(action)
+    let has_output = panel.output().is_some();
+    let card_btn = |key: &'static str,
+                    title: &'static str,
+                    width: f32,
+                    primary: bool,
+                    soft: bool,
+                    action: fn(&mut DesktopAppState<H>, &mut Tx)| {
+        let (bg, hover, ink, weight) = if primary {
+            (
+                theme::brand_primary(),
+                theme::brand_primary_hover(),
+                Color::WHITE,
+                600.,
+            )
+        } else if soft {
+            (
+                theme::brand_soft(),
+                theme::brand_soft_hover(),
+                theme::brand_accent_ink(),
+                550.,
+            )
+        } else {
+            (
+                Color::BLACK.alpha(0.045),
+                Color::BLACK.alpha(0.085),
+                theme::card_ink_primary(),
+                500.,
+            )
         };
-    let mut footer = row().gap(10.);
+        el().key(key)
+            .role("button")
+            .label(title)
+            .size(width, 32.)
+            .radius(9.)
+            .center()
+            .hit()
+            .fill(bg)
+            .hover_fill(hover)
+            .child(theme::label(title, 12., weight, ink))
+            .on_press(action)
+    };
+    let mut left_footer = row().center_y().gap(8.);
     if enabled {
-        footer = footer.child(button(
+        let submit_label = if panel.pending.is_some() {
+            "取消"
+        } else if panel.reply.is_some() {
+            "重新翻译"
+        } else {
+            "翻译"
+        };
+        left_footer = left_footer.child(card_btn(
             "card-submit",
-            if panel.pending.is_some() {
-                "取消"
-            } else if panel.reply.is_some() {
-                "重新翻译"
-            } else {
-                "翻译"
-            },
+            submit_label,
+            if submit_label == "重新翻译" { 82. } else { 72. },
+            !has_output && panel.pending.is_none(),
+            false,
             |s, tx| {
                 if s.panel.pending.take().is_some() {
                     s.handler.submit_translation(None);
@@ -1054,71 +1080,182 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
             },
         ));
     }
-    if panel.output().is_some() {
-        footer = footer
-            .child(button("card-copy", "复制译文", |s, tx| {
-                if let Some(text) = s.panel.output() {
-                    tx.copy(text.to_owned());
-                }
-            }))
-            .child(button("card-pin", "钉住译文", |s, _| {
-                s.panel.pin_result()
-            }));
+    let mut right_footer = row().center_y().gap(8.);
+    if has_output {
+        right_footer = right_footer
+            .child(card_btn(
+                "card-pin",
+                "钉住译文",
+                82.,
+                false,
+                true,
+                |s, _| s.panel.pin_result(),
+            ))
+            .child(card_btn(
+                "card-copy",
+                "复制译文",
+                88.,
+                true,
+                false,
+                |s, tx| {
+                    if let Some(text) = s.panel.output() {
+                        tx.copy(text.to_owned());
+                    }
+                },
+            ));
     }
+    let status_text = if enabled {
+        panel.message
+    } else {
+        "离线翻译资源不可用"
+    };
+    let status_ink = if !enabled
+        || status_text.contains("受保护")
+        || status_text.contains("未能")
+        || status_text.contains("繁忙")
+        || status_text.contains("过长")
+    {
+        theme::status_error()
+    } else if has_output {
+        theme::status_ok()
+    } else {
+        theme::card_ink_muted()
+    };
     col()
         .key("translation-panel")
-        .fill(Color::srgb(0x192129))
+        .fill(theme::card_surface())
         .w_full()
         .h_full()
-        .padding(16.)
-        .gap(8.)
+        .padding(14.)
+        .gap(7.)
         .child(
             row()
-                .gap(8.)
+                .w_full()
+                .h(40.)
                 .center_y()
-                .child(text("浮豆 · 离线翻译").w(210.))
-                .child(button(
+                .border_sides([0., 0., 1., 0.], theme::card_divider())
+                .child(theme::logo_tinted(18., theme::brand_primary()))
+                .child(el().w(7.))
+                .child(theme::label(
+                    "离线翻译",
+                    14.5,
+                    650.,
+                    theme::card_ink_primary(),
+                ))
+                .child(el().grow(1.))
+                .child(card_btn(
                     "card-direction",
                     if panel.english {
                         "中文 → 英文"
                     } else {
                         "英文 → 中文"
                     },
+                    104.,
+                    false,
+                    true,
                     |s, _| {
                         s.panel.english = !s.panel.english;
                         s.invalidate_translation_edit();
                     },
                 ))
-                .child(button("card-close", "关闭", |s, _| s.dismiss_result())),
+                .child(el().w(6.))
+                .child(
+                    el().key("card-close")
+                        .role("button")
+                        .label("关闭")
+                        .size(28., 28.)
+                        .radius(8.)
+                        .center()
+                        .hover_fill(Color::BLACK.alpha(0.06))
+                        .hit()
+                        .child(theme::stroke_icon(
+                            theme::ICON_CLOSE,
+                            theme::card_ink_muted(),
+                            14.5,
+                        ))
+                        .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| s.dismiss_result()),
+                ),
         )
-        .child(text("原文 · 可编辑或粘贴"))
         .child(
-            rune::text_input(&panel.edit, rune::TextStyle::new(15., 400.))
+            row()
+                .w_full()
+                .center_y()
+                .child(theme::label(
+                    "原文 · 可编辑或粘贴",
+                    12.,
+                    500.,
+                    theme::card_ink_muted(),
+                ))
+                .child(el().grow(1.))
+                .child(
+                    el().h(20.)
+                        .radius(10.)
+                        .fill(theme::brand_soft().alpha(0.75))
+                        .center_y()
+                        .child(
+                            row()
+                                .child(el().w(8.))
+                                .child(theme::label(
+                                    "离线本地处理",
+                                    11.,
+                                    550.,
+                                    theme::brand_accent_ink(),
+                                ))
+                                .child(el().w(8.)),
+                        ),
+                ),
+        )
+        .child(
+            rune::text_input(&panel.edit, TextStyle::new(14., 450.))
                 .key("card-input")
-                .fill(Color::srgb(0x303941))
-                .radius(6.)
+                .label("待翻译原文")
+                .fill(theme::card_surface_subtle())
+                .border(1., theme::card_input_border())
+                .color(theme::card_ink_primary())
+                .radius(10.)
                 .padding(8.)
                 .w_full()
-                .h(56.)
+                .h(52.)
                 .on_edit(|s: &mut DesktopAppState<H>| &mut s.panel.edit),
         )
         .child(
-            text(if enabled {
-                panel.message
-            } else {
-                "离线翻译资源不可用"
-            })
-            .key("card-status"),
+            row()
+                .w_full()
+                .center_y()
+                .child(theme::label("译文", 12., 500., theme::card_ink_muted()))
+                .child(el().grow(1.))
+                .child(
+                    theme::label(status_text, 12., 550., status_ink).key("card-status"),
+                ),
         )
         .child(
             col()
                 .key("card-output")
                 .w_full()
-                .h(76.)
+                .grow(1.)
+                .h(56.)
+                .padding(10.)
+                .radius(10.)
+                .fill(theme::card_surface())
+                .border(1., theme::card_border())
                 .scroll(rune::ScrollSpec::default())
-                .child(text(panel.output().unwrap_or("")).wrap().w_full()),
+                .child(
+                    text(panel.output().unwrap_or(""))
+                        .font(TextStyle::new(14.5, 500.))
+                        .color(theme::card_ink_primary())
+                        .wrap()
+                        .w_full(),
+                ),
         )
-        .child(footer)
+        .child(
+            row()
+                .w_full()
+                .h(34.)
+                .center_y()
+                .child(left_footer)
+                .child(el().grow(1.))
+                .child(right_footer),
+        )
 }
 
 pub(crate) fn desktop_view<H: DesktopCommandHandler>(
@@ -1129,18 +1266,48 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
         cx.set_titlebar(rune::Titlebar::new(48.).controls(false));
         return crate::preferences::view(state);
     }
+    let light_shell = !state.locked && (state.panel.open || state.capture_failure.is_some());
+    let (bar_fill, bar_ink, bar_border) = if light_shell {
+        (
+            crate::theme::card_surface_subtle(),
+            crate::theme::card_ink_primary(),
+            crate::theme::card_divider(),
+        )
+    } else {
+        (
+            rune::Color::srgb(0x14171A),
+            rune::Color::WHITE,
+            rune::Color::WHITE.alpha(0.08),
+        )
+    };
     // Other views share the main window. Leave room for Rune's caption buttons.
     rune::col()
         .w_full()
         .h_full()
+        .fill(if light_shell {
+            crate::theme::card_surface()
+        } else {
+            rune::Color::srgb(0x0B0D0F)
+        })
         .child(
             rune::row()
                 .h(36.)
                 .w_full()
+                .fill(bar_fill)
+                .border_sides([0., 0., 1., 0.], bar_border)
                 .window_drag()
                 .center_y()
-                .child(rune::el().w(16.))
-                .child(rune::text("浮豆")),
+                .child(rune::el().w(14.))
+                .child(crate::theme::logo_tinted(
+                    16.,
+                    if light_shell {
+                        crate::theme::brand_primary()
+                    } else {
+                        crate::theme::hud_mint()
+                    },
+                ))
+                .child(rune::el().w(7.))
+                .child(crate::theme::label("浮豆", 13., 600., bar_ink)),
         )
         .child(rune::el().w_full().grow(1.).child(main_content(state)))
 }
@@ -1149,41 +1316,115 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
     if !state.locked
         && let Some(failure) = &state.capture_failure
     {
+        use crate::theme;
         use rune::{Color, el, row};
         let action = failure.action;
-        let button = |key: &'static str, label: &'static str, color| {
+        let button = |key: &'static str, title: &'static str, primary: bool| {
             el().key(key)
                 .role("button")
-                .label(label)
-                .size(124., 38.)
-                .radius(10.)
+                .label(title)
+                .size(if primary { 108. } else { 82. }, 36.)
+                .radius(9.)
                 .center()
                 .hit()
-                .fill(Color::srgb(color))
-                .hover_fill(Color::srgb(0x40605a))
-                .child(text(label))
+                .fill(if primary {
+                    theme::brand_primary()
+                } else {
+                    Color::BLACK.alpha(0.05)
+                })
+                .hover_fill(if primary {
+                    theme::brand_primary_hover()
+                } else {
+                    Color::BLACK.alpha(0.09)
+                })
+                .child(theme::label(
+                    title,
+                    13.,
+                    if primary { 600. } else { 500. },
+                    if primary {
+                        Color::WHITE
+                    } else {
+                        theme::card_ink_primary()
+                    },
+                ))
         };
         return col()
             .w_full()
             .h_full()
-            .padding(24.)
-            .gap(18.)
-            .child(text("截图失败").key("capture-error-title"))
-            .child(text(&failure.message).wrap().w_full().key("capture-error"))
+            .padding(20.)
+            .center()
+            .fill(theme::card_surface_subtle())
             .child(
-                row()
-                    .gap(12.)
-                    .child(button("capture-retry", "重新取景", 0x17664f).on_press(
-                        move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                            s.enqueue(action);
-                            tx.request_poll();
-                        },
-                    ))
-                    .child(button("capture-dismiss", "返回", 0x303034).on_press(
-                        |s: &mut DesktopAppState<H>, _: &mut Tx| {
-                            s.capture_failure = None;
-                        },
-                    )),
+                col()
+                    .w_full()
+                    .radius(16.)
+                    .padding(20.)
+                    .gap(16.)
+                    .fill(theme::card_surface())
+                    .border(1., theme::card_border())
+                    .shadow(10., 28., Color::BLACK.alpha(0.10))
+                    .child(
+                        row()
+                            .gap(14.)
+                            .child(
+                                el().size(40., 40.)
+                                    .radius(12.)
+                                    .fill(theme::status_error_bg())
+                                    .center()
+                                    .child(theme::stroke_icon(
+                                        theme::ICON_WARN,
+                                        theme::status_error(),
+                                        20.,
+                                    )),
+                            )
+                            .child(
+                                col()
+                                    .grow(1.)
+                                    .gap(6.)
+                                    .child(
+                                        theme::label(
+                                            "无法获取当前画面",
+                                            15.,
+                                            650.,
+                                            theme::card_ink_primary(),
+                                        )
+                                        .key("capture-error-title"),
+                                    )
+                                    .child(
+                                        text(&failure.message)
+                                            .font(rune::TextStyle::new(13., 450.))
+                                            .color(theme::card_ink_muted())
+                                            .wrap()
+                                            .w_full()
+                                            .key("capture-error"),
+                                    )
+                                    .child(theme::label(
+                                        "原焦点与剪贴板均未受影响，请检查权限后重试。",
+                                        12.,
+                                        450.,
+                                        theme::card_ink_muted(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .child(el().grow(1.))
+                            .child(
+                                button("capture-dismiss", "返回", false).on_press(
+                                    |s: &mut DesktopAppState<H>, _: &mut Tx| {
+                                        s.capture_failure = None;
+                                    },
+                                ),
+                            )
+                            .child(el().w(10.))
+                            .child(button("capture-retry", "重新取景", true).on_press(
+                                move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                                    s.enqueue(action);
+                                    tx.request_poll();
+                                },
+                            )),
+                    ),
             );
     }
 
@@ -1554,7 +1795,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     let pin = app.overlay(
         OverlaySpec::new(
             "floatbean-translation-pin",
-            (400., 240.),
+            crate::theme::PIN_WINDOW_SIZE,
             crate::translation::pin_view,
         )
         .interactive(true),
@@ -1731,6 +1972,83 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     }
     drop(tray);
     result
+}
+
+#[doc(hidden)]
+pub fn snap_surface_fixture(kind: &str) {
+    struct FixtureHandler;
+    impl DesktopCommandHandler for FixtureHandler {
+        fn dispatch(&mut self, _: ShellAction) -> String {
+            String::new()
+        }
+        fn poll(&mut self) -> Option<String> {
+            None
+        }
+        fn translation_directions(&self) -> [bool; 2] {
+            [true, true]
+        }
+        fn translation_available(&self) -> bool {
+            true
+        }
+    }
+    match kind {
+        "standalone" => rune::run(AppSpec::new(
+            "独立翻译预览",
+            (500., 400.),
+            || {
+                let mut s = DesktopAppState::new(FixtureHandler);
+                s.panel.receive(crate::TranslationReply {
+                    input: crate::TranslationInput {
+                        id: 0,
+                        text: "The request timed out. Please try again later.".into(),
+                        target: fb_core::SelectionLanguage::Chinese,
+                    },
+                    output: Some("请求超时，请稍后重试。".into()),
+                });
+                s.panel.open = true;
+                s
+            },
+            desktop_view::<FixtureHandler>,
+        )),
+        "standalone-protected" => rune::run(AppSpec::new(
+            "受保护选区兜底预览",
+            (500., 380.),
+            || {
+                let mut s = DesktopAppState::new(FixtureHandler);
+                s.panel.clear();
+                s.panel.message = "受保护输入框无法读取，请手动粘贴或框选";
+                s.panel.open = true;
+                s
+            },
+            desktop_view::<FixtureHandler>,
+        )),
+        "failure" => rune::run(AppSpec::new(
+            "取景失败预览",
+            (480., 320.),
+            || {
+                let mut s = DesktopAppState::new(FixtureHandler);
+                s.capture_failure = Some(CaptureFailure {
+                    action: ShellAction::CaptureRegion,
+                    message: "取景超时或目标窗口受内容保护。".into(),
+                });
+                s
+            },
+            desktop_view::<FixtureHandler>,
+        )),
+        "pin" => rune::run(AppSpec::new(
+            "钉住译文预览",
+            crate::theme::PIN_WINDOW_SIZE,
+            || crate::translation::Pin::preview("请求超时，请稍后重试。如果问题持续出现，请检查本地代理或服务日志。", true),
+            crate::translation::pin_view,
+        )),
+        "sticker" => rune::run(AppSpec::new(
+            "桌面贴图预览",
+            (420., 220.),
+            || crate::sticker::View::preview(420, 220, true),
+            crate::sticker::view,
+        )),
+        _ => {}
+    }
 }
 
 #[cfg(test)]

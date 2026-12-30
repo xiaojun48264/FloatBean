@@ -1,5 +1,6 @@
 use super::DesktopSurfaceBridge;
-use rune::{Cx, El, OverlayHandle, Pixels, Tx, el, row, text};
+use crate::theme;
+use rune::{Color, Cx, El, OverlayHandle, Pixels, Tx, el, row};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -52,25 +53,49 @@ pub(crate) struct View {
     menu: bool,
 }
 impl View {
+    pub(crate) fn preview(w: u32, h: u32, menu: bool) -> Self {
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                match (x, y) {
+                    (24..=240, 74..=92) => [25, 44, 40, 255],
+                    (24..=190, 114..=138) => [11, 13, 15, 255],
+                    (202..=360, 118..=134) => [98, 113, 110, 255],
+                    _ => [244, 248, 246, 255],
+                }
+            })
+            .collect();
+        Self {
+            valid: Arc::new(AtomicBool::new(true)),
+            id: 2,
+            pixels: Some(Pixels::from_rgba(w, h, pixels)),
+            bridge: None,
+            extent: (w, h),
+            scale: 1.0,
+            display_percent: 100,
+            menu,
+        }
+    }
     fn emit(&self, event: Event) {
         if let Some(bridge) = &self.bridge {
             bridge.sticker_event(event)
         }
     }
     fn size(&self) -> (f32, f32) {
-        if self.menu {
-            return (350.0, 40.0);
-        }
         // Overlay sizes are logical. The zoom factor is relative to physical source pixels.
         let percent = match self.display_percent {
             0 => 100,
             value => value,
         };
         let factor = self.scale * 100.0 / percent as f32;
-        (
-            (self.extent.0 as f32 * factor).max(1.0),
-            (self.extent.1 as f32 * factor).max(1.0),
-        )
+        let w = (self.extent.0 as f32 * factor).max(1.0);
+        let h = (self.extent.1 as f32 * factor).max(1.0);
+        if self.menu {
+            // Keep the full sticker image visible; only ensure room for the top micro-capsule.
+            (w.max(360.0), h.max(48.0))
+        } else {
+            (w, h)
+        }
     }
     fn zoom(&mut self, scale: f32) {
         self.scale = scale.clamp(0.25, 4.0);
@@ -86,64 +111,12 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
     let Some(image) = &state.pixels else {
         return el();
     };
-    if state.menu {
-        let button = |label: &'static str, action: fn(&mut View, &mut Tx)| {
-            el().key(format!("sticker-{label}"))
-                .role("button")
-                .label(label)
-                .center()
-                .radius(7.)
-                .fill(rune::Color::srgb(if label == "关闭" {
-                    0x723842
-                } else {
-                    0x414b58
-                }))
-                .w(66.0)
-                .h(36.0)
-                .hit()
-                .child(text(label))
-                .on_press(action)
-        };
-        return row()
-            .padding(2.0)
-            .gap(3.0)
-            .center_y()
-            .fill(rune::Color::srgb(0x242b34))
-            .child(
-                el().w(70.)
-                    .center()
-                    .child(text(format!("#{}", state.id)).truncate()),
-            )
-            .child(button("复制", |s, _| {
-                s.toggle_menu();
-                s.emit(Event::Export(s.id, None))
-            }))
-            .child(button("另存为", |s, tx| {
-                let id = s.id;
-                let valid = s.valid.clone();
-                s.toggle_menu();
-                tx.save_file(
-                    rune::FileDialogOptions::new()
-                        .filter("PNG", &["png"])
-                        .add_to_recent(false),
-                    move |s: &mut View, result, _| {
-                        if s.id == id
-                            && valid.load(Ordering::Acquire)
-                            && let Ok(Some(mut path)) = result
-                        {
-                            path.set_extension("png");
-                            s.emit(Event::Export(id, Some(path)));
-                        }
-                    },
-                );
-            }))
-            .child(button("关闭", |s, _| s.emit(Event::Close(s.id))))
-            .child(button("返回", |s, _| s.toggle_menu()));
-    }
-    el().key("sticker-image")
+    let base = el()
+        .key("sticker-image")
         .w_full()
         .h_full()
         .pixels(image)
+        .border(1., theme::card_ink_primary().alpha(0.18))
         .hit()
         .window_drag_thresholded()
         .on_secondary_press(|s: &mut View, _, _| s.toggle_menu())
@@ -153,7 +126,80 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
                 s.zoom(s.scale * if wheel.dy > 0.0 { 1.1 } else { 1.0 / 1.1 });
             }
             true
-        })
+        });
+    if !state.menu {
+        return base;
+    }
+    let capsule_btn = |label: &'static str, width: f32, ink: Color, action: fn(&mut View, &mut Tx)| {
+        el().key(format!("sticker-{label}"))
+            .role("button")
+            .label(label)
+            .center()
+            .radius(13.)
+            .hover_fill(Color::WHITE.alpha(0.12))
+            .size(width, 26.)
+            .hit()
+            .child(theme::label(label, 12., 550., ink))
+            .on_press(action)
+    };
+    let (win_w, _) = state.size();
+    let capsule_w = 348.0_f32;
+    let capsule_x = ((win_w - capsule_w) / 2.0).max(4.0);
+    let capsule = row()
+        .key("sticker-menu")
+        .absolute(capsule_x, 8.0)
+        .size(capsule_w, 34.0)
+        .radius(17.0)
+        .center_y()
+        .fill(Color::BLACK.alpha(0.92))
+        .border(1., Color::WHITE.alpha(0.16))
+        .shadow(6., 18., Color::BLACK.alpha(0.45))
+        .child(el().w(8.))
+        .child(
+            el().w(62.)
+                .center()
+                .child(theme::tnum_label(format!("#{}", state.id), 12., 650., theme::hud_mint()).truncate()),
+        )
+        .child(el().size(1., 14.).fill(Color::WHITE.alpha(0.18)))
+        .child(el().w(6.))
+        .child(capsule_btn("复制", 56., Color::WHITE, |s, _| {
+            s.toggle_menu();
+            s.emit(Event::Export(s.id, None))
+        }))
+        .child(el().w(4.))
+        .child(capsule_btn("另存为", 66., Color::WHITE, |s, tx| {
+            let id = s.id;
+            let valid = s.valid.clone();
+            s.toggle_menu();
+            tx.save_file(
+                rune::FileDialogOptions::new()
+                    .filter("PNG", &["png"])
+                    .add_to_recent(false),
+                move |s: &mut View, result, _| {
+                    if s.id == id
+                        && valid.load(Ordering::Acquire)
+                        && let Ok(Some(mut path)) = result
+                    {
+                        path.set_extension("png");
+                        s.emit(Event::Export(id, Some(path)));
+                    }
+                },
+            );
+        }))
+        .child(el().w(4.))
+        .child(el().size(1., 14.).fill(Color::WHITE.alpha(0.18)))
+        .child(el().w(4.))
+        .child(capsule_btn("关闭", 56., theme::hud_danger(), |s, _| {
+            s.emit(Event::Close(s.id))
+        }))
+        .child(el().w(4.))
+        .child(capsule_btn(
+            "返回",
+            56.,
+            theme::hud_ink_secondary(),
+            |s, _| s.toggle_menu(),
+        ));
+    base.child(capsule)
 }
 
 struct CopyState {
@@ -559,5 +605,17 @@ mod tests {
         assert_eq!(view.size(), (800.0, 400.0));
         view.zoom(1.0);
         assert_eq!(view.size(), (200.0, 100.0));
+    }
+
+    #[test]
+    fn menu_preserves_full_image_dimensions_for_normal_stickers() {
+        let mut view = View::preview(420, 220, false);
+        assert_eq!(view.size(), (420.0, 220.0));
+        view.toggle_menu();
+        assert_eq!(view.size(), (420.0, 220.0));
+        let mut rt = rune::Runtime::new(view, super::view, (420.0, 220.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("sticker-image").is_some());
+        assert!(rt.find("sticker-menu").is_some());
     }
 }

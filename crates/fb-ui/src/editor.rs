@@ -7,8 +7,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::theme;
 use fb_core::{RectPx, Revision};
-use rune::{Color, Cx, El, Tx, col, el, row, text};
+use rune::{Color, Cx, El, TextStyle, Tx, col, el, row, text};
 use rune::{Key, KeyEvent};
 
 #[cfg(test)]
@@ -44,10 +45,9 @@ mod key_tests {
         let [cx, cy, cw, _] = bounds("screenshot-translation-card");
         assert!((x + w / 2. - cx - cw / 2.).abs() < 1.);
         assert!(y + h <= cy);
-        assert_eq!(
-            bounds("editor-close-language")[0],
-            bounds("copy-language")[0]
-        );
+        let close = bounds("editor-close-language");
+        let copy = bounds("copy-language");
+        assert!(((close[0] + close[2]) - (copy[0] + copy[2])).abs() < 1.5);
         let [_, top, _, height] = bounds("editor-copy");
         assert!(top + height <= 680.);
     }
@@ -176,6 +176,46 @@ mod key_tests {
         key(&mut s, Key::Enter, false);
         assert_eq!(s.take_commands(), [EditorCommand::CopyPng]);
     }
+
+    #[test]
+    fn ocr_only_card_and_stale_notice_fit_within_editor_at_double_scale() {
+        let mut s = EditorSnapshot::new(640, 240, Revision::new(3));
+        s.set_screenshot_available(true);
+        s.can_translate = false;
+        s.set_original(Revision::new(3), "Please check network.");
+        s.chart_available = [true; 5];
+        let mut rt = rune::Runtime::new(
+            s,
+            editor_overlay_view,
+            (900., 680.),
+            rune::Env::new(false, 2.),
+        );
+        rt.frame(0.);
+        for key in [
+            "screenshot-ocr-card",
+            "editor-original",
+            "attach-language",
+            "copy-language",
+            "editor-close-language",
+            "editor-copy",
+        ] {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert!(x >= 0. && y >= 0. && x + w <= 900. && y + h <= 680., "{key}");
+        }
+
+        let mut stale = EditorSnapshot::new(640, 240, Revision::new(4));
+        stale.set_screenshot_available(true);
+        stale.mark_stale(Revision::new(4));
+        let mut rt = rune::Runtime::new(
+            stale,
+            editor_overlay_view,
+            (900., 680.),
+            rune::Env::new(false, 2.),
+        );
+        rt.frame(0.);
+        let [_, y, _, h] = rt.presented("editor-stale-reextract").unwrap().0;
+        assert!(y + h <= 680.);
+    }
 }
 
 /// The active drawing tool in the editor toolbar.
@@ -288,6 +328,7 @@ pub struct EditorSnapshot {
     pub(crate) sticker_choices: Vec<u64>,
     pub selecting: bool,
     pub unsaved: bool,
+    pub frozen_time: Option<String>,
     wake: CommandWake,
     pub capture_id: fb_core::CaptureId,
     extent_width: u32,
@@ -333,6 +374,7 @@ impl EditorSnapshot {
             sticker_choices: Vec::new(),
             selecting: false,
             unsaved: false,
+            frozen_time: None,
             wake: CommandWake::default(),
             capture_id: fb_core::CaptureId::default(),
             extent_width: width,
@@ -508,6 +550,16 @@ impl EditorSnapshot {
         self.selection = selection;
     }
 
+    #[doc(hidden)]
+    pub fn set_crop_for_preview(&mut self, rect: RectPx) {
+        self.crop = Some(rect);
+    }
+
+    #[doc(hidden)]
+    pub fn set_sticker_choices_for_preview(&mut self, ids: Vec<u64>) {
+        self.sticker_choices = ids;
+    }
+
     pub(crate) fn original_revision(&self) -> Option<Revision> {
         self.original.as_ref().map(|(r, _)| *r)
     }
@@ -524,7 +576,7 @@ impl EditorSnapshot {
     pub fn mark_stale(&mut self, actual: Revision) {
         self.stale_revision = Some(actual);
         self.translation = None;
-        self.status = format!("译文已过期（当前版本 {}）", actual.value());
+        self.status = "画面遮挡已更新，旧识别与关联译文已安全清除".to_owned();
     }
 
     pub fn set_status(&mut self, status: impl Into<String>) {
@@ -748,36 +800,147 @@ impl RuneEditorSurface {
     }
 }
 
-fn editor_button(key: &'static str, label: &str, width: f32, active: bool) -> El {
-    el().key(key)
+#[derive(Clone, Copy)]
+enum HudStyle {
+    Primary,
+    Elevated,
+    Ghost,
+    ActiveAccent,
+    Danger,
+}
+
+fn hud_button(
+    key: &'static str,
+    title: &str,
+    width: f32,
+    height: f32,
+    icon: Option<&'static str>,
+    style: HudStyle,
+) -> El {
+    let (bg, hover, ink, weight, border) = match style {
+        HudStyle::Primary => (
+            theme::hud_mint(),
+            theme::hud_mint_hover(),
+            Color::BLACK,
+            650.,
+            None,
+        ),
+        HudStyle::Elevated => (
+            theme::hud_elevated(),
+            theme::hud_elevated_hover(),
+            theme::hud_ink_primary(),
+            550.,
+            Some(Color::WHITE.alpha(0.10)),
+        ),
+        HudStyle::Ghost => (
+            Color::WHITE.alpha(0.06),
+            Color::WHITE.alpha(0.12),
+            theme::hud_ink_secondary(),
+            500.,
+            None,
+        ),
+        HudStyle::ActiveAccent => (
+            theme::hud_mint().alpha(0.16),
+            theme::hud_mint().alpha(0.24),
+            theme::hud_mint(),
+            600.,
+            Some(theme::hud_mint().alpha(0.42)),
+        ),
+        HudStyle::Danger => (
+            theme::hud_danger().alpha(0.14),
+            theme::hud_danger().alpha(0.24),
+            theme::hud_danger(),
+            550.,
+            Some(theme::hud_danger().alpha(0.42)),
+        ),
+    };
+    let mut inner = row().center_y().gap(5.);
+    if let Some(d) = icon {
+        inner = inner.child(theme::stroke_icon(d, ink, 14.5));
+    }
+    inner = inner.child(theme::label(title, 12., weight, ink));
+    let mut btn = el()
+        .key(key)
         .role("button")
-        .label(label.to_owned())
-        .size(width, 32.)
-        .radius(8.)
+        .label(title.to_owned())
+        .size(width, height)
+        .radius(height / 2.)
         .center()
-        .fill(Color::srgb(if active { 0x98f6a1 } else { 0x414b58 }))
+        .fill(bg)
+        .hover_fill(hover)
         .hit()
-        .child(text(label.to_owned()).color(if active { Color::BLACK } else { Color::WHITE }))
+        .child(inner);
+    if let Some(c) = border {
+        btn = btn.border(1., c);
+    }
+    btn
 }
 
 fn tool_button(
     current: EditorTool,
     key: &'static str,
-    label: &'static str,
+    title: &'static str,
+    icon: &'static str,
     tool: EditorTool,
 ) -> El {
     let active = current == tool;
-    let title = if active {
-        format!("✓ {label}")
+    let ink = if active {
+        Color::BLACK
     } else {
-        label.to_owned()
+        theme::hud_ink_tool()
     };
-    editor_button(key, &title, 81., active).on_press(
-        move |state: &mut EditorOverlayState, _tx: &mut Tx| {
+    el().key(key)
+        .role("button")
+        .label(if active {
+            format!("{title}，已选中")
+        } else {
+            title.to_owned()
+        })
+        .size(64., 30.)
+        .radius(15.)
+        .center()
+        .fill(if active {
+            theme::hud_mint()
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            theme::hud_mint_hover()
+        } else {
+            Color::WHITE.alpha(0.09)
+        })
+        .hit()
+        .child(
+            row()
+                .center_y()
+                .gap(4.5)
+                .child(theme::stroke_icon(icon, ink, 15.))
+                .child(theme::label(title, 12., if active { 650. } else { 500. }, ink)),
+        )
+        .on_press(move |state: &mut EditorOverlayState, _tx: &mut Tx| {
             state.set_tool(tool);
             state.queue(EditorCommand::SetTool(tool));
-        },
-    )
+        })
+}
+
+fn history_icon_button(
+    key: &'static str,
+    title: &'static str,
+    icon: &'static str,
+    command: EditorCommand,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(title)
+        .size(30., 30.)
+        .radius(15.)
+        .center()
+        .hover_fill(Color::WHITE.alpha(0.09))
+        .hit()
+        .child(theme::stroke_icon(icon, theme::hud_ink_secondary(), 15.))
+        .on_press(move |state: &mut EditorOverlayState, tx: &mut Tx| {
+            perform(state, command.clone(), tx);
+        })
 }
 
 fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &mut Tx) {
@@ -906,15 +1069,15 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
     true
 }
 
-fn text_el(value: &str) -> El {
-    text(value.chars().take(28).collect::<String>())
-        .key("editor-language-result")
-        .w(320.0)
-        .h(32.0)
-}
-
-fn action_button(key: &'static str, label: &'static str, command: EditorCommand) -> El {
-    editor_button(key, label, 100., command == EditorCommand::CopyPng).on_press(
+fn action_button(
+    key: &'static str,
+    title: &str,
+    width: f32,
+    icon: Option<&'static str>,
+    style: HudStyle,
+    command: EditorCommand,
+) -> El {
+    hud_button(key, title, width, 34., icon, style).on_press(
         move |state: &mut EditorOverlayState, tx: &mut Tx| {
             perform(state, command.clone(), tx);
         },
@@ -943,97 +1106,365 @@ const GRIPS: [(i32, i32); 8] = [
     (-1, 0),
 ];
 
+#[derive(Clone, Copy)]
+enum LightStyle {
+    Primary,
+    Soft,
+    Ghost,
+}
+
+fn light_card_button(
+    key: &'static str,
+    title: &str,
+    width: f32,
+    icon: Option<&'static str>,
+    style: LightStyle,
+    action: fn(&mut EditorSnapshot, &mut Tx),
+) -> El {
+    let (bg, hover, ink, weight) = match style {
+        LightStyle::Primary => (
+            theme::brand_primary(),
+            theme::brand_primary_hover(),
+            Color::WHITE,
+            600.,
+        ),
+        LightStyle::Soft => (
+            theme::brand_soft(),
+            theme::brand_soft_hover(),
+            theme::brand_accent_ink(),
+            550.,
+        ),
+        LightStyle::Ghost => (
+            Color::BLACK.alpha(0.045),
+            Color::BLACK.alpha(0.085),
+            theme::card_ink_primary(),
+            500.,
+        ),
+    };
+    let mut inner = row().center_y().gap(5.);
+    if let Some(d) = icon {
+        inner = inner.child(theme::stroke_icon(d, ink, 13.5));
+    }
+    inner = inner.child(theme::label(title, 12., weight, ink));
+    el().key(key)
+        .role("button")
+        .label(title.to_owned())
+        .size(width, 30.)
+        .radius(9.)
+        .center()
+        .fill(bg)
+        .hover_fill(hover)
+        .hit()
+        .child(inner)
+        .on_press(move |s: &mut EditorSnapshot, tx: &mut Tx| action(s, tx))
+}
+
+fn card_close_button(key: &'static str) -> El {
+    el().key(key)
+        .role("button")
+        .label("关闭")
+        .size(28., 28.)
+        .radius(8.)
+        .center()
+        .hover_fill(Color::BLACK.alpha(0.06))
+        .hit()
+        .child(theme::stroke_icon(
+            theme::ICON_CLOSE,
+            theme::card_ink_muted(),
+            14.5,
+        ))
+        .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.queue(EditorCommand::CloseLanguage))
+}
+
+fn language_card_header(badge: &str, right: El) -> El {
+    row()
+        .w_full()
+        .h(38.)
+        .center_y()
+        .border_sides([0., 0., 1., 0.], theme::card_divider())
+        .child(el().w(14.))
+        .child(theme::logo_tinted(18., theme::brand_primary()))
+        .child(el().w(7.))
+        .child(theme::label("浮豆", 13., 650., theme::card_ink_primary()))
+        .child(el().w(8.))
+        .child(el().size(1., 13.).fill(theme::card_border()))
+        .child(el().w(8.))
+        .child(
+            el().h(22.)
+                .radius(6.)
+                .fill(theme::brand_soft())
+                .center_y()
+                .child(
+                    row()
+                        .child(el().w(8.))
+                        .child(theme::label(badge, 12., 550., theme::brand_accent_ink()))
+                        .child(el().w(8.)),
+                ),
+        )
+        .child(el().grow(1.))
+        .child(right)
+        .child(el().w(12.))
+}
+
 fn screenshot_translation(state: &EditorSnapshot, value: &str) -> El {
     let direction = if state.target == fb_core::SelectionLanguage::English {
         "中文 → 英文"
     } else {
-        "英文 → 中文"
+        "英文 → 简体中文"
     };
-    let blue = Color::srgb(0x1555b6);
-    let button =
-        |key: &'static str, title: &'static str, action: fn(&mut EditorSnapshot, &mut Tx)| {
-            let primary = key == "copy-language";
-            el().key(key)
-                .role("button")
-                .label(title)
-                .w(96.)
-                .h(30.)
-                .hit()
-                .radius(6.)
-                .center()
-                .fill(if primary { blue } else { blue.alpha(0.08) })
-                .child(text(title).color(if primary { Color::WHITE } else { blue }))
-                .on_press(move |s: &mut EditorSnapshot, tx: &mut Tx| {
-                    if s.text_valid.load(Ordering::Acquire) && s.translation().is_some() {
-                        action(s, tx)
-                    }
-                })
-        };
     col()
         .key("screenshot-translation-card")
         .w(668.)
-        .h(136.)
-        .padding(10.)
-        .gap(4.)
-        .fill(Color::WHITE)
-        .radius(12.)
-        .child(
-            row()
-                .gap(8.)
-                .center_y()
-                .child(text("●  浮豆").w(108.).color(blue))
-                .child(text(direction).w(424.).color(Color::BLACK))
-                .child(button("editor-close-language", "关闭", |s, _| {
-                    s.queue(EditorCommand::CloseLanguage)
-                })),
-        )
+        .radius(15.)
+        .fill(theme::card_surface())
+        .border(1., theme::card_border())
+        .shadow(10., 26., Color::BLACK.alpha(0.32))
+        .child(language_card_header(
+            direction,
+            card_close_button("editor-close-language"),
+        ))
         .child(
             col()
                 .w_full()
-                .h(46.)
+                .h(54.)
+                .padding(12.)
                 .scroll(rune::ScrollSpec::default())
                 .child(
                     text(value)
                         .key("editor-language-result")
+                        .font(TextStyle::new(15.5, 500.))
                         .wrap()
                         .w_full()
-                        .color(Color::BLACK),
+                        .color(theme::card_ink_primary()),
                 ),
         )
         .child(
             row()
-                .gap(8.)
-                .child(button("editor-card", "编辑原文", |s, _| {
-                    s.queue(EditorCommand::OpenResult(s.correction.text.clone()))
-                }))
-                .child(button(
+                .w_full()
+                .h(44.)
+                .center_y()
+                .fill(theme::card_surface_footer())
+                .border_sides([1., 0., 0., 0.], theme::card_divider())
+                .child(el().w(14.))
+                .child(light_card_button(
+                    "editor-card",
+                    "编辑原文",
+                    82.,
+                    None,
+                    LightStyle::Ghost,
+                    |s, _| {
+                        if s.text_valid.load(Ordering::Acquire) && s.translation().is_some() {
+                            s.queue(EditorCommand::OpenResult(s.correction.text.clone()));
+                        }
+                    },
+                ))
+                .child(el().w(8.))
+                .child(light_card_button(
                     "attach-language",
                     if state.attached_language {
-                        "移除附文"
+                        "✓ 已附加译文"
                     } else {
                         "附加译文"
                     },
-                    |s, _| s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone())),
+                    if state.attached_language { 104. } else { 82. },
+                    None,
+                    if state.attached_language {
+                        LightStyle::Soft
+                    } else {
+                        LightStyle::Ghost
+                    },
+                    |s, _| {
+                        if s.text_valid.load(Ordering::Acquire) && s.translation().is_some() {
+                            s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone()));
+                        }
+                    },
                 ))
-                .child(el().w(228.))
-                .child(button("editor-pin", "钉住", |s, _| {
-                    s.queue(EditorCommand::PinTranslation)
-                }))
-                .child(button("copy-language", "复制译文", |s, tx| {
-                    tx.copy(s.translation().unwrap().to_owned())
-                })),
+                .child(el().grow(1.))
+                .child(light_card_button(
+                    "editor-pin",
+                    "钉住",
+                    72.,
+                    Some(theme::ICON_PIN),
+                    LightStyle::Soft,
+                    |s, _| {
+                        if s.text_valid.load(Ordering::Acquire) && s.translation().is_some() {
+                            s.queue(EditorCommand::PinTranslation);
+                        }
+                    },
+                ))
+                .child(el().w(8.))
+                .child(light_card_button(
+                    "copy-language",
+                    "复制译文",
+                    96.,
+                    Some(theme::ICON_COPY),
+                    LightStyle::Primary,
+                    |s, tx| {
+                        if s.text_valid.load(Ordering::Acquire)
+                            && let Some(val) = s.translation()
+                        {
+                            tx.copy(val.to_owned());
+                        }
+                    },
+                ))
+                .child(el().w(12.)),
         )
+}
+
+fn ocr_only_card(state: &EditorSnapshot) -> El {
+    let body = if state.attached_language {
+        col()
+            .w_full()
+            .h(54.)
+            .padding(12.)
+            .scroll(rune::ScrollSpec::default())
+            .child(
+                text(&state.correction.text)
+                    .key("editor-language-result")
+                    .font(TextStyle::new(14., 450.))
+                    .wrap()
+                    .w_full()
+                    .color(theme::card_ink_primary()),
+            )
+    } else {
+        el().w_full().h(56.).padding(10.).child(
+            rune::text_input(&state.correction, TextStyle::new(14., 450.))
+                .key("editor-original")
+                .label("提取的原文")
+                .w_full()
+                .h(36.)
+                .padding(8.)
+                .radius(10.)
+                .fill(theme::card_surface_subtle())
+                .border(1., theme::brand_primary().alpha(0.48))
+                .color(theme::card_ink_primary())
+                .on_edit(|s: &mut EditorSnapshot| &mut s.correction),
+        )
+    };
+    let mut footer = row()
+        .w_full()
+        .h(44.)
+        .center_y()
+        .fill(theme::card_surface_footer())
+        .border_sides([1., 0., 0., 0.], theme::card_divider())
+        .child(el().w(14.))
+        .child(theme::label(
+            "可直接点击上方文本框修正识别结果",
+            12.,
+            450.,
+            theme::card_ink_muted(),
+        ))
+        .child(el().grow(1.));
+    if state.can_translate {
+        footer = footer
+            .child(light_card_button(
+                "editor-card",
+                "结果卡",
+                70.,
+                None,
+                LightStyle::Ghost,
+                |s, _| {
+                    if s.text_valid.load(Ordering::Acquire) {
+                        s.queue(EditorCommand::OpenResult(s.correction.text.clone()));
+                    }
+                },
+            ))
+            .child(el().w(8.));
+    }
+    footer = footer
+        .child(light_card_button(
+            "attach-language",
+            if state.attached_language {
+                "✓ 已附加文字"
+            } else {
+                "附加文字"
+            },
+            if state.attached_language { 104. } else { 82. },
+            None,
+            LightStyle::Soft,
+            |s, _| s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone())),
+        ))
+        .child(el().w(8.))
+        .child(light_card_button(
+            "copy-language",
+            "复制文字",
+            96.,
+            Some(theme::ICON_COPY),
+            LightStyle::Primary,
+            |s, tx| {
+                if s.text_valid.load(Ordering::Acquire) && s.original.is_some() {
+                    tx.copy(s.correction.text.clone());
+                }
+            },
+        ))
+        .child(el().w(12.));
+    col()
+        .key("screenshot-ocr-card")
+        .w(668.)
+        .radius(15.)
+        .fill(theme::card_surface())
+        .border(1., theme::card_border())
+        .shadow(10., 26., Color::BLACK.alpha(0.32))
+        .child(language_card_header(
+            "离线提取文字",
+            card_close_button("editor-close-language"),
+        ))
+        .child(body)
+        .child(footer)
+}
+
+fn recognizing_card(state: &EditorSnapshot) -> El {
+    let badge = if state.translating || state.can_translate {
+        "正在本地识别并翻译…"
+    } else {
+        "正在本地提取文字…"
+    };
+    col()
+        .key("screenshot-loading-card")
+        .w(668.)
+        .radius(15.)
+        .fill(theme::card_surface())
+        .border(1., theme::card_border())
+        .shadow(10., 26., Color::BLACK.alpha(0.32))
+        .child(language_card_header(
+            badge,
+            light_card_button(
+                "editor-stop",
+                "取消识别",
+                78.,
+                None,
+                LightStyle::Ghost,
+                |s, _| s.queue(EditorCommand::CloseLanguage),
+            ),
+        ))
+        .child(
+            col()
+                .w_full()
+                .h(56.)
+                .padding(14.)
+                .gap(8.)
+                .child(el().w(440.).h(10.).radius(5.).fill(Color::srgb(0xE6F1EC)))
+                .child(el().w(280.).h(10.).radius(5.).fill(Color::srgb(0xEFF6F3))),
+        )
+}
+
+fn has_language_card(state: &EditorSnapshot) -> bool {
+    if state.selecting {
+        return false;
+    }
+    let valid = state.text_valid.load(Ordering::Acquire);
+    (state.translation().is_some() && state.can_translate && valid)
+        || (state.original.is_some() && state.translation().is_none() && valid)
+        || state.recognizing
 }
 
 fn preview_grid(state: &EditorSnapshot) -> El {
     let (width, height) = state.preview_extent();
-    // Reserve room below the crop so the result never covers source pixels.
-    let max_height = if state.translation().is_some() {
-        180.
-    } else {
-        320.
-    };
-    let scale = (668.0 / width.max(1) as f32).min(max_height / height.max(1) as f32);
+    // Keep exact 320px/180px fit budgets so drag-to-physical-pixel mapping stays deterministic
+    // and never crowds the translation card or bottom action bar inside 900x680.
+    let max_height = if has_language_card(state) { 180. } else { 320. };
+    let max_width = if state.selecting { 820.0 } else { 668.0 };
+    let scale = (max_width / width.max(1) as f32).min(max_height / height.max(1) as f32);
     let source = state.extent();
     let mut grid = el()
         .key("editor-pixel-grid")
@@ -1125,7 +1556,7 @@ fn preview_grid(state: &EditorSnapshot) -> El {
             {
                 let rect = shift_rect(mark.rect, dx, dy, source);
                 s.selection = rect;
-                s.set_status("已选中标注，拖动移动，Delete 删除");
+                s.set_status("已选中标注，拖动移动，按 Delete 删除");
                 if matches!(drag.phase, rune::Phase::Up) && rect != mark.rect {
                     s.queue(EditorCommand::MoveAnnotation(mark.id, rect.x, rect.y))
                 }
@@ -1161,12 +1592,7 @@ fn preview_grid(state: &EditorSnapshot) -> El {
             (x, y, 2., h),
             (x + w - 2., y, 2., h),
         ] {
-            grid = grid.child(el().absolute(left, top).size(a, b).fill(Color {
-                r: 0.55,
-                g: 0.98,
-                b: 0.32,
-                a: 1.0,
-            }));
+            grid = grid.child(el().absolute(left, top).size(a, b).fill(theme::hud_mint()));
         }
     }
     if let Some(r) = state.crop {
@@ -1184,410 +1610,728 @@ fn preview_grid(state: &EditorSnapshot) -> El {
             (x + w, y, right - x - w, h),
         ] {
             if a > 0.0 && b > 0.0 {
-                grid = grid.child(
-                    el().absolute(l, t)
-                        .size(a, b)
-                        .fill(Color::BLACK.alpha(0.55)),
-                )
+                grid = grid.child(el().absolute(l, t).size(a, b).fill(theme::hud_scrim()));
             }
         }
-        let blue = Color {
-            r: 0.10,
-            g: 0.55,
-            b: 1.0,
-            a: 1.0,
-        };
-        for (left, top, width, height) in [
+        let stroke = theme::hud_crop_stroke();
+        for (left, top, bw, bh) in [
             (x, y, w, 2.0),
             (x, y + h - 2.0, w, 2.0),
             (x, y, 2.0, h),
             (x + w - 2.0, y, 2.0, h),
         ] {
-            grid = grid.child(el().absolute(left, top).size(width, height).fill(blue));
+            grid = grid.child(el().absolute(left, top).size(bw, bh).fill(stroke));
         }
         for (i, (a, b)) in GRIPS.iter().enumerate() {
             grid = grid.child(
                 el().key(format!("crop-grip-{i}"))
                     .absolute(
-                        x + w * (a + 1) as f32 / 2.0 - 4.0,
-                        y + h * (b + 1) as f32 / 2.0 - 4.0,
+                        x + w * (a + 1) as f32 / 2.0 - 4.5,
+                        y + h * (b + 1) as f32 / 2.0 - 4.5,
                     )
-                    .size(8.0, 8.0)
-                    .fill(Color::WHITE),
+                    .size(9.0, 9.0)
+                    .radius(2.)
+                    .fill(Color::WHITE)
+                    .border(1.5, stroke),
             );
         }
+        let badge_y = if y >= 28. { y - 26. } else { y + 6. };
+        let badge_x = x.clamp(4., (right - 104.).max(4.));
+        grid = grid.child(
+            el().absolute(badge_x, badge_y)
+                .h(22.)
+                .radius(11.)
+                .fill(theme::hud_surface().alpha(0.9))
+                .border(1., Color::WHITE.alpha(0.16))
+                .center_y()
+                .child(
+                    row()
+                        .child(el().w(8.))
+                        .child(theme::tnum_label(
+                            format!("{} × {} px", r.width, r.height),
+                            11.5,
+                            550.,
+                            Color::WHITE,
+                        ))
+                        .child(el().w(8.)),
+                ),
+        );
     }
     grid
 }
 
-/// Stable Rune editor view. The canvas shows the frozen crop dimensions even when the offline
-/// frame adapter cannot supply a native texture. A drag always maps to physical pixels.
+fn editor_mode_label(state: &EditorSnapshot) -> &'static str {
+    if state.selecting {
+        "· 框选区域"
+    } else if state.charts.iter().any(|v| *v) {
+        "· 带状态截图预览"
+    } else if state.translation().is_some() && state.can_translate {
+        "· 截图翻译"
+    } else if state.original.is_some() {
+        "· 截图提取文字"
+    } else {
+        "· 截图编辑"
+    }
+}
+
+/// Stable Rune editor view (`900 x 680` centered standalone window).
+/// Unified Dark HUD chrome with FloatBean Green (`#239B71` / `#98F6A1`) accents and
+/// high-readability Light Card overlays for translation and OCR results.
 pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayState>) -> El {
-    const CANVAS_WIDTH: f32 = 700.0;
-    const CANVAS_HEIGHT: f32 = 440.0;
     let source_extent = state.extent();
-    let annotation_count = state.preview_annotations().len();
-    let canvas = el()
-        .key("editor-canvas")
-        .size(CANVAS_WIDTH, CANVAS_HEIGHT)
-        .radius(12.)
-        .hit()
-        .fill(Color {
-            r: 0.055,
-            g: 0.07,
-            b: 0.09,
-            a: 1.0,
-        })
+    let has_charts = state.chart_available.iter().any(|v| *v);
+    let charts_active = state.charts.iter().any(|v| *v);
+    let valid_text = state.text_valid.load(Ordering::Acquire);
+    let show_translation =
+        !state.selecting && state.translation().is_some() && state.can_translate && valid_text;
+    let show_ocr = !state.selecting
+        && state.original.is_some()
+        && state.translation().is_none()
+        && valid_text;
+    let show_loading = !state.selecting && state.recognizing && !show_translation && !show_ocr;
+    let show_stale_notice = !state.selecting
+        && state.stale_revision().is_some()
+        && !show_translation
+        && !show_ocr
+        && !show_loading;
+
+    // 1. Top Header (48px)
+    let size_text = if let Some(r) = state.crop {
+        format!("{} × {} px", r.width, r.height)
+    } else {
+        format!("{} × {} px", source_extent.0, source_extent.1)
+    };
+    let freeze_text = match &state.frozen_time {
+        Some(t) if !t.is_empty() => format!("快照已冻结 · {t}"),
+        _ => "快照已冻结".to_owned(),
+    };
+    let header = row()
+        .key("editor-title")
+        .w_full()
+        .h(48.)
+        .center_y()
+        .fill(theme::hud_surface().alpha(0.76))
+        .border_sides([0., 0., 1., 0.], theme::hud_divider())
+        .child(el().w(18.))
+        .child(theme::logo_tinted(20., theme::hud_mint()))
+        .child(el().w(8.))
+        .child(theme::label("浮豆", 15., 650., theme::hud_ink_primary()))
+        .child(el().w(6.))
+        .child(theme::label(
+            editor_mode_label(state),
+            13.,
+            450.,
+            theme::hud_ink_secondary(),
+        ))
+        .child(el().w(10.))
         .child(
-            col()
-                .key("editor-screenshot")
-                .padding(16.0)
-                .gap(6.0)
-                .child(text(if state.screenshot_available() {
-                    "冻结截图裁切"
-                } else {
-                    "请先取景"
-                }))
-                .child(text(format!(
-                    "{} × {} px",
-                    source_extent.0, source_extent.1
-                )))
-                .child(row().w(668.).center().child(preview_grid(state)))
+            el().h(24.)
+                .radius(12.)
+                .fill(theme::hud_elevated())
+                .border(1., Color::WHITE.alpha(0.10))
+                .center_y()
                 .child(
-                    if let Some(value) = state.translation()
-                        && state.can_translate
-                        && state.text_valid.load(Ordering::Acquire)
-                    {
-                        screenshot_translation(state, value)
+                    row()
+                        .child(el().w(10.))
+                        .child(theme::tnum_label(size_text, 12., 500., theme::brand_soft()))
+                        .child(el().w(10.)),
+                ),
+        )
+        .child(el().grow(1.))
+        .child(
+            el().h(24.)
+                .radius(12.)
+                .fill(Color::WHITE.alpha(0.06))
+                .center_y()
+                .child(
+                    row()
+                        .child(el().w(10.))
+                        .child(theme::tnum_label(
+                            freeze_text,
+                            12.,
+                            450.,
+                            theme::hud_ink_secondary(),
+                        ))
+                        .child(el().w(10.)),
+                ),
+        )
+        .child(el().w(8.))
+        .child(
+            el().role("button")
+                .label("关闭编辑器")
+                .size(30., 30.)
+                .radius(9.)
+                .center()
+                .hover_fill(Color::WHITE.alpha(0.10))
+                .hit()
+                .child(theme::stroke_icon(
+                    theme::ICON_CLOSE,
+                    theme::hud_ink_secondary(),
+                    16.,
+                ))
+                .on_press(|s: &mut EditorSnapshot, tx: &mut Tx| {
+                    perform(s, EditorCommand::Cancel, tx);
+                }),
+        )
+        .child(el().w(14.));
+
+    // 2. Contextual Toolbar (46px)
+    let toolbar_bar = if state.selecting {
+        row()
+            .w_full()
+            .h(46.)
+            .center_y()
+            .fill(theme::hud_bar())
+            .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
+            .child(el().w(18.))
+            .child(theme::label(
+                "拖动框选目标区域 · 方向键微调 1px，Shift + 方向键微调 10px，空格键盘定点",
+                12.,
+                450.,
+                theme::hud_ink_secondary(),
+            ))
+            .child(el().grow(1.))
+            .child(
+                el().h(26.)
+                    .radius(13.)
+                    .fill(theme::hud_elevated())
+                    .center_y()
+                    .child(
+                        row()
+                            .child(el().w(10.))
+                            .child(theme::label("Enter 确认选区", 12., 550., theme::hud_mint()))
+                            .child(el().w(10.)),
+                    ),
+            )
+            .child(el().w(18.))
+    } else {
+        let tool_capsule = row()
+            .key("editor-toolbar")
+            .h(38.)
+            .radius(19.)
+            .fill(theme::hud_surface())
+            .border(1., Color::WHITE.alpha(0.10))
+            .center_y()
+            .child(el().w(4.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-select",
+                "选择",
+                theme::ICON_SELECT,
+                EditorTool::Select,
+            ))
+            .child(el().w(2.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-rectangle",
+                "矩形",
+                theme::ICON_RECT,
+                EditorTool::Rectangle,
+            ))
+            .child(el().w(2.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-arrow",
+                "箭头",
+                theme::ICON_ARROW,
+                EditorTool::Arrow,
+            ))
+            .child(el().w(2.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-text",
+                "文字",
+                theme::ICON_TEXT,
+                EditorTool::Text,
+            ))
+            .child(el().w(2.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-brush",
+                "画笔",
+                theme::ICON_BRUSH,
+                EditorTool::Brush,
+            ))
+            .child(el().w(2.))
+            .child(tool_button(
+                state.tool(),
+                "editor-tool-occlusion",
+                "遮挡",
+                theme::ICON_OCCLUDE,
+                EditorTool::Occlusion,
+            ))
+            .child(el().w(5.))
+            .child(el().size(1., 15.).fill(Color::WHITE.alpha(0.16)))
+            .child(el().w(4.))
+            .child(history_icon_button(
+                "editor-undo",
+                "撤销",
+                theme::ICON_UNDO,
+                EditorCommand::Undo,
+            ))
+            .child(el().w(2.))
+            .child(history_icon_button(
+                "editor-redo",
+                "重做",
+                theme::ICON_REDO,
+                EditorCommand::Redo,
+            ))
+            .child(el().w(4.));
+
+        let mut right_group = row()
+            .key("editor-translation")
+            .center_y()
+            .gap(6.)
+            .child(
+                hud_button(
+                    "editor-extract",
+                    if state.can_translate {
+                        "截图翻译"
                     } else {
-                        el()
+                        "提取文字"
+                    },
+                    96.,
+                    32.,
+                    Some(theme::ICON_TRANSLATE),
+                    if show_translation || show_ocr || show_loading {
+                        HudStyle::ActiveAccent
+                    } else {
+                        HudStyle::Elevated
                     },
                 )
-                .child(
-                    text(format!("已载入 {} 个标注", annotation_count))
-                        .key("editor-annotation-preview"),
-                )
-                .child(
-                    text(format!(
-                        "选区 {}×{} @ ({},{})",
-                        state.selection().width,
-                        state.selection().height,
-                        state.selection().x,
-                        state.selection().y
-                    ))
-                    .key("editor-selection"),
+                .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
+                    perform(s, EditorCommand::ExtractText, tx);
+                }),
+            );
+        if !state.recognizing && state.original.is_none() {
+            right_group = right_group.child(
+                hud_button("editor-manual", "手动输入", 74., 32., None, HudStyle::Ghost).on_press(
+                    |s: &mut EditorOverlayState, tx: &mut Tx| {
+                        perform(s, EditorCommand::OpenManualText, tx);
+                    },
                 ),
-        );
-    let mut charts = row().gap(8.0).child(action_button(
-        "performance-toggle",
-        if state.charts.iter().any(|v| *v) {
-            "移除性能"
-        } else {
-            "附上性能"
-        },
-        EditorCommand::TogglePerformance,
-    ));
-    for (index, label) in crate::METRIC_LABELS.iter().enumerate() {
-        if state.chart_available[index] {
-            let name = format!("{} {}", if state.charts[index] { "✓" } else { "○" }, label);
-            charts = charts.child(
-                el().key(format!("chart-{index}"))
-                    .role("button")
-                    .label(format!(
-                        "{label}曲线，{}",
-                        if state.charts[index] {
-                            "已附加"
-                        } else {
-                            "未附加"
-                        }
-                    ))
-                    .w(74.0)
-                    .h(32.0)
-                    .center()
-                    .hit()
-                    .child(text(name).color(if state.charts[index] {
-                        Color::srgb(0x98f6a1)
+            );
+        }
+        if has_charts && state.draft_rect.is_none() {
+            right_group = right_group.child(
+                hud_button(
+                    "performance-toggle",
+                    if charts_active {
+                        "移除性能"
                     } else {
-                        Color::WHITE
-                    }))
+                        "附上性能"
+                    },
+                    94.,
+                    32.,
+                    Some(theme::ICON_PERF),
+                    if charts_active {
+                        HudStyle::ActiveAccent
+                    } else {
+                        HudStyle::Elevated
+                    },
+                )
+                .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
+                    perform(s, EditorCommand::TogglePerformance, tx);
+                }),
+            );
+        }
+
+        let mut bar = row()
+            .w_full()
+            .h(46.)
+            .center_y()
+            .fill(theme::hud_bar())
+            .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
+            .child(el().w(16.))
+            .child(tool_capsule);
+        if let Some(id) = state
+            .selected_mark
+            .filter(|_| state.tool() == EditorTool::Select)
+        {
+            bar = bar.child(el().w(8.)).child(
+                hud_button("delete-mark", "删除标注", 72., 30., None, HudStyle::Danger).on_press(
+                    move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                        perform(s, EditorCommand::DeleteAnnotation(id), tx);
+                    },
+                ),
+            );
+        }
+        bar.child(el().grow(1.)).child(right_group).child(el().w(16.))
+    };
+
+    // 3. Optional Performance Metric Chip Subbar (36px)
+    let perf_subbar = if !state.selecting && state.draft_rect.is_none() && has_charts {
+        let mut chips = row()
+            .w_full()
+            .h(36.)
+            .center_y()
+            .fill(theme::hud_subbar())
+            .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
+            .child(el().w(18.))
+            .child(theme::label(
+                "附加指标：",
+                12.,
+                500.,
+                theme::hud_ink_secondary(),
+            ))
+            .child(el().w(4.));
+        for (index, name) in crate::METRIC_LABELS.iter().enumerate() {
+            if state.chart_available[index] {
+                let on = state.charts[index];
+                let tint = theme::metric_tint(index);
+                let title = format!("{} {name}", if on { "✓" } else { "○" });
+                chips = chips
+                    .child(
+                        el().key(format!("chart-{index}"))
+                            .role("button")
+                            .label(format!(
+                                "{name}曲线，{}",
+                                if on { "已附加" } else { "未附加" }
+                            ))
+                            .size(66., 24.)
+                            .radius(12.)
+                            .center()
+                            .fill(if on {
+                                tint.alpha(0.16)
+                            } else {
+                                theme::hud_elevated()
+                            })
+                            .hover_fill(if on {
+                                tint.alpha(0.24)
+                            } else {
+                                theme::hud_elevated_hover()
+                            })
+                            .border(
+                                1.,
+                                if on {
+                                    tint.alpha(0.42)
+                                } else {
+                                    Color::WHITE.alpha(0.10)
+                                },
+                            )
+                            .hit()
+                            .child(theme::label(
+                                title,
+                                12.,
+                                if on { 600. } else { 500. },
+                                if on { tint } else { theme::hud_ink_secondary() },
+                            ))
+                            .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
+                                s.queue(EditorCommand::ToggleChart(index));
+                            }),
+                    )
+                    .child(el().w(6.));
+            }
+        }
+        let coverage = match &state.frozen_time {
+            Some(t) if !t.is_empty() => format!("已冻结 {t}（最近 60 秒）"),
+            _ => "已冻结触发前 60 秒性能快照".to_owned(),
+        };
+        chips
+            .child(el().grow(1.))
+            .child(theme::tnum_label(
+                coverage,
+                12.,
+                450.,
+                theme::hud_ink_secondary(),
+            ))
+            .child(el().w(18.))
+    } else {
+        el()
+    };
+
+    // 4. Main Dark Studio Canvas (grow(1.))
+    let preview_frame = el()
+        .key("editor-screenshot")
+        .radius(10.)
+        .fill(theme::hud_surface())
+        .border(
+            1.,
+            if state.selecting {
+                Color::WHITE.alpha(0.14)
+            } else {
+                theme::hud_metric_gpu().alpha(0.55)
+            },
+        )
+        .shadow(10., 28., Color::BLACK.alpha(0.42))
+        .child(preview_grid(state));
+
+    let draft_bar = if state.draft_rect.is_some() {
+        row()
+            .h(40.)
+            .radius(20.)
+            .fill(theme::hud_surface())
+            .border(1., theme::hud_mint().alpha(0.58))
+            .shadow(10., 24., Color::BLACK.alpha(0.46))
+            .center_y()
+            .child(el().w(14.))
+            .child(theme::label("文字", 12., 600., theme::hud_mint()))
+            .child(el().w(8.))
+            .child(el().size(1., 14.).fill(Color::WHITE.alpha(0.16)))
+            .child(el().w(8.))
+            .child(
+                rune::text_input(&state.draft, TextStyle::new(13.5, 450.))
+                    .key("editor-draft")
+                    .label("标注文字")
+                    .single_line()
+                    .w(300.)
+                    .h(28.)
+                    .padding(4.)
+                    .radius(7.)
+                    .fill(Color::WHITE.alpha(0.10))
+                    .border(1., Color::WHITE.alpha(0.18))
+                    .color(Color::WHITE)
+                    .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
+                    .on_submit(|s: &mut EditorSnapshot, _| s.finish_text(true)),
+            )
+            .child(el().w(8.))
+            .child(
+                hud_button("editor-draft-apply", "添加", 56., 28., None, HudStyle::Primary)
+                    .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(true)),
+            )
+            .child(el().w(6.))
+            .child(
+                hud_button("editor-draft-cancel", "取消", 54., 28., None, HudStyle::Ghost)
+                    .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(false)),
+            )
+            .child(el().w(8.))
+    } else {
+        el()
+    };
+
+    let language_overlay = if show_translation {
+        screenshot_translation(state, state.translation().unwrap())
+    } else if show_ocr {
+        ocr_only_card(state)
+    } else if show_loading {
+        recognizing_card(state)
+    } else {
+        el()
+    };
+
+    let stale_notice = if show_stale_notice {
+        row()
+            .key("editor-stale")
+            .w(668.)
+            .h(46.)
+            .radius(13.)
+            .fill(theme::hud_notice_bg())
+            .border(1., theme::hud_metric_disk().alpha(0.38))
+            .center_y()
+            .child(el().w(14.))
+            .child(el().size(8., 8.).radius(4.).fill(theme::hud_metric_disk()))
+            .child(el().w(10.))
+            .child(theme::label(
+                "画面遮挡已更新，旧识别与关联译文已安全清除。",
+                12.5,
+                500.,
+                Color::WHITE,
+            ))
+            .child(el().grow(1.))
+            .child(
+                hud_button(
+                    "editor-stale-reextract",
+                    "重新提取文字",
+                    104.,
+                    28.,
+                    None,
+                    HudStyle::Primary,
+                )
+                .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
+                    perform(s, EditorCommand::ExtractText, tx);
+                }),
+            )
+            .child(el().w(12.))
+    } else {
+        el().key("editor-stale").size(1., 1.)
+    };
+
+    let mut canvas_col = col()
+        .key("editor-canvas")
+        .w_full()
+        .grow(1.)
+        .padding(14.)
+        .gap(12.)
+        .center()
+        .fill(theme::hud_window())
+        .child(preview_frame);
+    if state.draft_rect.is_some() {
+        canvas_col = canvas_col.child(draft_bar);
+    }
+    if show_translation || show_ocr || show_loading {
+        canvas_col = canvas_col.child(language_overlay);
+    }
+    canvas_col = canvas_col.child(stale_notice);
+
+    // 5. Bottom Footer (54px)
+    let footer = if state.selecting {
+        let mut right = row().center_y().gap(8.).child(action_button(
+            "editor-cancel",
+            "取消（Esc）",
+            96.,
+            None,
+            HudStyle::Ghost,
+            EditorCommand::Cancel,
+        ));
+        if let Some(rect) = state.crop {
+            right = right.child(
+                hud_button(
+                    "confirm-crop",
+                    "确认选区（Enter）",
+                    136.,
+                    34.,
+                    None,
+                    HudStyle::Primary,
+                )
+                .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
+                    s.queue(EditorCommand::Select(rect));
+                }),
+            );
+        }
+        row()
+            .w_full()
+            .h(54.)
+            .center_y()
+            .fill(theme::hud_surface().alpha(0.84))
+            .border_sides([1., 0., 0., 0.], theme::hud_divider())
+            .child(el().w(18.))
+            .child(
+                theme::label(
+                    "框选仅限当前屏幕，跨边界自动夹紧",
+                    12.,
+                    450.,
+                    theme::hud_ink_secondary(),
+                )
+                .key("editor-revision"),
+            )
+            .child(el().grow(1.))
+            .child(right)
+            .child(el().w(18.))
+    } else if !state.sticker_choices.is_empty() {
+        let mut choices = row().center_y().gap(6.);
+        for &id in &state.sticker_choices {
+            choices = choices.child(
+                el().key(format!("sticker-close-{id}"))
+                    .role("button")
+                    .label(format!("关闭贴图 #{id}"))
+                    .size(58., 32.)
+                    .radius(16.)
+                    .center()
+                    .fill(theme::hud_elevated())
+                    .hover_fill(theme::hud_elevated_hover())
+                    .border(1., Color::WHITE.alpha(0.10))
+                    .hit()
+                    .child(theme::tnum_label(format!("#{id} ×"), 12., 550., Color::WHITE))
                     .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
-                        s.queue(EditorCommand::ToggleChart(index))
+                        s.sticker_choices.clear();
+                        s.queue(EditorCommand::CloseSticker(id));
                     }),
             );
         }
-    }
-    let toolbar = row()
-        .key("editor-toolbar")
-        .gap(6.0)
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-select",
-            "选择",
-            EditorTool::Select,
-        ))
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-rectangle",
-            "矩形",
-            EditorTool::Rectangle,
-        ))
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-arrow",
-            "箭头",
-            EditorTool::Arrow,
-        ))
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-text",
-            "文字",
-            EditorTool::Text,
-        ))
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-brush",
-            "画笔",
-            EditorTool::Brush,
-        ))
-        .child(tool_button(
-            state.tool(),
-            "editor-tool-occlusion",
-            "实色遮挡",
-            EditorTool::Occlusion,
-        ))
-        .child(action_button("editor-undo", "撤销", EditorCommand::Undo))
-        .child(action_button("editor-redo", "重做", EditorCommand::Redo));
-    let toolbar = if let Some(id) = state
-        .selected_mark
-        .filter(|_| state.tool() == EditorTool::Select)
-    {
-        toolbar.child(action_button(
-            "delete-mark",
-            "删除标注",
-            EditorCommand::DeleteAnnotation(id),
-        ))
+        choices = choices.child(
+            hud_button("sticker-limit-back", "返回", 66., 32., None, HudStyle::Ghost)
+                .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.sticker_choices.clear()),
+        );
+        row()
+            .w_full()
+            .h(54.)
+            .center_y()
+            .fill(theme::hud_surface().alpha(0.9))
+            .border_sides([1., 0., 0., 0.], theme::hud_divider())
+            .child(el().w(18.))
+            .child(el().size(8., 8.).radius(4.).fill(theme::hud_metric_disk()))
+            .child(el().w(8.))
+            .child(
+                theme::label(
+                    "贴图已达 5 张上限，请选择要关闭的贴图：",
+                    12.,
+                    550.,
+                    theme::hud_metric_disk(),
+                )
+                .key("editor-revision"),
+            )
+            .child(el().grow(1.))
+            .child(choices)
+            .child(el().w(18.))
     } else {
-        toolbar
+        let status_copy = if state.draft_rect.is_some() {
+            "按 Enter 确认文字草稿，Esc 取消输入".to_owned()
+        } else if charts_active {
+            "预览与复制/保存共用同一展平合成图，不含用户名或进程名".to_owned()
+        } else if !state.status().is_empty() {
+            state.status().to_owned()
+        } else {
+            "Enter 复制图片 · Ctrl+S 保存 PNG · Esc 退出".to_owned()
+        };
+        let copy_title = if charts_active {
+            "复制带状态截图"
+        } else {
+            "复制到剪贴板"
+        };
+        let copy_width = if charts_active { 134. } else { 122. };
+        let submit = row()
+            .key("editor-submit")
+            .center_y()
+            .gap(8.)
+            .child(action_button(
+                "editor-sticker",
+                "贴图",
+                64.,
+                None,
+                HudStyle::Elevated,
+                EditorCommand::CreateSticker,
+            ))
+            .child(action_button(
+                "editor-submit-png",
+                "保存 PNG",
+                88.,
+                None,
+                HudStyle::Elevated,
+                EditorCommand::SubmitPng,
+            ))
+            .child(action_button(
+                "editor-cancel",
+                "取消",
+                64.,
+                None,
+                HudStyle::Ghost,
+                EditorCommand::Cancel,
+            ))
+            .child(action_button(
+                "editor-copy",
+                copy_title,
+                copy_width,
+                Some(theme::ICON_COPY),
+                HudStyle::Primary,
+                EditorCommand::CopyPng,
+            ));
+        row()
+            .w_full()
+            .h(54.)
+            .center_y()
+            .fill(theme::hud_surface().alpha(0.84))
+            .border_sides([1., 0., 0., 0.], theme::hud_divider())
+            .child(el().w(18.))
+            .child(el().size(7., 7.).radius(3.5).fill(theme::hud_mint()))
+            .child(el().w(8.))
+            .child(
+                theme::label(status_copy, 12., 450., theme::hud_ink_secondary())
+                    .key("editor-revision")
+                    .truncate(),
+            )
+            .child(el().grow(1.))
+            .child(submit)
+            .child(el().w(18.))
     };
-    let submit = row()
-        .key("editor-submit")
-        .gap(6.0)
-        .child(action_button(
-            "editor-submit-png",
-            "保存 PNG",
-            EditorCommand::SubmitPng,
-        ))
-        .child(action_button(
-            "editor-copy",
-            "复制到剪贴板",
-            EditorCommand::CopyPng,
-        ))
-        .child(action_button(
-            "editor-sticker",
-            "贴图",
-            EditorCommand::CreateSticker,
-        ))
-        .child(action_button(
-            "editor-cancel",
-            "取消",
-            EditorCommand::Cancel,
-        ));
+
     col()
         .key("editor-surface")
         .w_full()
         .h_full()
-        .padding(18.0)
-        .gap(8.0)
-        .fill(Color {
-            r: 0.025,
-            g: 0.03,
-            b: 0.04,
-            // Do not blend the previous translation into a masked revision.
-            a: 1.0,
-        })
-        .child(text("截图编辑器").key("editor-title"))
-        .child(if state.selecting {
-            text("拖动框选或空格定点，方向键微调，Shift 加速，Enter 确认")
-        } else if state.draft_rect.is_some() {
-            row()
-                .gap(8.0)
-                .child(
-                    rune::text_input(&state.draft, rune::TextStyle::new(16.0, 400.0))
-                        .key("editor-draft")
-                        .single_line()
-                        .w(440.0)
-                        .h(32.0)
-                        .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
-                        .on_submit(|s: &mut EditorSnapshot, _| s.finish_text(true)),
-                )
-                .child(text("按 Enter 添加文字，Esc 取消输入"))
-        } else {
-            toolbar
-        })
-        .child(canvas)
-        .child(
-            text(format!(
-                "版本 {} · {}",
-                state.revision().value(),
-                state.status()
-            ))
-            .key("editor-revision"),
-        )
-        .child(if state.selecting {
-            el()
-        } else {
-            let mut language = row()
-                .key("editor-translation")
-                .gap(8.0)
-                .child(action_button(
-                    "editor-extract",
-                    "提取文字",
-                    EditorCommand::ExtractText,
-                ));
-            if state.recognizing {
-                language = language.child(action_button(
-                    "editor-stop",
-                    "取消识别",
-                    EditorCommand::CloseLanguage,
-                ));
-            } else if state.original.is_none() {
-                language = language.child(action_button(
-                    "editor-manual",
-                    "手动输入",
-                    EditorCommand::OpenManualText,
-                ));
-            }
-            if state.original.is_some()
-                && state.translation().is_none()
-                && state.text_valid.load(Ordering::Acquire)
-            {
-                let result = if state.attached_language {
-                    text_el(&state.correction.text)
-                } else {
-                    rune::text_input(&state.correction, rune::TextStyle::new(15.0, 400.0))
-                        .key("editor-original")
-                        .w(if state.can_translate { 320. } else { 400. })
-                        .h(36.0)
-                        .on_edit(|s: &mut EditorSnapshot| &mut s.correction)
-                };
-                language = language
-                    .child(result)
-                    .child(
-                        editor_button("copy-language", "复制文字", 88., false).on_press(
-                            |s: &mut EditorSnapshot, tx: &mut Tx| {
-                                if !s.text_valid.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                if let Some(value) = s.translation().or_else(|| {
-                                    s.original.as_ref().map(|_| s.correction.text.as_str())
-                                }) {
-                                    tx.copy(value.to_owned());
-                                }
-                            },
-                        ),
-                    )
-                    .child(
-                        editor_button(
-                            "attach-language",
-                            if state.attached_language {
-                                "移除附文"
-                            } else {
-                                "附加文字"
-                            },
-                            90.,
-                            false,
-                        )
-                        .on_press(|s: &mut EditorSnapshot, _: &mut Tx| {
-                            s.queue(EditorCommand::ToggleLanguage(s.correction.text.clone()))
-                        }),
-                    );
-                if state.can_translate {
-                    language = language.child(
-                        editor_button("editor-card", "结果卡", 76., false).on_press(
-                            |s: &mut EditorSnapshot, _: &mut Tx| {
-                                if s.text_valid.load(Ordering::Acquire) {
-                                    s.queue(EditorCommand::OpenResult(s.correction.text.clone()))
-                                }
-                            },
-                        ),
-                    );
-                }
-                language = language.child(action_button(
-                    "editor-close-language",
-                    "关闭文字",
-                    EditorCommand::CloseLanguage,
-                ));
-            }
-            language
-        })
-        .child(
-            if state.chart_available.iter().any(|v| *v) && state.draft_rect.is_none() {
-                charts
-            } else {
-                text(state.stale_revision().map_or_else(
-                    || "".to_owned(),
-                    |revision| format!("过期结果已丢弃，结果版本 {}", revision.value()),
-                ))
-                .key("editor-stale")
-            },
-        )
-        .child(if state.selecting {
-            let mut actions = row().gap(12.0);
-            if let Some(rect) = state.crop {
-                actions = actions.child(
-                    editor_button("confirm-crop", "确认选区", 124., false).on_press(
-                        move |s: &mut EditorSnapshot, _: &mut Tx| {
-                            s.queue(EditorCommand::Select(rect))
-                        },
-                    ),
-                );
-            }
-            actions.child(action_button(
-                "editor-cancel",
-                "取消",
-                EditorCommand::Cancel,
-            ))
-        } else if state.draft_rect.is_some() {
-            row()
-                .gap(16.0)
-                .child(
-                    el().w(96.0)
-                        .h(32.0)
-                        .hit()
-                        .child(text("添加文字"))
-                        .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(true)),
-                )
-                .child(
-                    el().w(96.0)
-                        .h(32.0)
-                        .hit()
-                        .child(text("取消输入"))
-                        .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(false)),
-                )
-        } else if !state.sticker_choices.is_empty() {
-            let mut choices = row().gap(6.0).child(text("已达上限，请选择要关闭的贴图"));
-            for &id in &state.sticker_choices {
-                choices = choices.child(
-                    el().key(format!("sticker-close-{id}"))
-                        .w(62.0)
-                        .h(32.0)
-                        .hit()
-                        .child(text(format!("#{id}")))
-                        .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
-                            s.sticker_choices.clear();
-                            s.queue(EditorCommand::CloseSticker(id));
-                        }),
-                );
-            }
-            choices.child(
-                el().key("sticker-limit-back")
-                    .w(70.0)
-                    .h(32.0)
-                    .hit()
-                    .child(text("返回"))
-                    .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.sticker_choices.clear()),
-            )
-        } else {
-            submit
-        })
+        .fill(theme::hud_window())
+        .child(header)
+        .child(toolbar_bar)
+        .child(perf_subbar)
+        .child(canvas_col)
+        .child(footer)
 }

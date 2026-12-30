@@ -1,6 +1,7 @@
 //! Translation data never passes through the activity/status string.
+use crate::theme;
 use fb_core::SelectionLanguage;
-use rune::{El, OverlayHandle, TextEdit, Tx, col, el, row, text};
+use rune::{Color, El, OverlayHandle, TextEdit, TextStyle, Tx, col, el, row, text};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,12 +117,18 @@ impl Panel {
     ) {
         if let Some(handle) = &self.pin {
             let close = self.close_pin.clone();
-            handle.update(move |s, _| *s = Pin { value, close });
+            handle.update(move |s, _| {
+                *s = Pin {
+                    value,
+                    close,
+                    hovered: false,
+                }
+            });
             let was_pinned = self.pinned;
             self.pinned = true;
             self.pinned_from = owner;
             if !was_pinned {
-                handle.place(rune::ScreenEdge::Top, 88.);
+                handle.set_placement(Some(theme::pin_safe_placement()));
             }
             handle.show();
         }
@@ -131,56 +138,110 @@ impl Panel {
 pub(crate) struct Pin {
     value: String,
     close: Option<Arc<dyn Fn() + Send + Sync>>,
+    hovered: bool,
+}
+impl Pin {
+    pub(crate) fn preview(value: &str, hovered: bool) -> Self {
+        Self {
+            value: value.to_owned(),
+            close: None,
+            hovered,
+        }
+    }
 }
 pub(crate) fn pin_view(s: &Pin, _: &mut rune::Cx<Pin>) -> El {
+    let actions_opacity = if s.hovered { 1.0 } else { 0.0 };
     col()
+        .key("pin-surface")
         .w_full()
         .h_full()
-        .padding(16.)
-        .gap(10.)
-        .radius(14.)
-        .fill(rune::Color::BLACK.alpha(0.97))
+        .radius(15.)
+        .fill(theme::card_surface())
+        .border(1., theme::card_border())
+        .shadow(12., 30., Color::BLACK.alpha(0.22))
+        .on_hover_change(|s: &mut Pin, inside: bool, _: &mut Tx| s.hovered = inside)
         .child(
             row()
-                .gap(16.)
+                .w_full()
+                .h(40.)
+                .center_y()
+                .border_sides([0., 0., 1., 0.], theme::card_divider())
                 .child(
-                    el().w(152.)
-                        .h(30.)
+                    row()
+                        .grow(1.)
+                        .h_full()
+                        .center_y()
                         .hit()
                         .window_drag_thresholded()
-                        .child(text("浮豆 · 离线译文").color(rune::Color::WHITE)),
+                        .child(el().w(14.))
+                        .child(el().size(8., 8.).radius(4.).fill(theme::brand_primary()))
+                        .child(el().w(8.))
+                        .child(theme::label(
+                            "浮豆 · 钉住译文",
+                            12.5,
+                            650.,
+                            theme::card_ink_primary(),
+                        )),
                 )
                 .child(
-                    el().key("pin-copy")
-                        .w(84.)
-                        .h(30.)
-                        .hit()
-                        .child(text("复制译文").color(rune::Color::WHITE))
-                        .on_press(|s: &mut Pin, tx: &mut Tx| {
-                            if !s.value.is_empty() {
-                                tx.copy(s.value.clone());
-                            }
-                        }),
+                    row()
+                        .center_y()
+                        .gap(6.)
+                        .opacity(actions_opacity)
+                        .child(
+                            el().key("pin-copy")
+                                .role("button")
+                                .label("复制译文")
+                                .size(54., 26.)
+                                .radius(7.)
+                                .center()
+                                .fill(theme::brand_primary())
+                                .hover_fill(theme::brand_primary_hover())
+                                .hit()
+                                .child(theme::label("复制", 12., 600., Color::WHITE))
+                                .on_press(|s: &mut Pin, tx: &mut Tx| {
+                                    if !s.value.is_empty() {
+                                        tx.copy(s.value.clone());
+                                    }
+                                }),
+                        )
+                        .child(
+                            el().key("pin-close")
+                                .role("button")
+                                .label("关闭")
+                                .size(26., 26.)
+                                .radius(7.)
+                                .center()
+                                .fill(Color::BLACK.alpha(0.05))
+                                .hover_fill(Color::BLACK.alpha(0.10))
+                                .hit()
+                                .child(theme::stroke_icon(
+                                    theme::ICON_CLOSE,
+                                    theme::card_ink_muted(),
+                                    13.5,
+                                ))
+                                .on_press(|s: &mut Pin, _: &mut Tx| {
+                                    if let Some(close) = &s.close {
+                                        close()
+                                    }
+                                }),
+                        ),
                 )
-                .child(
-                    el().key("pin-close")
-                        .w(64.)
-                        .h(30.)
-                        .hit()
-                        .child(text("关闭").color(rune::Color::WHITE))
-                        .on_press(|s: &mut Pin, _: &mut Tx| {
-                            if let Some(close) = &s.close {
-                                close()
-                            }
-                        }),
-                ),
+                .child(el().w(10.)),
         )
         .child(
             col()
                 .w_full()
-                .h(154.)
+                .grow(1.)
+                .padding(14.)
                 .scroll(rune::ScrollSpec::default())
-                .child(text(&s.value).w_full().wrap().color(rune::Color::WHITE)),
+                .child(
+                    text(&s.value)
+                        .font(TextStyle::new(14., 450.))
+                        .w_full()
+                        .wrap()
+                        .color(theme::card_ink_primary()),
+                ),
         )
 }
 
@@ -209,5 +270,28 @@ mod tests {
         panel.invalidate_edit();
         panel.edit.text.pop();
         assert!(panel.output().is_none());
+    }
+
+    #[test]
+    fn pin_view_reveals_actions_on_hover_inside_compact_bounds() {
+        let state = Pin::preview("请求超时，请稍后重试。", false);
+        let mut rt = rune::Runtime::new(
+            state,
+            pin_view,
+            theme::PIN_WINDOW_SIZE,
+            rune::Env::new(false, 2.),
+        );
+        rt.frame(0.);
+        assert!(!rt.state.hovered);
+        rt.pointer_move(120., 80.);
+        rt.frame(0.016);
+        assert!(rt.state.hovered);
+        for key in ["pin-copy", "pin-close"] {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert!(
+                x >= 0. && y >= 0. && x + w <= theme::PIN_WINDOW_SIZE.0 && y + h <= theme::PIN_WINDOW_SIZE.1,
+                "{key}"
+            );
+        }
     }
 }

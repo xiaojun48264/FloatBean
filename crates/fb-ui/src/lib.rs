@@ -40,6 +40,7 @@ mod island;
 pub use island::*;
 mod island_motion;
 mod preferences;
+mod theme;
 
 mod accessibility;
 pub use accessibility::*;
