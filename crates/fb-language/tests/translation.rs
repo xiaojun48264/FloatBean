@@ -191,6 +191,28 @@ fn diagnostic_benchmark_requires_all_key_cases_and_ninety_five_percent() {
 }
 
 #[test]
+fn both_evaluators_score_matches_misses_and_failures_identically() {
+    let cases = [
+        QualityCase::new("Good morning", "早上好", true),
+        QualityCase::new("Hello", "错误答案", false),
+        QualityCase::new("", "空输入", true),
+    ];
+    let expected = evaluate_quality(Language::Chinese, &cases, |text| match text {
+        "Good morning" => Some("早上好"),
+        "Hello" => Some("你好"),
+        _ => None,
+    });
+    let actual = fb_language::evaluate_translator_quality(
+        Language::Chinese,
+        &cases,
+        &mut DeterministicTranslator,
+    );
+    assert_eq!(actual, expected);
+    assert_eq!((actual.total, actual.correct), (3, 1));
+    assert_eq!((actual.key_total, actual.key_correct), (2, 1));
+}
+
+#[test]
 fn quality_report_can_be_serialized_without_text_or_network() {
     let report = QualityReport::new(Language::English, 100, 96, 20, 20);
     let text = report.to_string();

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Sender};
 #[cfg(windows)]
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use fb_core::{AutomationSelection, SelectionAutomation, SelectionQueryError};

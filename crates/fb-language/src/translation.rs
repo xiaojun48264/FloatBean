@@ -845,28 +845,7 @@ pub fn evaluate_quality<F>(
 where
     F: FnMut(&str) -> Option<&str>,
 {
-    let mut correct = 0;
-    let mut key_total = 0;
-    let mut key_correct = 0;
-    let mut predictions = Vec::with_capacity(cases.len());
-    for case in cases {
-        let predicted = translate(&case.source);
-        let matched = predicted == Some(case.expected.as_str());
-        predictions.push(predicted.map(str::to_owned));
-        correct += usize::from(matched);
-        if case.key {
-            key_total += 1;
-            key_correct += usize::from(matched);
-        }
-    }
-    QualityReport::verified(
-        direction,
-        cases.len(),
-        correct,
-        key_total,
-        key_correct,
-        quality_proof(direction, cases, &predictions),
-    )
+    score_predictions(direction, cases, |text| translate(text).map(str::to_owned))
 }
 
 pub fn evaluate_translator_quality<T: Translator>(
@@ -875,12 +854,22 @@ pub fn evaluate_translator_quality<T: Translator>(
     translator: &mut T,
 ) -> QualityReport {
     let source = direction.opposite().unwrap_or(Language::Auto);
+    score_predictions(direction, cases, |text| {
+        translator.translate(source, direction, text).ok()
+    })
+}
+
+fn score_predictions(
+    direction: Language,
+    cases: &[QualityCase],
+    mut predict: impl FnMut(&str) -> Option<String>,
+) -> QualityReport {
     let mut correct = 0;
     let mut key_total = 0;
     let mut key_correct = 0;
     let mut predictions = Vec::with_capacity(cases.len());
     for case in cases {
-        let predicted = translator.translate(source, direction, &case.source).ok();
+        let predicted = predict(&case.source);
         let matched = predicted.as_deref() == Some(case.expected.as_str());
         predictions.push(predicted);
         correct += usize::from(matched);

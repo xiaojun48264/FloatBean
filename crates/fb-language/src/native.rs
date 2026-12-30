@@ -44,34 +44,7 @@ mod loader {
         fn GetProcAddress(module: *mut c_void, symbol: *const u8) -> *mut c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
     }
-    type Translate = unsafe extern "C" fn(u8, *const u8, usize, *mut u8, usize) -> isize;
-    pub fn translator() -> Option<Translate> {
-        let path = std::env::current_exe()
-            .ok()?
-            .with_file_name("fb_marian.dll");
-        let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let handle = unsafe { LoadLibraryExW(path.as_ptr(), ptr::null_mut(), 0x800) };
-        if handle.is_null() {
-            return None;
-        }
-        let addr = unsafe { GetProcAddress(handle, c"floatbean_translate_v1".as_ptr().cast()) };
-        let identity =
-            unsafe { GetProcAddress(handle, c"floatbean_marian_identity_v1".as_ptr().cast()) };
-        if addr.is_null() || identity.is_null() {
-            unsafe { FreeLibrary(handle) };
-            return None;
-        }
-        let identify =
-            unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut u8)>(identity) };
-        let mut digest = [0; 32];
-        unsafe { identify(digest.as_mut_ptr()) };
-        if digest != fb_language::translation::engine_digest() {
-            unsafe { FreeLibrary(handle) };
-            return None;
-        }
-        // Process lifetime: unloading ORT on a loader thread can deadlock.
-        Some(unsafe { std::mem::transmute::<*mut c_void, Translate>(addr) })
-    }
+
     struct Module(*mut c_void);
     impl Drop for Module {
         fn drop(&mut self) {
@@ -136,70 +109,5 @@ mod loader {
             text.truncate(n as usize);
             String::from_utf8(text).map_err(|_| OcrFailure::Protocol)
         }
-    }
-}
-
-use fb_language::{Language, TranslationFailure, Translator};
-pub struct Marian {
-    #[cfg(windows)]
-    entry: unsafe extern "C" fn(u8, *const u8, usize, *mut u8, usize) -> isize,
-}
-impl Marian {
-    pub fn open() -> Option<Self> {
-        #[cfg(windows)]
-        return Some(Self {
-            entry: loader::translator()?,
-        });
-        #[cfg(not(windows))]
-        None
-    }
-    pub fn load(&self, target: Language) -> bool {
-        #[cfg(windows)]
-        return unsafe {
-            (self.entry)(
-                target.wire_code(),
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0;
-        #[cfg(not(windows))]
-        false
-    }
-}
-impl Translator for Marian {
-    fn translate(
-        &mut self,
-        source: Language,
-        target: Language,
-        text: &str,
-    ) -> Result<String, TranslationFailure> {
-        if text.trim().is_empty() {
-            return Err(TranslationFailure::EmptyInput);
-        }
-        if source.opposite() != Some(target) {
-            return Err(TranslationFailure::UnsupportedDirection);
-        }
-        #[cfg(windows)]
-        {
-            let mut buf = vec![0; fb_wire::MAX_TEXT_PAYLOAD];
-            let count = unsafe {
-                (self.entry)(
-                    target.wire_code(),
-                    text.as_ptr(),
-                    text.len(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                )
-            };
-            if count <= 0 || count as usize > buf.len() {
-                return Err(TranslationFailure::Translator);
-            }
-            buf.truncate(count as usize);
-            String::from_utf8(buf).map_err(|_| TranslationFailure::Translator)
-        }
-        #[cfg(not(windows))]
-        Err(TranslationFailure::ResourceMissing)
     }
 }

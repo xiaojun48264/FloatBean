@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use fb_core::{RectPx, Revision};
 use fb_image::{
     ClipboardError, ClipboardSink, EditorSession, MAX_STICKERS, MaskColor, StickerCloseError,
@@ -332,9 +330,4 @@ fn tempfile_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("floatbean-submit-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-#[allow(dead_code)]
-fn _path_is_safe(path: &Path) -> bool {
-    path.extension().and_then(|ext| ext.to_str()) == Some("png")
 }

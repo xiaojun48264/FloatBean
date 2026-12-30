@@ -2,7 +2,6 @@
 mod evaluate;
 #[cfg(windows)]
 mod hy_mt3;
-#[allow(dead_code)] // Native OCR shares this module with the archived Marian ABI.
 mod native;
 #[cfg(windows)]
 mod technical;

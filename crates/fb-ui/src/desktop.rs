@@ -1735,7 +1735,6 @@ fn reopen_state<H: DesktopCommandHandler>(state: &mut DesktopAppState<H>) {
     state.restore();
 }
 
-#[allow(dead_code)]
 fn desktop_on_reopen<H: DesktopCommandHandler>(
     state: &mut DesktopAppState<H>,
     _has_visible_windows: bool,

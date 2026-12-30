@@ -75,6 +75,7 @@ fn format_rate(bytes: f64) -> String {
     format!("{value:.digits$} {unit}")
 }
 
+#[cfg(any(windows, test))]
 fn disk_total(disks: &std::collections::BTreeMap<u64, [Option<f64>; 3]>) -> [Option<f64>; 3] {
     std::array::from_fn(|lane| {
         disks.values().try_fold(0_f64, |acc, disk| {
@@ -371,6 +372,8 @@ impl Monitor {
         wake: Arc<Mutex<Option<fb_ui::DesktopWake>>>,
         epoch: Arc<AtomicU64>,
     ) -> Self {
+        #[cfg(not(windows))]
+        let _ = (wake, epoch);
         let this = Self {
             cpu_page: 0,
             clock: clock.clone(),
@@ -595,6 +598,7 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::build_editor_snapshot;
     #[test]
     fn rates_and_disk_totals_preserve_small_values_and_gaps() {
         assert_eq!(format_rate(0.), "0 B/s");
