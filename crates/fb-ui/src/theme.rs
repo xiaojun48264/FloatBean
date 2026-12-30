@@ -5,7 +5,10 @@
 //! and Island Settings (`preferences.rs`), with all light-card primaries converged to
 //! FloatBean Green (`#239B71`).
 
-use rune::{Align, Color, El, FillRule, LineCap, OverlayPlacement, ScreenEdge, Shape, TextStyle, canvas, el, text};
+use rune::{
+    Align, Color, El, FillRule, LineCap, OverlayPlacement, ScreenEdge, Shape, TextStyle, canvas,
+    el, text,
+};
 
 // ---------------------------------------------------------------------------
 // Dark HUD tokens (inherited from Dynamic Island)

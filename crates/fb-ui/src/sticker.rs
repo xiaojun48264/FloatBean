@@ -130,18 +130,19 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
     if !state.menu {
         return base;
     }
-    let capsule_btn = |label: &'static str, width: f32, ink: Color, action: fn(&mut View, &mut Tx)| {
-        el().key(format!("sticker-{label}"))
-            .role("button")
-            .label(label)
-            .center()
-            .radius(13.)
-            .hover_fill(Color::WHITE.alpha(0.12))
-            .size(width, 26.)
-            .hit()
-            .child(theme::label(label, 12., 550., ink))
-            .on_press(action)
-    };
+    let capsule_btn =
+        |label: &'static str, width: f32, ink: Color, action: fn(&mut View, &mut Tx)| {
+            el().key(format!("sticker-{label}"))
+                .role("button")
+                .label(label)
+                .center()
+                .radius(13.)
+                .hover_fill(Color::WHITE.alpha(0.12))
+                .size(width, 26.)
+                .hit()
+                .child(theme::label(label, 12., 550., ink))
+                .on_press(action)
+        };
     let (win_w, _) = state.size();
     let capsule_w = 348.0_f32;
     let capsule_x = ((win_w - capsule_w) / 2.0).max(4.0);
@@ -155,11 +156,9 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
         .border(1., Color::WHITE.alpha(0.16))
         .shadow(6., 18., Color::BLACK.alpha(0.45))
         .child(el().w(8.))
-        .child(
-            el().w(62.)
-                .center()
-                .child(theme::tnum_label(format!("#{}", state.id), 12., 650., theme::hud_mint()).truncate()),
-        )
+        .child(el().w(62.).center().child(
+            theme::tnum_label(format!("#{}", state.id), 12., 650., theme::hud_mint()).truncate(),
+        ))
         .child(el().size(1., 14.).fill(Color::WHITE.alpha(0.18)))
         .child(el().w(6.))
         .child(capsule_btn("复制", 56., Color::WHITE, |s, _| {
@@ -613,7 +612,12 @@ mod tests {
         assert_eq!(view.size(), (420.0, 220.0));
         view.toggle_menu();
         assert_eq!(view.size(), (420.0, 220.0));
-        let mut rt = rune::Runtime::new(view, super::view, (420.0, 220.0), rune::Env::new(false, 1.0));
+        let mut rt = rune::Runtime::new(
+            view,
+            super::view,
+            (420.0, 220.0),
+            rune::Env::new(false, 1.0),
+        );
         rt.frame(0.0);
         assert!(rt.find("sticker-image").is_some());
         assert!(rt.find("sticker-menu").is_some());

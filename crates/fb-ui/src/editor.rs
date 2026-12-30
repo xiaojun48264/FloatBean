@@ -200,7 +200,10 @@ mod key_tests {
             "editor-copy",
         ] {
             let [x, y, w, h] = rt.presented(key).unwrap().0;
-            assert!(x >= 0. && y >= 0. && x + w <= 900. && y + h <= 680., "{key}");
+            assert!(
+                x >= 0. && y >= 0. && x + w <= 900. && y + h <= 680.,
+                "{key}"
+            );
         }
 
         let mut stale = EditorSnapshot::new(640, 240, Revision::new(4));
@@ -915,7 +918,12 @@ fn tool_button(
                 .center_y()
                 .gap(4.5)
                 .child(theme::stroke_icon(icon, ink, 15.))
-                .child(theme::label(title, 12., if active { 650. } else { 500. }, ink)),
+                .child(theme::label(
+                    title,
+                    12.,
+                    if active { 650. } else { 500. },
+                    ink,
+                )),
         )
         .on_press(move |state: &mut EditorOverlayState, _tx: &mut Tx| {
             state.set_tool(tool);
@@ -1684,10 +1692,8 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
     let valid_text = state.text_valid.load(Ordering::Acquire);
     let show_translation =
         !state.selecting && state.translation().is_some() && state.can_translate && valid_text;
-    let show_ocr = !state.selecting
-        && state.original.is_some()
-        && state.translation().is_none()
-        && valid_text;
+    let show_ocr =
+        !state.selecting && state.original.is_some() && state.translation().is_none() && valid_text;
     let show_loading = !state.selecting && state.recognizing && !show_translation && !show_ocr;
     let show_stale_notice = !state.selecting
         && state.stale_revision().is_some()
@@ -1776,113 +1782,110 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
         .child(el().w(14.));
 
     // 2. Contextual Toolbar (46px)
-    let toolbar_bar = if state.selecting {
-        row()
-            .w_full()
-            .h(46.)
-            .center_y()
-            .fill(theme::hud_bar())
-            .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
-            .child(el().w(18.))
-            .child(theme::label(
-                "拖动框选目标区域 · 方向键微调 1px，Shift + 方向键微调 10px，空格键盘定点",
-                12.,
-                450.,
-                theme::hud_ink_secondary(),
-            ))
-            .child(el().grow(1.))
-            .child(
-                el().h(26.)
-                    .radius(13.)
-                    .fill(theme::hud_elevated())
-                    .center_y()
-                    .child(
-                        row()
-                            .child(el().w(10.))
-                            .child(theme::label("Enter 确认选区", 12., 550., theme::hud_mint()))
-                            .child(el().w(10.)),
-                    ),
-            )
-            .child(el().w(18.))
-    } else {
-        let tool_capsule = row()
-            .key("editor-toolbar")
-            .h(38.)
-            .radius(19.)
-            .fill(theme::hud_surface())
-            .border(1., Color::WHITE.alpha(0.10))
-            .center_y()
-            .child(el().w(4.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-select",
-                "选择",
-                theme::ICON_SELECT,
-                EditorTool::Select,
-            ))
-            .child(el().w(2.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-rectangle",
-                "矩形",
-                theme::ICON_RECT,
-                EditorTool::Rectangle,
-            ))
-            .child(el().w(2.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-arrow",
-                "箭头",
-                theme::ICON_ARROW,
-                EditorTool::Arrow,
-            ))
-            .child(el().w(2.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-text",
-                "文字",
-                theme::ICON_TEXT,
-                EditorTool::Text,
-            ))
-            .child(el().w(2.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-brush",
-                "画笔",
-                theme::ICON_BRUSH,
-                EditorTool::Brush,
-            ))
-            .child(el().w(2.))
-            .child(tool_button(
-                state.tool(),
-                "editor-tool-occlusion",
-                "遮挡",
-                theme::ICON_OCCLUDE,
-                EditorTool::Occlusion,
-            ))
-            .child(el().w(5.))
-            .child(el().size(1., 15.).fill(Color::WHITE.alpha(0.16)))
-            .child(el().w(4.))
-            .child(history_icon_button(
-                "editor-undo",
-                "撤销",
-                theme::ICON_UNDO,
-                EditorCommand::Undo,
-            ))
-            .child(el().w(2.))
-            .child(history_icon_button(
-                "editor-redo",
-                "重做",
-                theme::ICON_REDO,
-                EditorCommand::Redo,
-            ))
-            .child(el().w(4.));
+    let toolbar_bar =
+        if state.selecting {
+            row()
+                .w_full()
+                .h(46.)
+                .center_y()
+                .fill(theme::hud_bar())
+                .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
+                .child(el().w(18.))
+                .child(theme::label(
+                    "拖动框选目标区域 · 方向键微调 1px，Shift + 方向键微调 10px，空格键盘定点",
+                    12.,
+                    450.,
+                    theme::hud_ink_secondary(),
+                ))
+                .child(el().grow(1.))
+                .child(
+                    el().h(26.)
+                        .radius(13.)
+                        .fill(theme::hud_elevated())
+                        .center_y()
+                        .child(
+                            row()
+                                .child(el().w(10.))
+                                .child(theme::label("Enter 确认选区", 12., 550., theme::hud_mint()))
+                                .child(el().w(10.)),
+                        ),
+                )
+                .child(el().w(18.))
+        } else {
+            let tool_capsule = row()
+                .key("editor-toolbar")
+                .h(38.)
+                .radius(19.)
+                .fill(theme::hud_surface())
+                .border(1., Color::WHITE.alpha(0.10))
+                .center_y()
+                .child(el().w(4.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-select",
+                    "选择",
+                    theme::ICON_SELECT,
+                    EditorTool::Select,
+                ))
+                .child(el().w(2.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-rectangle",
+                    "矩形",
+                    theme::ICON_RECT,
+                    EditorTool::Rectangle,
+                ))
+                .child(el().w(2.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-arrow",
+                    "箭头",
+                    theme::ICON_ARROW,
+                    EditorTool::Arrow,
+                ))
+                .child(el().w(2.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-text",
+                    "文字",
+                    theme::ICON_TEXT,
+                    EditorTool::Text,
+                ))
+                .child(el().w(2.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-brush",
+                    "画笔",
+                    theme::ICON_BRUSH,
+                    EditorTool::Brush,
+                ))
+                .child(el().w(2.))
+                .child(tool_button(
+                    state.tool(),
+                    "editor-tool-occlusion",
+                    "遮挡",
+                    theme::ICON_OCCLUDE,
+                    EditorTool::Occlusion,
+                ))
+                .child(el().w(5.))
+                .child(el().size(1., 15.).fill(Color::WHITE.alpha(0.16)))
+                .child(el().w(4.))
+                .child(history_icon_button(
+                    "editor-undo",
+                    "撤销",
+                    theme::ICON_UNDO,
+                    EditorCommand::Undo,
+                ))
+                .child(el().w(2.))
+                .child(history_icon_button(
+                    "editor-redo",
+                    "重做",
+                    theme::ICON_REDO,
+                    EditorCommand::Redo,
+                ))
+                .child(el().w(4.));
 
-        let mut right_group = row()
-            .key("editor-translation")
-            .center_y()
-            .gap(6.)
-            .child(
+            let mut right_group = row().key("editor-translation").center_y().gap(6.).child(
                 hud_button(
                     "editor-extract",
                     if state.can_translate {
@@ -1903,61 +1906,61 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                     perform(s, EditorCommand::ExtractText, tx);
                 }),
             );
-        if !state.recognizing && state.original.is_none() {
-            right_group = right_group.child(
-                hud_button("editor-manual", "手动输入", 74., 32., None, HudStyle::Ghost).on_press(
-                    |s: &mut EditorOverlayState, tx: &mut Tx| {
-                        perform(s, EditorCommand::OpenManualText, tx);
-                    },
-                ),
-            );
-        }
-        if has_charts && state.draft_rect.is_none() {
-            right_group = right_group.child(
-                hud_button(
-                    "performance-toggle",
-                    if charts_active {
-                        "移除性能"
-                    } else {
-                        "附上性能"
-                    },
-                    94.,
-                    32.,
-                    Some(theme::ICON_PERF),
-                    if charts_active {
-                        HudStyle::ActiveAccent
-                    } else {
-                        HudStyle::Elevated
-                    },
-                )
-                .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
-                    perform(s, EditorCommand::TogglePerformance, tx);
-                }),
-            );
-        }
+            if !state.recognizing && state.original.is_none() {
+                right_group = right_group.child(
+                    hud_button("editor-manual", "手动输入", 74., 32., None, HudStyle::Ghost)
+                        .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
+                            perform(s, EditorCommand::OpenManualText, tx);
+                        }),
+                );
+            }
+            if has_charts && state.draft_rect.is_none() {
+                right_group = right_group.child(
+                    hud_button(
+                        "performance-toggle",
+                        if charts_active {
+                            "移除性能"
+                        } else {
+                            "附上性能"
+                        },
+                        94.,
+                        32.,
+                        Some(theme::ICON_PERF),
+                        if charts_active {
+                            HudStyle::ActiveAccent
+                        } else {
+                            HudStyle::Elevated
+                        },
+                    )
+                    .on_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
+                        perform(s, EditorCommand::TogglePerformance, tx);
+                    }),
+                );
+            }
 
-        let mut bar = row()
-            .w_full()
-            .h(46.)
-            .center_y()
-            .fill(theme::hud_bar())
-            .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
-            .child(el().w(16.))
-            .child(tool_capsule);
-        if let Some(id) = state
-            .selected_mark
-            .filter(|_| state.tool() == EditorTool::Select)
-        {
-            bar = bar.child(el().w(8.)).child(
-                hud_button("delete-mark", "删除标注", 72., 30., None, HudStyle::Danger).on_press(
-                    move |s: &mut EditorOverlayState, tx: &mut Tx| {
-                        perform(s, EditorCommand::DeleteAnnotation(id), tx);
-                    },
-                ),
-            );
-        }
-        bar.child(el().grow(1.)).child(right_group).child(el().w(16.))
-    };
+            let mut bar = row()
+                .w_full()
+                .h(46.)
+                .center_y()
+                .fill(theme::hud_bar())
+                .border_sides([0., 0., 1., 0.], theme::hud_divider_soft())
+                .child(el().w(16.))
+                .child(tool_capsule);
+            if let Some(id) = state
+                .selected_mark
+                .filter(|_| state.tool() == EditorTool::Select)
+            {
+                bar = bar.child(el().w(8.)).child(
+                    hud_button("delete-mark", "删除标注", 72., 30., None, HudStyle::Danger)
+                        .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                            perform(s, EditorCommand::DeleteAnnotation(id), tx);
+                        }),
+                );
+            }
+            bar.child(el().grow(1.))
+                .child(right_group)
+                .child(el().w(16.))
+        };
 
     // 3. Optional Performance Metric Chip Subbar (36px)
     let perf_subbar = if !state.selecting && state.draft_rect.is_none() && has_charts {
@@ -2086,13 +2089,27 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
             )
             .child(el().w(8.))
             .child(
-                hud_button("editor-draft-apply", "添加", 56., 28., None, HudStyle::Primary)
-                    .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(true)),
+                hud_button(
+                    "editor-draft-apply",
+                    "添加",
+                    56.,
+                    28.,
+                    None,
+                    HudStyle::Primary,
+                )
+                .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(true)),
             )
             .child(el().w(6.))
             .child(
-                hud_button("editor-draft-cancel", "取消", 54., 28., None, HudStyle::Ghost)
-                    .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(false)),
+                hud_button(
+                    "editor-draft-cancel",
+                    "取消",
+                    54.,
+                    28.,
+                    None,
+                    HudStyle::Ghost,
+                )
+                .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(false)),
             )
             .child(el().w(8.))
     } else {
@@ -2221,7 +2238,12 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
                     .hover_fill(theme::hud_elevated_hover())
                     .border(1., Color::WHITE.alpha(0.10))
                     .hit()
-                    .child(theme::tnum_label(format!("#{id} ×"), 12., 550., Color::WHITE))
+                    .child(theme::tnum_label(
+                        format!("#{id} ×"),
+                        12.,
+                        550.,
+                        Color::WHITE,
+                    ))
                     .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
                         s.sticker_choices.clear();
                         s.queue(EditorCommand::CloseSticker(id));
@@ -2229,8 +2251,15 @@ pub fn editor_overlay_view(state: &EditorOverlayState, _: &mut Cx<EditorOverlayS
             );
         }
         choices = choices.child(
-            hud_button("sticker-limit-back", "返回", 66., 32., None, HudStyle::Ghost)
-                .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.sticker_choices.clear()),
+            hud_button(
+                "sticker-limit-back",
+                "返回",
+                66.,
+                32.,
+                None,
+                HudStyle::Ghost,
+            )
+            .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.sticker_choices.clear()),
         );
         row()
             .w_full()

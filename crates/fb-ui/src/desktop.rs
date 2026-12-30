@@ -1056,7 +1056,11 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
         left_footer = left_footer.child(card_btn(
             "card-submit",
             submit_label,
-            if submit_label == "重新翻译" { 82. } else { 72. },
+            if submit_label == "重新翻译" {
+                82.
+            } else {
+                72.
+            },
             !has_output && panel.pending.is_none(),
             false,
             |s, tx| {
@@ -1224,9 +1228,7 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
                 .center_y()
                 .child(theme::label("译文", 12., 500., theme::card_ink_muted()))
                 .child(el().grow(1.))
-                .child(
-                    theme::label(status_text, 12., 550., status_ink).key("card-status"),
-                ),
+                .child(theme::label(status_text, 12., 550., status_ink).key("card-status")),
         )
         .child(
             col()
@@ -1410,13 +1412,11 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
                         row()
                             .w_full()
                             .child(el().grow(1.))
-                            .child(
-                                button("capture-dismiss", "返回", false).on_press(
-                                    |s: &mut DesktopAppState<H>, _: &mut Tx| {
-                                        s.capture_failure = None;
-                                    },
-                                ),
-                            )
+                            .child(button("capture-dismiss", "返回", false).on_press(
+                                |s: &mut DesktopAppState<H>, _: &mut Tx| {
+                                    s.capture_failure = None;
+                                },
+                            ))
                             .child(el().w(10.))
                             .child(button("capture-retry", "重新取景", true).on_press(
                                 move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
@@ -2038,7 +2038,12 @@ pub fn snap_surface_fixture(kind: &str) {
         "pin" => rune::run(AppSpec::new(
             "钉住译文预览",
             crate::theme::PIN_WINDOW_SIZE,
-            || crate::translation::Pin::preview("请求超时，请稍后重试。如果问题持续出现，请检查本地代理或服务日志。", true),
+            || {
+                crate::translation::Pin::preview(
+                    "请求超时，请稍后重试。如果问题持续出现，请检查本地代理或服务日志。",
+                    true,
+                )
+            },
             crate::translation::pin_view,
         )),
         "sticker" => rune::run(AppSpec::new(

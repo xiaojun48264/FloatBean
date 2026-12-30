@@ -289,7 +289,10 @@ mod tests {
         for key in ["pin-copy", "pin-close"] {
             let [x, y, w, h] = rt.presented(key).unwrap().0;
             assert!(
-                x >= 0. && y >= 0. && x + w <= theme::PIN_WINDOW_SIZE.0 && y + h <= theme::PIN_WINDOW_SIZE.1,
+                x >= 0.
+                    && y >= 0.
+                    && x + w <= theme::PIN_WINDOW_SIZE.0
+                    && y + h <= theme::PIN_WINDOW_SIZE.1,
                 "{key}"
             );
         }

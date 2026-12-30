@@ -32,10 +32,7 @@ fn main() {
     if !std::env::args_os().any(|arg| arg == "--snap") {
         return;
     }
-    if let Some(surface) = std::env::args()
-        .skip_while(|a| a != "--surface")
-        .nth(1)
-    {
+    if let Some(surface) = std::env::args().skip_while(|a| a != "--surface").nth(1) {
         fb_ui::snap_surface_fixture(&surface);
         return;
     }
