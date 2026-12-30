@@ -1,0 +1,388 @@
+use super::*;
+struct Handler;
+impl DesktopCommandHandler for Handler {
+    fn dispatch(&mut self, _: ShortcutAction) -> String {
+        String::new()
+    }
+    fn poll(&mut self) -> Option<String> {
+        None
+    }
+}
+type App = DesktopAppState<Handler>;
+fn runtime(height: f32) -> rune::Runtime<App> {
+    let mut state = App::new(Handler);
+    state.preferences.open = true;
+    state.preferences.translation_enabled = false;
+    let mut rt = rune::Runtime::new(
+        state,
+        |app, _| view(app),
+        (480., height),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt
+}
+fn click(rt: &mut rune::Runtime<App>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    assert!(
+        (0.0..480.).contains(&x) && (0.0..640.).contains(&y),
+        "clipped {key} at {x},{y}"
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+}
+#[test]
+fn settings_pill_tracks_the_latest_tab_without_moving_buttons() {
+    let mut rt = runtime(640.);
+    let pill = |rt: &rune::Runtime<App>| rt.presented("settings-tab-indicator").unwrap().0;
+    let left = rt.presented("island-back").unwrap().0;
+    let right = rt.presented("island-hotkeys").unwrap().0;
+    assert_eq!(pill(&rt), left);
+    assert_eq!(right[2], left[2]);
+    let (x, y) = rt.find("island-hotkeys").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.1);
+    assert_eq!(pill(&rt), left);
+    click(&mut rt, "island-hotkeys");
+    assert!(rt.find("shortcut-list").is_some());
+    rt.frame(0.06);
+    let mid = pill(&rt)[0];
+    assert!(
+        mid > left[0] && mid < right[0],
+        "mid {mid}, slots {left:?} {right:?}"
+    );
+    assert_eq!(rt.presented("island-back").unwrap().0, left);
+    assert_eq!(rt.presented("island-hotkeys").unwrap().0, right);
+    click(&mut rt, "island-back");
+    assert!(pill(&rt)[0] > left[0] && pill(&rt)[0] < right[0]);
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert_eq!(pill(&rt), left);
+    click(&mut rt, "island-hotkeys");
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert_eq!(pill(&rt), right);
+    click(&mut rt, "island-hotkeys");
+    assert_eq!(pill(&rt), right);
+    rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
+    rt.frame(0.016);
+    click(&mut rt, "island-back");
+    assert_eq!(pill(&rt), left);
+    let pixels = rt
+        .capture_subtree_pixels("settings-tabs")
+        .expect("captured tabs");
+    let (width, height) = pixels.size();
+    let rgba = pixels.rgba();
+    assert_eq!(rgba.len(), width as usize * height as usize * 4);
+    let ink = |x: u32, expected: [u8; 3]| {
+        let mut count = 0;
+        for y in 0..height {
+            let offset = ((y * width + x) * 4) as usize;
+            let pixel = &rgba[offset..offset + 3];
+            if pixel == expected {
+                count += 1;
+            }
+        }
+        count
+    };
+    let (left_accent, right_muted) = (0..width).fold((0, 0), |(a, m), x| {
+        if x < width / 2 {
+            (a + ink(x, [0x12, 0x66, 0x4E]), m)
+        } else {
+            (a, m + ink(x, [0x62, 0x71, 0x6E]))
+        }
+    });
+    assert!(
+        left_accent > 20 && right_muted > 20,
+        "reduced motion must land label colours immediately: accent {left_accent}, muted {right_muted}"
+    );
+}
+
+#[test]
+fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
+    let mut rt = runtime(640.);
+    for key in [
+        "island-settings-close",
+        "island-preview",
+        "island-cpu",
+        "island-gpu",
+        "island-delay",
+        "island-hotkeys",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    for key in ["island-metric-3", "island-metric-2", "island-metric-4"] {
+        click(&mut rt, key);
+    }
+    assert_eq!(rt.state.preferences.value.island.primary_metrics.len(), 5);
+    for key in [
+        "island-cpu",
+        "island-gpu",
+        "island-disk",
+        "island-memory",
+        "island-network",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    for key in ["island-metric-0", "island-metric-1", "island-metric-4"] {
+        click(&mut rt, key);
+    }
+    assert!(rt.find("island-cpu").is_none());
+    let disk = rt.find("island-disk").unwrap();
+    let memory = rt.find("island-memory").unwrap();
+    assert!(disk.0 < memory.0);
+    for key in [
+        "island-mode",
+        "island-mode-2",
+        "island-activity",
+        "island-fullscreen",
+        "island-reduce",
+        "island-screen",
+        "island-screen-2",
+    ] {
+        click(&mut rt, key);
+    }
+    let (x, y) = rt.find("island-delay").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    let p = &rt.state.preferences.value.island;
+    assert_eq!(
+        p.primary_metrics,
+        [IslandMetric::Disk, IslandMetric::Memory]
+    );
+    assert_eq!(p.interaction_mode, IslandMode::LongPress);
+    assert_eq!(p.placement_mode, IslandPlacementMode::EveryDisplay);
+    assert!(p.reduced_motion && !p.hide_in_fullscreen && !p.show_activity);
+    assert_eq!(p.hover_delay_ms, 450);
+    click(&mut rt, "island-metric-2");
+    click(&mut rt, "island-metric-3");
+    assert_eq!(
+        rt.state.preferences.value.island.primary_metrics,
+        [IslandMetric::Disk]
+    );
+    assert!(rt.find("island-memory").is_none());
+}
+#[test]
+fn recorded_chord_is_a_draft_until_enter() {
+    let mut rt = runtime(640.);
+    click(&mut rt, "island-hotkeys");
+    click(&mut rt, "island-shortcut-input-1");
+    let original = rt.state.preferences.value.hotkeys.clone();
+    let mut event = rune::KeyEvent {
+        key: rune::Key::Command('q'),
+        mods: Default::default(),
+    };
+    event.mods.ctrl = true;
+    event.mods.shift = true;
+    rt.key(event);
+    rt.frame(0.016);
+    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+        Some("Ctrl+Shift+Q")
+    );
+}
+#[test]
+fn escape_discards_only_the_focused_draft_and_blur_never_commits_it() {
+    let mut rt = runtime(640.);
+    click(&mut rt, "island-hotkeys");
+    click(&mut rt, "island-shortcut-input-1");
+    let original = rt.state.preferences.value.hotkeys.clone();
+    rt.state.preferences.fields[1].text = "Ctrl+Shift+Q".into();
+    click(&mut rt, "island-shortcut-input-0");
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    click(&mut rt, "island-shortcut-input-1");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.preferences.fields[1].text,
+        original.capture_region.unwrap()
+    );
+    assert!(!rt.state.preferences.fields[1].focused);
+    assert!(rt.state.preferences.shortcuts);
+}
+
+#[test]
+fn entering_a_chord_updates_the_file_once_and_restores_the_field_on_restart() {
+    use fb_core::PreferencesStore;
+    struct Local(PreferencesStore);
+    impl DesktopCommandHandler for Local {
+        fn dispatch(&mut self, _: ShortcutAction) -> String {
+            unreachable!()
+        }
+        fn poll(&mut self) -> Option<String> {
+            None
+        }
+        fn start_preferences(&mut self) -> (Preferences, String) {
+            (self.0.load().unwrap().preferences, String::new())
+        }
+        fn save_preferences(&mut self, value: &Preferences) -> Result<(), String> {
+            self.0.save(value).map_err(|e| e.to_string())
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "floatbean-ui-prefs-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("settings.json");
+    let start = || {
+        let mut app = DesktopAppState::new(Local(PreferencesStore::at(&file)));
+        app.preferences.open = true;
+        app.preferences.open_shortcuts();
+        let mut rt =
+            rune::Runtime::new(app, |s, _| view(s), (480., 640.), rune::Env::new(false, 1.));
+        rt.frame(0.);
+        rt
+    };
+    let mut rt = start();
+    let (x, y) = rt.find("island-shortcut-input-1").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    rt.state.preferences.fields[1].text = "Shift+ctrl+Q".into();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    assert!(rt.find("island-saved-1").is_some());
+    assert!(!rt.state.preferences.fields[1].focused);
+    assert!(!file.with_extension("bak").exists());
+    drop(rt);
+    let rt = start();
+    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    assert_eq!(
+        rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+        Some("Ctrl+Shift+Q")
+    );
+    drop(rt);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn a_failed_edit_does_not_replace_startup_warnings_when_returning_to_settings() {
+    let mut rt = runtime(640.);
+    let startup = "Alt+Shift+A 不可用，请从托盘操作或改绑";
+    rt.update(|s, _| s.preferences.notice = startup.into());
+    rt.frame(0.016);
+    click(&mut rt, "island-conflict");
+    rt.state.preferences.fields[1].text = "Alt+Shift+I".into();
+    click(&mut rt, "island-shortcut-save-1");
+    click(&mut rt, "island-back");
+    assert_eq!(rt.state.preferences.notice, startup);
+}
+
+#[test]
+fn duplicate_keeps_previous_binding_and_disabled_translation_stays_hidden() {
+    let mut rt = runtime(640.);
+    click(&mut rt, "island-hotkeys");
+    assert!(rt.find("island-shortcut-input-3").is_none());
+    let old = rt.state.preferences.value.hotkeys.clone();
+    rt.state.preferences.fields[1].text = "shift+alt+i".into();
+    click(&mut rt, "island-shortcut-save-1");
+    assert_eq!(rt.state.preferences.value.hotkeys, old);
+    assert!(rt.find("island-error-1").is_some());
+    rt.state.preferences.fields[1].text = "shift+ctrl+q".into();
+    click(&mut rt, "island-shortcut-save-1");
+    assert_eq!(
+        rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+        Some("Ctrl+Shift+Q")
+    );
+    click(&mut rt, "island-shortcut-disable-1");
+    assert_eq!(rt.state.preferences.value.hotkeys.capture_region, None);
+    click(&mut rt, "island-shortcut-default-1");
+    assert_eq!(rt.state.preferences.value.hotkeys, old);
+    assert!(rt.state.preferences.back());
+    assert!(!rt.state.preferences.back());
+}
+#[test]
+fn rejected_system_registration_keeps_the_committed_chord_and_editable_draft() {
+    struct Occupied;
+    impl DesktopCommandHandler for Occupied {
+        fn dispatch(&mut self, _: ShortcutAction) -> String {
+            String::new()
+        }
+        fn poll(&mut self) -> Option<String> {
+            None
+        }
+        fn save_preferences(&mut self, _: &Preferences) -> Result<(), String> {
+            Err("该组合已被占用，请换一个".into())
+        }
+    }
+    let mut state = DesktopAppState::new(Occupied);
+    state.preferences.open_shortcuts();
+    state.preferences.fields[1].text = "Ctrl+Shift+Q".into();
+    save_binding(&mut state, ShortcutAction::CaptureRegion);
+    assert_eq!(
+        state
+            .preferences
+            .feedback
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap_err(),
+        "该组合已被占用，请换一个"
+    );
+    assert_eq!(state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    assert_eq!(
+        state.preferences.value.hotkeys.capture_region,
+        HotkeyPreferences::default().capture_region
+    );
+}
+
+#[test]
+fn desktop_escape_closes_active_menu_then_settings_without_dispatching_a_shortcut() {
+    use crate::desktop::{desktop_on_key, desktop_view};
+    let mut rt = rune::Runtime::new(
+        App::new(Handler),
+        desktop_view,
+        (480., 640.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    click(&mut rt, "open-preferences");
+    assert!(rt.state.preferences.open);
+    click(&mut rt, "island-screen");
+    assert!(rt.state.preferences.menu == Some(Menu::Placement));
+    let event = rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: Default::default(),
+    };
+    let mut tx = Tx::default();
+    assert!(desktop_on_key(&mut rt.state, &event, &mut tx));
+    assert!(rt.state.preferences.menu.is_none());
+    assert!(rt.state.preferences.open);
+    assert!(desktop_on_key(&mut rt.state, &event, &mut tx));
+    assert!(!rt.state.preferences.open);
+    assert!(!desktop_on_key(&mut rt.state, &event, &mut tx));
+}
+
+#[test]
+fn compact_window_keeps_close_and_conflict_visible() {
+    let mut rt = runtime(320.);
+    rt.update(|s, _| s.preferences.notice = "该组合已被占用，请换一个".into());
+    rt.frame(0.016);
+    for key in ["island-settings-close", "island-notice", "island-conflict"] {
+        assert!(rt.find(key).unwrap().1 < 320.);
+    }
+    click(&mut rt, "island-conflict");
+    assert!(rt.find("island-shortcut-input-1").is_some());
+}

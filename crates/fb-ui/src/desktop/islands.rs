@@ -1,6 +1,10 @@
 use super::*;
 use crate::island_motion::Face;
 use fb_core::{IslandPlacementMode, IslandPreferences, Preferences};
+#[cfg(test)]
+use rune::{App, AppSpec};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
