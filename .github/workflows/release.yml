@@ -135,11 +135,19 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
 
-      - name: Package and verify Windows x64 archive
+      - name: Package and verify Windows x64 installer and archive
         shell: pwsh
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.meta.outputs.version }}'
+          if ($version -notmatch '^(\d+\.\d+\.\d+)') {
+            throw "Unable to extract numeric base version from '$version'"
+          }
+          $numericVersion = "$($Matches[1]).0"
           $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts/release'
           $bundleDir = Join-Path $env:RUNNER_TEMP "floatbean-$version-bundle"
           New-Item -ItemType Directory -Force -Path $releaseDir, $bundleDir | Out-Null
@@ -181,12 +189,62 @@ jobs:
           $zipPath = Join-Path $releaseDir $zipName
           Compress-Archive -Path (Join-Path $bundleDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
 
-          $lines = foreach ($name in @($zipName, 'manifest.json')) {
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) {
+            $isccCmd.Source
+          } else {
+            @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup' }
+            $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+          if (-not $iscc) { throw 'Inno Setup compiler (ISCC.exe) not found' }
+
+          $setupBase = "floatbean-$version-windows-x64-setup"
+          $setupName = "$setupBase.exe"
+          $setupPath = Join-Path $releaseDir $setupName
+          $issPath = Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/floatbean.iss'
+          $iconPath = Join-Path $env:GITHUB_WORKSPACE 'assets/brand/FloatBean-app.ico'
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DNumericVersion=$numericVersion" `
+            "/DBundleDir=$bundleDir" `
+            "/DOutputDir=$releaseDir" `
+            "/DOutputBaseName=$setupBase" `
+            "/DAppIconPath=$iconPath" `
+            $issPath
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf) -or (Get-Item -LiteralPath $setupPath).Length -le 0) {
+            throw "Missing or empty installer binary: $setupPath"
+          }
+
+          if ('${{ steps.sign.outputs.signed }}' -eq 'true') {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $signtool) { throw 'signtool.exe not found in Windows SDK' }
+            $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:WINDOWS_SIGN_TIMESTAMP_URL }
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'floatbean-codesign-setup.pfx'
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+              & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD /tr $timestampUrl /td SHA256 $setupPath
+              if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $setupPath" }
+            } finally {
+              if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
+            }
+          }
+
+          $lines = foreach ($name in @($setupName, $zipName, 'manifest.json')) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
           }
           [IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), $utf8)
-          Write-Output "Packaged $zipName ($($resources.Count) resources)"
+          Write-Output "Packaged $setupName and $zipName ($($resources.Count) resources)"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -235,6 +293,8 @@ jobs:
           $notes = @(
             "FloatBean $tag (Windows x64)"
             ""
+            "- **Installer**: ``floatbean-${{ needs.build-and-package.outputs.version }}-windows-x64-setup.exe`` (Inno Setup)"
+            "- **Portable archive**: ``floatbean-${{ needs.build-and-package.outputs.version }}-windows-x64.zip``"
             "- **Authenticode signed**: ``$signed``"
             "- **Checksums**: verify downloads against ``SHA256SUMS.txt`` and ``manifest.json``"
           ) -join "`n"
