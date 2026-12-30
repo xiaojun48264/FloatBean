@@ -57,4 +57,4 @@
 
 ## 复核方式
 
-在仓库根目录运行 `scripts/test/Test-Architecture.ps1 -Scope Core -Offline` 与 `cargo test --workspace --locked --offline`，运行 `scripts/test/Test-ReleaseEvidence.ps1` 后，以 `scripts/release/Collect-ReleaseEvidence.ps1 -OutputPath artifacts/release-evidence.json` 汇总。单独提供部分报告不能放行。`-AllowBlocked` 仅容许受阻时采集，失败、未知和未运行仍返回非零，不能授权发布。
+在仓库根目录运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `cargo test --workspace --locked --offline`（自动化架构边界校验已内联于 `.github/workflows/quality.yml`）。

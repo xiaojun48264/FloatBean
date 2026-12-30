@@ -16,9 +16,8 @@
 
 宿主能连接临时回环监听器。首次断言只接受拒绝访问，实测容器返回 Winsock 10060 超时。复测要求同一端口无待接连接，且只接受 10013 或 10060。四组工作负载按安装路径筛选语言进程，约每 100 ms 加命令耗时采样 TCP/UDP 端点，分别取得 1、34、28、31 次，均未观察到端点。短连接、被拒绝的请求、系统代理和桌面进程不在证明范围。此结果不能签署全流程零出站。
 
-1. 在仓库根目录的 x64 MSVC 开发环境编译 `cl /std:c++17 /EHsc /Fo:target\offline_container.obj /Fe:target\offline_container.exe scripts\test\verification\offline_container.cpp userenv.lib advapi32.lib`。
-2. PowerShell 7 使用新 GUID 调用 [隔离安装](../../scripts/release/Install-WindowsBundle.ps1) 的 Install，指定 TestId、target/phase5-check1 和上述已核对的清单摘要。执行 [Test-WindowsOffline.ps1](../../scripts/test/Test-WindowsOffline.ps1) 并传入同一 TestId。测试逐项创建临时容器、授予隔离目录读取执行权并清理。最后以同一 TestId 卸载。本轮已确认安装目录消失。
-3. `cargo test --offline --locked --workspace` 通过 370，失败 0，忽略 15。上面的隔离实测单独运行其中五项，未计入 370。
+1. 当时通过独立 AppContainer 宿主和隔离安装脚本对 `fb-language.exe` 进行了零出站网络复核（相关辅助脚本已归档于 Git 历史）。
+2. `cargo test --offline --locked --workspace` 通过 370，失败 0，忽略 15。上面的隔离实测单独运行其中五项，未计入 370。
 
 ## 原合同验证记录 · 0.1.0
 

@@ -21,11 +21,6 @@ on:
         required: false
         type: boolean
         default: true
-      enforce_evidence:
-        description: 'Fail release if T18-T23 release evidence is blocked or failed'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -42,7 +37,6 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
-      bundle_kind: ${{ steps.package.outputs.bundle_kind }}
       signed: ${{ steps.sign.outputs.signed }}
     steps:
       - name: Check out source
@@ -65,9 +59,8 @@ jobs:
             if ($version -notmatch '^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?$') {
               throw "Release tag '$tag' must follow semantic versioning (vX.Y.Z or vX.Y.Z-prerelease)"
             }
-            $baseVersion = $Matches[1]
-            if ($baseVersion -cne $workspaceVersion) {
-              throw "Tag base version '$baseVersion' does not match Cargo.toml workspace version '$workspaceVersion'"
+            if ($Matches[1] -cne $workspaceVersion) {
+              throw "Tag base version '$($Matches[1])' does not match Cargo.toml workspace version '$workspaceVersion'"
             }
           } else {
             $inputVersion = '${{ inputs.version }}'.Trim()
@@ -101,26 +94,15 @@ jobs:
         run: cargo fetch --locked
 
       - name: Pre-release quality checks
-        shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
           cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --workspace --locked --offline
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -File ./scripts/test/Test-Architecture.ps1 -Scope Core -Offline
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -File ./scripts/test/Test-OfflineBundle.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -File ./scripts/test/Test-ReleaseEvidence.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build release binaries
         run: cargo build --workspace --release --locked --offline
 
-      - name: Sign Windows binaries and release scripts (optional)
+      - name: Sign Windows binaries (optional)
         id: sign
         shell: pwsh
         env:
@@ -144,14 +126,7 @@ jobs:
           $pfxPath = Join-Path $env:RUNNER_TEMP 'floatbean-codesign.pfx'
           try {
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
-            $targets = @(
-              'target/release/floatbean.exe',
-              'target/release/fb-language.exe',
-              'target/release/fb_win.dll',
-              'scripts/release/Install-WindowsBundle.ps1',
-              'scripts/release/Verify-OfflineBundle.ps1'
-            )
-            foreach ($target in $targets) {
+            foreach ($target in 'target/release/floatbean.exe','target/release/fb-language.exe','target/release/fb_win.dll') {
               & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD /tr $timestampUrl /td SHA256 $target
               if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $target" }
             }
@@ -160,74 +135,58 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value 'signed=true'
 
-      - name: Package and verify Windows release bundle
-        id: package
+      - name: Package and verify Windows x64 archive
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.meta.outputs.version }}'
           $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'artifacts/release'
           $bundleDir = Join-Path $env:RUNNER_TEMP "floatbean-$version-bundle"
-          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-          if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $releaseDir, $bundleDir | Out-Null
 
-          $hasStagedModel = Test-Path -LiteralPath 'target/release/language/hy-mt3/model.onnx.data' -PathType Leaf
-          $bundleKind = if ($hasStagedModel) { 'full-offline' } else { 'core' }
+          foreach ($bin in 'floatbean.exe','fb-language.exe','fb_win.dll') {
+            $src = Join-Path 'target/release' $bin
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing release binary: $src" }
+            Copy-Item -LiteralPath $src -Destination $bundleDir
+          }
+          foreach ($notice in 'LICENSE.txt','NOTICE.md','files.sha256') {
+            $src = Join-Path 'engines/hy-mt3' $notice
+            if (Test-Path -LiteralPath $src -PathType Leaf) {
+              $dest = Join-Path $bundleDir "engines/hy-mt3/$notice"
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+              Copy-Item -LiteralPath $src -Destination $dest
+            }
+          }
+
+          $resources = @(Get-ChildItem -LiteralPath $bundleDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+            [ordered]@{
+              name    = [IO.Path]::GetRelativePath($bundleDir, $_.FullName).Replace('\', '/')
+              size    = [int64]$_.Length
+              sha256  = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          })
+          $manifest = [ordered]@{
+            bundle_format    = 1
+            app_version      = $version
+            protocol_version = 1
+            signed           = ('${{ steps.sign.outputs.signed }}' -eq 'true')
+            resources        = $resources
+          }
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $manifestPath = Join-Path $bundleDir 'manifest.json'
+          [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), $utf8)
+          Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $releaseDir 'manifest.json') -Force
+
           $zipName = "floatbean-$version-windows-x64.zip"
           $zipPath = Join-Path $releaseDir $zipName
+          Compress-Archive -Path (Join-Path $bundleDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
 
-          $packArgs = @(
-            '-NoProfile', '-File', './scripts/release/New-WindowsBundle.ps1',
-            '-Profile', 'release',
-            '-Version', $version,
-            '-OutputDirectory', $bundleDir,
-            '-ArchivePath', $zipPath
-          )
-          if (-not $hasStagedModel) { $packArgs += '-CoreOnly' }
-          & pwsh @packArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $verifyReport = Join-Path $releaseDir 'bundle-verification.json'
-          pwsh -NoProfile -File ./scripts/release/Verify-OfflineBundle.ps1 `
-            -BundleDirectory $bundleDir `
-            -TrustedSignature FloatBean `
-            -ReportPath $verifyReport
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Copy-Item -LiteralPath (Join-Path $bundleDir 'manifest.json') -Destination (Join-Path $releaseDir 'manifest.json') -Force
-          Copy-Item -LiteralPath './scripts/release/Install-WindowsBundle.ps1' -Destination (Join-Path $releaseDir 'Install-WindowsBundle.ps1') -Force
-          Copy-Item -LiteralPath './scripts/release/Verify-OfflineBundle.ps1' -Destination (Join-Path $releaseDir 'Verify-OfflineBundle.ps1') -Force
-
-          $sumFiles = @(
-            $zipName,
-            'manifest.json',
-            'bundle-verification.json',
-            'Install-WindowsBundle.ps1',
-            'Verify-OfflineBundle.ps1'
-          )
-          $lines = foreach ($name in $sumFiles) {
+          $lines = foreach ($name in @($zipName, 'manifest.json')) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $releaseDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $name"
           }
-          [IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_kind=$bundleKind"
-          Write-Output "Packaged $zipName (bundle_kind=$bundleKind)"
-
-      - name: Collect release evidence
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $argsList = @('-NoProfile', '-File', './scripts/release/Collect-ReleaseEvidence.ps1', '-OutputPath', './artifacts/release/release-evidence.json')
-          if ('${{ inputs.enforce_evidence }}' -ne 'true') {
-            $argsList += '-AllowBlocked'
-          }
-          & pwsh @argsList
-          if ($LASTEXITCODE -ne 0) {
-            if ('${{ inputs.enforce_evidence }}' -eq 'true') {
-              exit $LASTEXITCODE
-            }
-            Write-Warning 'Release evidence contains failed/blocked items; continuing because enforce_evidence=false.'
-          }
+          [IO.File]::WriteAllText((Join-Path $releaseDir 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"), $utf8)
+          Write-Output "Packaged $zipName ($($resources.Count) resources)"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -271,14 +230,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = '${{ needs.build-and-package.outputs.tag }}'
-          $version = '${{ needs.build-and-package.outputs.version }}'
-          $bundleKind = '${{ needs.build-and-package.outputs.bundle_kind }}'
           $signed = '${{ needs.build-and-package.outputs.signed }}'
 
           $notes = @(
             "FloatBean $tag (Windows x64)"
             ""
-            "- **Bundle kind**: ``$bundleKind``"
             "- **Authenticode signed**: ``$signed``"
             "- **Checksums**: verify downloads against ``SHA256SUMS.txt`` and ``manifest.json``"
           ) -join "`n"

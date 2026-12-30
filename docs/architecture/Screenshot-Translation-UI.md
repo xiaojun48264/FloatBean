@@ -180,6 +180,6 @@
 
 | 切片 | 目标文件 | 改动范围 | 验证方式 |
 | --- | --- | --- | --- |
-| **Slice 1** | 新增 `crates/fb-ui/src/theme.rs` | 抽离 Dark HUD / Light Card 令牌与 12 个 20×20 SVG 描边图标路径（复用 `FloatBean.svg`） | `scripts/test/Test-Architecture.ps1 -Scope Core` |
+| **Slice 1** | 新增 `crates/fb-ui/src/theme.rs` | 抽离 Dark HUD / Light Card 令牌与 12 个 20×20 SVG 描边图标路径（复用 `FloatBean.svg`） | `cargo test --workspace --locked` |
 | **Slice 2** | [`editor.rs`](../../crates/fb-ui/src/editor.rs) | 按本规范重构 `editor_overlay_view`（图标+文字胶囊工具栏、Scrim 框选、文字草稿胶囊）、`screenshot_translation`（含加载/空 OCR/仅 OCR 态）、性能 Sparkline 预览与遮挡失效条；保留全部公开 `key` 与命令契约 | 现有 `editor` 全套单测 + 新增竖图/200% DPI/仅 OCR 态单测 + `editor_preview` 渲染核对 |
-| **Slice 3** | [`translation.rs`](../../crates/fb-ui/src/translation.rs)、[`sticker.rs`](../../crates/fb-ui/src/sticker.rs)、[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) | 全量翻新 `pin_view`（含 Safe Area `y ≥ 76px` 落位修复）、`translation_view`（含受保护/不可读兜底态）、贴图顶部黑色微胶囊、取景失败浅色恢复卡 | `scripts/test/Test-Architecture.ps1 -Scope Full` + 实机/渲染截图核对（确认 `pin` 不再与灵动岛重叠、贴图右键不再缩成灰条） |
+| **Slice 3** | [`translation.rs`](../../crates/fb-ui/src/translation.rs)、[`sticker.rs`](../../crates/fb-ui/src/sticker.rs)、[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) | 全量翻新 `pin_view`（含 Safe Area `y ≥ 76px` 落位修复）、`translation_view`（含受保护/不可读兜底态）、贴图顶部黑色微胶囊、取景失败浅色恢复卡 | `cargo test --workspace --locked` + 实机/渲染截图核对（确认 `pin` 不再与灵动岛重叠、贴图右键不再缩成灰条） |

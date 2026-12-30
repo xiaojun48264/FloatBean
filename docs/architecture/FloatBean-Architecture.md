@@ -579,7 +579,7 @@ Windows 首帧策略：仅当 DuplicateOutput 成功、累计等待首个有效�
 
 ## 23 验证工程与合并检查
 
-生产工作区通过 `scripts/test/Test-Architecture.ps1` 直接验证所有 8 个 Crate 的依赖方向、边界隔离与锁定版本（早期独立验证原型已归档于 Git 历史）。
+生产工作区通过 CI（`.github/workflows/quality.yml`）直接验证所有 8 个 Crate 的依赖方向、边界隔离与锁定版本。
 
 ### 已执行的检查
 
@@ -667,7 +667,7 @@ Windows 首帧策略：仅当 DuplicateOutput 成功、累计等待首个有效�
 
 [产品设计文档](../FloatBean.md)记录需求与原始用例。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面深色 [ICO](../../assets/brand/FloatBean-app.ico)。
 
-[验收矩阵](../development/regression-matrix.csv)列出 26 项产品验收用例，[构建基线](../../scripts/benchmark/baselines/production-baseline.csv)供构建耗时门禁对比。
+[验收矩阵](../development/regression-matrix.csv)列出 26 项产品验收用例。
 
 
 

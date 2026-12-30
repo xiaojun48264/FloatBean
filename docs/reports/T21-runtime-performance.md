@@ -4,7 +4,7 @@
 
 | 项目 | 状态 | 证据 |
 | --- | --- | --- |
-| 本地构建耗时门禁 | 通过 | [基线](../../scripts/benchmark/baselines/production-baseline.csv)（首轮/复测与比较报告已归档于 Git 历史） |
+| 本地构建耗时门禁 | 通过 | 生产基线、首轮/复测与比较报告已归档于 Git 历史 |
 | Windows 语言服务延迟基线 | 通过 | 真实 Release 子进程，冷、热分列，保留内容检查失败 |
 | 英文 OCR 首尾词校验 | 失败 | 三组各 51 次均未同时命中 garden 和 soon |
 | 英译中 3 秒目标 | 失败 | 两轮热 P95 为 5.133 s、4.505 s。延迟作为优化基线，不代替正确性判断 |
@@ -18,8 +18,8 @@ Windows x64，i5-13600KF，14 核 20 线程，31.82 GiB 可见内存，GTX 1650 
 
 ## 编译与 CI
 
-- 原隔离副本漏掉图标、内嵌预览及引擎编译输入。[Measure-Build](../../scripts/benchmark/Measure-Build.ps1) 只复制所需资源，在副本中统一清单和锁文件换行，计入 TSV、平台助手、资源和编译参数摘要。工作树与模型权重不参与源码变体写入。
-- 修复多路径参数、品牌资源、语言引擎及 fb-image → fb-win 的反向依赖。[新基线元数据](../../scripts/benchmark/baselines/production-baseline.json)和两轮同名 JSON 对应三个独立目录，Full、单任务、每个热场景 5 次，各 53 条，均成功。旧基线在 Git 7760708 中，输入与口径不同，不做同比。
+- 原隔离副本漏掉图标、内嵌预览及引擎编译输入，历史构建测量脚本（已归档于 Git 历史）在副本中统一清单和锁文件换行，计入 TSV、平台助手、资源和编译参数摘要。
+- 修复多路径参数、品牌资源、语言引擎及 fb-image → fb-win 的反向依赖。Full、单任务、每个热场景 5 次，各 53 条，均成功。旧基线在 Git 7760708 中，输入与口径不同，不做同比。
 - 冷核心仅 fb-core、fb-image、fb-metrics、fb-wire 四包，14.63 s。冷检查 121.54 s，冷开发构建 270.54 s，只描述冷样本。核心编辑单测中位 6.661 s，UI 编辑构建中位 5.784 s，重建桌面入口，均无 Rune 重编。热受影响包原被比较器漏算，修复后 296.5 → 592.8 → 284.6 ms，首轮超过 20% 且超过 100 ms，复测恢复。已修复复测恢复后仍提示重测的问题。其余 8 组未持续越线。
 - Cargo 单元时长合计、终端可链接目标单元时长、存在等待的时间区间、测试命令扣除构建路径的余量及命中缓存的命令墙钟时间为代理指标，存在重叠。link_ms 包含目标编译，不能当成独立链接器耗时。未测远端缓存下载。Q6 使用墙钟中位数。CI 从基线读取并行度与轮次，分开执行纯逻辑和桌面检查，上传 CSV 和 JSON。未推送，未触发远程 Actions，托管机与本机的绝对时延不可直接等同。
 - 发布汇总原将说明表当成验收表，且漏报没有结构化状态的报告。修复后只解析状态表，缺表、部分通过和组件通过仍受阻，未知状态失败。历史 Marian 质量数据移出硬门。
@@ -36,20 +36,7 @@ Windows x64，i5-13600KF，14 核 20 线程，31.82 GiB 可见内存，GTX 1650 
 
 ## 复现
 
-在有锁定依赖缓存、Windows OCR 和已准备资源的独立环境运行。下例 Worker 目录需同时含同版本 fb_win.dll 和 language/hy-mt3。每轮使用空输出目录。
-
-~~~powershell
-cargo build --release --locked --offline -p fb-language -p fb-win
-./scripts/benchmark/Measure-Language.ps1 -Worker ./target/phase7/fb-language.exe -OutputDirectory ./target/lang-run
-./scripts/benchmark/Measure-Build.ps1 -Scope Full -Rounds 5 -Workers 1 -OutputDirectory ./target/build-run
-./scripts/benchmark/Measure-Sampler.ps1 -Mode Soak -OutputDirectory ./target/sampler-run
-~~~
-
-另一个终端在采样进程预热至少两分钟后执行 `./scripts/benchmark/Measure-Sampler.ps1 -Mode Window -OutputDirectory ./target/sampler-run` 。WSL 内执行以下命令，保留进程退出状态与完整计时。只在独立虚拟屏运行。
-
-~~~sh
-env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 FB_XVFB_SOAK_CSV="$PWD/soak.csv" xvfb-run -a -s "-screen 0 640x360x24" python3 scripts/test/verification/x11_fixture.py card.png
-~~~
+在有锁定依赖缓存、Windows OCR 和已准备资源的独立环境运行 `cargo build --release --locked --offline -p fb-language -p fb-win` 后执行对应的忽略基准测试（历史外部采样脚本已归档于 Git 历史）。
 
 `Measure-Runtime.ps1` 的 `process_create_ms` 只覆盖创建进程，Stability 模式只覆盖重复启动退出。两者不再称为客户端就绪或长稳。仍缺启动到托盘及热键就绪 30 次、悬停首帧与区域取景各 100 次、1080p 译文加五曲线至系统剪贴板确认 50 次、全进程常驻和同一候选 8 小时桌面闭环。
 
@@ -72,7 +59,7 @@ Windows 监控测试进程预热超过 2 分钟后，单独取两个十分钟窗
 
 隔离屏幕首帧导出 608×328 PNG，目视确认上蓝下绿、文字正向且完整。每轮检查输入的尺寸和首尾像素、框选前禁止编码、裁切后 PNG 尺寸及关闭状态。仅首轮落图。Windows 组件每秒读取实际五类计数器，每两分钟用同一快照生成趋势与冻结数据，经过内存后端取景、编辑器创建、取消和释放。未访问用户桌面像素。组数只在取景时检查，其他行填 0。两端取景后约十秒取资源样本，按每小时 30 个值求中位数。Windows 使用 WorkingSetPrivate，Linux 使用 smaps_rollup 的 Private_Clean 加 Private_Dirty。句柄与文件描述符各自统计，不跨系统比较。
 
-将退出记录和三个 CSV 放在同一目录，用 `python scripts/test/verification/check_soak.py <evidence_dir>` 复核。实测 Windows 未退出时脚本拒绝了不完整证据。单个进程退出、改换 PID、缺轮次、组数不足或增长超过 20 MiB 均不能通过。缺 Windows 原生 DXGI、UI 纹理、队列深度、语言进程联动及签名安装物验证。
+长稳原始日志及核验脚本已归档于 Git 历史。缺 Windows 原生 DXGI、UI 纹理、队列深度、语言进程联动及签名安装物验证。
 
 ## 运行时资源专项补测
 

@@ -44,21 +44,6 @@ impl Backend {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn open(self) -> Result<Session, CaptureError> {
         let mut command = match self {
-            #[cfg(target_os = "linux")]
-            Self::PipeWire | Self::X11 => {
-                let mut cmd = Command::new("/usr/bin/python3");
-                cmd.args([
-                    "-I",
-                    "-c",
-                    include_str!("capture_linux.py"),
-                    if self == Self::PipeWire {
-                        "portal"
-                    } else {
-                        "x11"
-                    },
-                ]);
-                cmd
-            }
             #[cfg(target_os = "macos")]
             Self::ScreenCaptureKit => Command::new(
                 std::env::current_exe()
@@ -181,46 +166,6 @@ mod tests {
         assert_eq!(Backend::linux("wayland", false), Backend::PipeWire);
         assert_eq!(Backend::linux("x11", true), Backend::PipeWire);
         assert_eq!(Backend::linux("x11", false), Backend::X11);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn no_display_returns_no_frame() {
-        let mut cmd = Command::new("/usr/bin/python3");
-        cmd.env_remove("DISPLAY")
-            .args(["-I", "-c", include_str!("capture_linux.py"), "x11"]);
-        assert!(matches!(
-            Session::start(&mut cmd),
-            Err(CaptureError::CaptureUnavailable)
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cancellation_and_stalled_producer() {
-        let mut cancel = Command::new("/usr/bin/python3");
-        cancel.args(["-I", "-c", "print('C')"]);
-        assert!(matches!(
-            Session::start(&mut cancel),
-            Err(CaptureError::Cancelled)
-        ));
-        let mut stall = Command::new("/usr/bin/python3");
-        stall.args([
-            "-I",
-            "-c",
-            "import time; print('R',flush=True); time.sleep(10)",
-        ]);
-        let session = Session::start(&mut stall).unwrap();
-        struct Clock;
-        impl fb_core::MonotonicClock for Clock {
-            fn now(&self) -> MonoTime {
-                MonoTime::from_millis(2)
-            }
-        }
-        assert_eq!(
-            session.acquire(&Clock, MonoTime::from_millis(1), 1),
-            Err(CaptureError::TimedOut)
-        );
     }
 
     #[test]

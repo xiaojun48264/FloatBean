@@ -3,7 +3,7 @@
 ## Engineering Constraints
 
 - **Pinned Toolchain**: Rust `1.99.1` (`x86_64-pc-windows-msvc`), Rust Edition `2024`, Cargo resolver `3`. Always use `--locked` for Cargo checks/tests/builds.
-- **Crate Boundaries** (enforced by `scripts/test/Test-Architecture.ps1`):
+- **Crate Boundaries** (enforced in `.github/workflows/quality.yml`):
   - `fb-core`, `fb-metrics`, `fb-image`, `fb-wire`, `fb-language` MUST NOT depend on `rune`, `windows`, or inference libraries directly or transitively.
   - `windows` crate is isolated strictly to `fb-win` under `cfg(windows)`.
   - `rune` is isolated to `fb-ui`.
@@ -11,9 +11,9 @@
   - `floatbean` wires all workspace crates together.
 - **Verification**:
   - `cargo fmt --all -- --check`
+  - `cargo check --workspace --all-targets --locked`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
   - `cargo test --workspace --locked`
-  - `pwsh -NoProfile -File ./scripts/test/Test-Architecture.ps1 -Scope Core -Offline`
 
 ## Issue Tracker & Triage
 

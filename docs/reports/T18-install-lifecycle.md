@@ -6,12 +6,9 @@
 
 在仓库根目录运行。前两步用于准备构建和本地资源，已有完整 Debug 产物时从测试开始。准备脚本会重建 Debug 的 Hy-MT3 目录。
 
-```powershell
+```bash
 cargo build --locked --offline -p floatbean -p fb-language -p fb-win
-pwsh -NoProfile -File scripts/build/Prepare-HyMt3.ps1 -Offline -Profile debug
 cargo test --locked --offline -p fb-core --test install
-pwsh -NoProfile -File scripts/test/Test-OfflineBundle.ps1
-pwsh -NoProfile -File scripts/test/Test-WindowsBundle.ps1
 ```
 
 ## 实测与边界
