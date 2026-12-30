@@ -6,9 +6,7 @@
 
 浮豆常驻屏幕顶部。用户可以查看电脑负载，框选外文报错，原地读译文，再把截图前 60 秒的性能曲线和报错一起分享。
 
-[阅读含原片的离线版](./FloatBean.html)　[阅读 PDF 评审版](../output/pdf/FloatBean.pdf)
-
-[原设计简报](./reference/浮豆FloatBean-产品定位.pdf)　[灵动岛原视频](./reference/浮豆FloatBean-灵动岛动效.mp4)　[正式 SVG](../assets/brand/FloatBean.svg)　[透明 PNG](../assets/brand/FloatBean.png)　[透明 ICO](../assets/brand/FloatBean.ico)　[桌面深色 ICO](../assets/brand/FloatBean-app.ico)
+[架构设计](./architecture/FloatBean-Architecture.md)　[正式 SVG](../assets/brand/FloatBean.svg)　[透明 PNG](../assets/brand/FloatBean.png)　[透明 ICO](../assets/brand/FloatBean.ico)　[桌面深色 ICO](../assets/brand/FloatBean-app.ico)
 
 | 阅读路径 | 章节 |
 | --- | --- |
@@ -94,7 +92,7 @@
 
 黑色胶囊居于屏幕顶部中央。参考 [Apple 实时活动的紧凑、最小和展开呈现](https://developer.apple.com/documentation/activitykit/displaying-live-data-with-live-activities)，浮豆在桌面保留悬停与长按两种操作。下表的时间点用于在原片内定位画面。
 
-[原片　浮豆 FloatBean 灵动岛交互动效](./FloatBean.html#island)
+> 图示说明：浮豆 FloatBean 灵动岛交互动效
 
 | 原片定位 | 状态 | 界面与行为 |
 | --- | --- | --- |
@@ -113,7 +111,7 @@
 
 点性能总览右上角的齿轮打开「灵动岛设置」。保留顶栏标志、标题与关闭键，下面是胶囊实景预览和六项设置。修改常驻项时同步更新预览。
 
-[原稿第 2 页　灵动岛设置](./FloatBean.html#preferences)
+> 图示说明：原稿第 2 页 · 灵动岛设置
 
 | 原稿顺序 | 画面默认值 | 操作与结果 |
 | --- | --- | --- |
@@ -130,7 +128,7 @@
 
 总览上方依次放置浮豆标志、名称、「最近 60 秒」、设置齿轮和收起箭头。CPU 与 GPU 曲线并排，下方依次为内存进度条、磁盘和网络读数。底部保留「截图」「截图翻译」。
 
-[原稿第 3 页　性能监控总览](./FloatBean.html#monitor)
+> 图示说明：原稿第 3 页 · 性能监控总览
 
 | 指标 | 总览 | 点击进入详情 |
 | --- | --- | --- |
@@ -173,7 +171,7 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 
 曲线按时间截取，显示所选设备在当时实际测得的数值。机器刚启动、切换设备或中途暂停时，保留空白。
 
-[原片 00:05.3 与 00:07.6　GPU 和磁盘详情](./FloatBean.html#history)
+> 图示说明：原片 00:05.3 与 00:07.6 · GPU 和磁盘详情
 
 ### 写入与读取
 
@@ -224,7 +222,7 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 
 点「截图翻译」后框选英文提示。沿用蓝色边框和四角控点，在选区下方显示白色译文卡。卡头按原稿排列标志、浮豆、语言方向和关闭键，右下角保留「钉住」「复制译文」。
 
-[原稿第 4 页　请求超时的选区和译文](./FloatBean.html#translate)
+> 图示说明：原稿第 4 页 · 请求超时的选区和译文
 
 ### 识别与返回
 
@@ -291,7 +289,7 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 
 独立标志采用原动效导出的豆形路径。保留豆形上扬的轮廓、内部透明弧线及右上方独立圆点。界面版颜色为薄荷绿 #98F6A1，使用透明背景。桌面图标版使用深色渐变圆角底板和细边框，豆形为银白渐变，右上角的薄荷绿圆点带有微光。
 
-[原始 SVG　独立图标与常驻尺寸对照](./FloatBean.html#visual)
+> 图示说明：原始 SVG · 独立图标与常驻尺寸对照（见 [FloatBean.svg](../assets/brand/FloatBean.svg)）
 
 | 正式文件 | 核验规格 | 使用位置 |
 | --- | --- | --- |
@@ -315,7 +313,7 @@ Tab 和 Shift+Tab 正逆序访问控件，Enter 执行，主动焦点窗口用 E
 
 v1.0 使用 Rust 和 Rune 实现单机桌面客户端。常驻进程处理窗口和采样，按需启动本地识别与翻译工作进程。把系统差异集中在适配层，界面不直接读取硬件、磁盘或其他应用内容。
 
-[工程说明　入口、应用服务、系统能力与数据边界](./FloatBean.html#architecture)
+> 图示说明：工程说明 · 入口、应用服务、系统能力与数据边界（见 [架构设计](./architecture/FloatBean-Architecture.md)）
 
 ### 模块之间交付什么
 
@@ -492,7 +490,7 @@ Q1 至 Q15 已确认。系统平台固定为 Windows 11 x64。语言能力默认
 
 以《浮豆FloatBean-灵动岛动效.mp4》为动效验收原片。文件为 1920 × 1080、60 帧每秒、17.4 秒，共 1044 帧，无音轨。第 03 章离线播放器从第 1 帧计数。下表按原片定位，实际交互由操作和任务驱动。
 
-[原片对照　常驻、总览、翻译进度与完成](./FloatBean.html#review)
+> 图示说明：原片对照 · 常驻、总览、翻译进度与完成
 
 ### 逐段对照
 

@@ -1,7 +1,6 @@
 # 浮豆 FloatBean · 截图与截图翻译界面设计规范
 
-> **状态**：设计基线 v1.0（已按规范完成全部 5 表面代码还原并通过架构/R0/R1/渲染验收）  
-> **配套离线交互设计稿**：[FloatBean-Screenshot-Translation-UI.html](./FloatBean-Screenshot-Translation-UI.html)（可直接用本地浏览器离线打开，支持切换全部交互状态）  
+> **状态**：设计基线 v1.0（已按规范完成全部 5 表面代码还原）  
 > **视觉基准**：已完成交付的灵动岛（[`island_visual.rs`](../../crates/fb-ui/src/island_visual.rs)）与灵动岛设置页（[`preferences.rs`](../../crates/fb-ui/src/preferences.rs)）
 
 ---
@@ -110,7 +109,7 @@
 | **2. 标准编辑态** | 左侧黑色胶囊：`选择·矩形·箭头·画笔·文字·遮挡 \| 撤销·重做`；右侧：`截图翻译/提取文字`、`附上性能`。 | 居中展示裁切像素；选中标注时画薄荷绿选框并在上方就近浮出 `Delete 删除`。 | `贴图`、`保存 PNG`、`取消` + 薄荷绿 `复制到剪贴板`。 |
 | **3. 文字草稿态**（`draft_rect.is_some()`） | **保留顶部工具栏不跳动**。 | 在标注落点附近浮出紧凑黑色圆角输入胶囊（输入框 + `添加` + `取消`）。 | 保持标准底栏，底栏左侧提示 `Enter 添加文字，Esc 取消输入`。 |
 | **4. 截图翻译态**（`can_translate = true`） | 右侧 `截图翻译` 芯片点亮薄荷绿描边态。 | 上方居中裁切图（自动限高），正下方紧贴浅色浮豆绿译文卡（见第 4 节）。 | 标准输出底栏；左侧显示 `本地离线翻译完成`。 |
-| **5. 仅 OCR 降级态**（`can_translate = false`） | 右侧芯片文案自然为 `提取文字`（与灵动岛 [`render-overview.png`](../reports/island/render-overview.png) 一致）。 | 上方居中裁切图，正下方紧贴浅色“离线提取文字”卡片（直接内嵌可编辑文本框，无空洞）。 | 标准输出底栏；左侧显示 `本地 OCR 已完成`。 |
+| **5. 仅 OCR 降级态**（`can_translate = false`） | 右侧芯片文案自然为 `提取文字`（与灵动岛总览一致）。 | 上方居中裁切图，正下方紧贴浅色“离线提取文字”卡片（直接内嵌可编辑文本框，无空洞）。 | 标准输出底栏；左侧显示 `本地 OCR 已完成`。 |
 | **5b. 识别中 / 未找到文字态** | `提取文字 / 翻译` 芯片保持激活态。 | 译文卡原位承接：识别/翻译中显示状态点 + `正在本地识别/翻译…` + `取消`；无文字时显示 `未找到可识别文字` + `手动输入` / `重选区域`（保留卡片轮廓，零跳动）。 | 标准输出底栏（普通截图与存图始终可用）。 |
 | **6. 带状态截图态**（`charts.any()`） | 工具栏下方平滑展开 40px 指标选择条（`CPU / 内存 / GPU / 磁盘 / 网络`，无样本项置灰禁用）。 | 居中展示**所见即所得合成预览卡片**：上为原图，中为可选译文条，下为黑色 Sparkline 快照底栏（复用灵动岛曲线语法）。 | 主按钮文案切为 `复制带状态截图`。 |
 | **7. 贴图达 5 张上限**（`!sticker_choices.is_empty()`） | 保持不变。 | 保持当前画布不丢失。 | 底栏整体平滑切换为 `贴图已达 5 张上限` + `#1 × ... #5 ×` 胶囊选择条 + `返回`。 |
@@ -142,12 +141,12 @@
 ## 5. 四大关联瞬态浮层统一规格
 
 ### 5.1 划词 / 原文纠错独立面板（[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) `translation_view`）
-- **改造目标**：替换当前 [`zhcard.png`](../reports/evidence/windows-translation-20261229/zhcard.png) 的深灰平铺按钮界面，完全对齐设置页浅色卡片。
+- **改造目标**：替换原有深灰平铺按钮界面，完全对齐设置页浅色卡片。
 - **布局**：`#FFFFFF` 主底面，顶栏左侧 `FloatBean.svg (#239B71)` + `离线翻译`，右侧 `#D8F4E6` 语言方向切换胶囊与关闭按钮；中部上下双圆角框（上为 `#F4F8F6` 可编辑原文框并标注 `离线本地处理`，下为 `#FFFFFF` 译文滚动区 + 状态点）；底栏左侧 `重新翻译 / 取消`，右侧 `钉住译文`（`#D8F4E6`）+ `复制译文`（`#239B71`）。
 - **异常兜底**：划词遇到受保护输入框或不可读控件时，顶部状态温和提示原因，光标自动聚焦原文输入框供粘贴或手动输入。
 
 ### 5.2 钉住译文浮窗（[`translation.rs`](../../crates/fb-ui/src/translation.rs) `pin_view`）与 Safe Area 避让
-- **改造目标**：修复 [`pin.png`](../reports/evidence/windows-translation-20261229/pin.png) 中窗口与灵动岛直接重叠的问题，并统一为浅色浮豆绿卡片。
+- **改造目标**：修复钉住译文窗口与灵动岛直接重叠的问题，并统一为浅色浮豆绿卡片。
 - **Safe Area 落位规则**：
   - 放弃写死居中顶部的 `ScreenEdge::Top, 88.`；
   - 计算顶部灵动岛安全保留带 `top_safe = island_top_margin(14) + capsule_height(37) + clearance(25) = 76px`（灵动岛展开时本身会覆盖上方，常驻态绝不与钉住卡相交）；
@@ -161,7 +160,7 @@
 - **操作态（右键或悬停）**：贴图尺寸不变，在贴图内部顶部居中浮出一枚高度 `32px` 的黑色胶囊微操作条（`#id | 复制 · 另存为 · 缩放% | 关闭`），当贴图宽度小于 `240px` 时自动省略缩放读数并收紧间距，确保绝不截断按钮。
 
 ### 5.4 取景失败 / 权限受限恢复卡（[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) `capture_failure`）
-- **改造目标**：替换当前 [`region.png`](../reports/evidence/windows-translation-20261229/region.png) 的纯黑底大字页。
+- **改造目标**：替换原有纯黑底大字页为浅色恢复卡。
 - **布局**：浅色居中提示卡片（`#FFFFFF` + `1px #DFE7E4` + `radius(16.)`），左侧 `#FDF0EC` 圆角警告图标块，右侧标题 `无法获取当前画面` + 清晰原因与保护声明（“原焦点与剪贴板均未受影响”），底部右侧次按钮 `返回` + 主按钮 `重新取景`（`#239B71`）。
 
 ---
@@ -183,4 +182,4 @@
 | --- | --- | --- | --- |
 | **Slice 1** | 新增 `crates/fb-ui/src/theme.rs` | 抽离 Dark HUD / Light Card 令牌与 12 个 20×20 SVG 描边图标路径（复用 `FloatBean.svg`） | `Test-Architecture.ps1` + `Test-R0.ps1` |
 | **Slice 2** | [`editor.rs`](../../crates/fb-ui/src/editor.rs) | 按本规范重构 `editor_overlay_view`（图标+文字胶囊工具栏、Scrim 框选、文字草稿胶囊）、`screenshot_translation`（含加载/空 OCR/仅 OCR 态）、性能 Sparkline 预览与遮挡失效条；保留全部公开 `key` 与命令契约 | 现有 `editor` 全套单测 + 新增竖图/200% DPI/仅 OCR 态单测 + `editor_preview` 渲染核对 |
-| **Slice 3** | [`translation.rs`](../../crates/fb-ui/src/translation.rs)、[`sticker.rs`](../../crates/fb-ui/src/sticker.rs)、[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) | 全量翻新 `pin_view`（含 Safe Area `y ≥ 76px` 落位修复）、`translation_view`（含受保护/不可读兜底态）、贴图顶部黑色微胶囊、取景失败浅色恢复卡 | `Test-R1.ps1` + 实机/渲染截图核对（确认 `pin` 不再与灵动岛重叠、贴图右键不再缩成灰条） |
+| **Slice 3** | [`translation.rs`](../../crates/fb-ui/src/translation.rs)、[`sticker.rs`](../../crates/fb-ui/src/sticker.rs)、[`desktop.rs`](../../crates/fb-ui/src/desktop.rs) | 全量翻新 `pin_view`（含 Safe Area `y ≥ 76px` 落位修复）、`translation_view`（含受保护/不可读兜底态）、贴图顶部黑色微胶囊、取景失败浅色恢复卡 | `scripts/test/Test-Architecture.ps1 -Scope Full` + 实机/渲染截图核对（确认 `pin` 不再与灵动岛重叠、贴图右键不再缩成灰条） |

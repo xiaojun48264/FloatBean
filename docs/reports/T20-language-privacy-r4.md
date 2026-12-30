@@ -2,7 +2,7 @@
 
 **2026-12-29 阶段六部分通过，R4 未签收。** Windows x64，7760708 加工作区改动。复用阶段五 Debug 包，只对独立 TestId 安装的语言进程实测。桌面修复在当前源码回归，未重新签包。未改变宿主网络、桌面锁定状态、输入或剪贴板。准确度另验。
 
-[脱敏测试记录](evidence/windows-privacy-20261229.txt) · [安装包摘要](evidence/windows-install-20261229.txt) · [阶段二受控原图](Windows-Translation-Phase2.md)（[遮挡](evidence/windows-translation-20261229/finalmask.png)、[受保护控件](evidence/windows-translation-20261229/protected.png)）。阶段六全程无界面，未新增桌面截图。
+脱敏测试记录、安装包摘要与阶段二受控原图（含遮挡、受保护控件）已归档于 Git 历史。阶段六全程无界面，未新增桌面截图。
 
 | 用例 | 本次证据 | 仍需实机验证 |
 | --- | --- | --- |
@@ -16,13 +16,13 @@
 
 宿主能连接临时回环监听器。首次断言只接受拒绝访问，实测容器返回 Winsock 10060 超时。复测要求同一端口无待接连接，且只接受 10013 或 10060。四组工作负载按安装路径筛选语言进程，约每 100 ms 加命令耗时采样 TCP/UDP 端点，分别取得 1、34、28、31 次，均未观察到端点。短连接、被拒绝的请求、系统代理和桌面进程不在证明范围。此结果不能签署全流程零出站。
 
-1. 在仓库根目录的 x64 MSVC 开发环境编译 `cl /std:c++17 /EHsc /Fo:target\offline_container.obj /Fe:target\offline_container.exe scripts\verification\offline_container.cpp userenv.lib advapi32.lib`。
-2. PowerShell 7 使用新 GUID 调用 [隔离安装](../../scripts/Install-WindowsBundle.ps1) 的 Install，指定 TestId、target/phase5-check1 和上述已核对的清单摘要。执行 [Test-WindowsOffline.ps1](../../scripts/Test-WindowsOffline.ps1) 并传入同一 TestId。测试逐项创建临时容器、授予隔离目录读取执行权并清理。最后以同一 TestId 卸载。本轮已确认安装目录消失。
+1. 在仓库根目录的 x64 MSVC 开发环境编译 `cl /std:c++17 /EHsc /Fo:target\offline_container.obj /Fe:target\offline_container.exe scripts\test\verification\offline_container.cpp userenv.lib advapi32.lib`。
+2. PowerShell 7 使用新 GUID 调用 [隔离安装](../../scripts/release/Install-WindowsBundle.ps1) 的 Install，指定 TestId、target/phase5-check1 和上述已核对的清单摘要。执行 [Test-WindowsOffline.ps1](../../scripts/test/Test-WindowsOffline.ps1) 并传入同一 TestId。测试逐项创建临时容器、授予隔离目录读取执行权并清理。最后以同一 TestId 卸载。本轮已确认安装目录消失。
 3. `cargo test --offline --locked --workspace` 通过 370，失败 0，忽略 15。上面的隔离实测单独运行其中五项，未计入 370。
 
 ## 原合同验证记录 · 0.1.0
 
-历史 Marian 结果单列，不计入发布硬门。[离线翻译报告](FloatBean-Offline-Translation.md)：英译中 14/100、关键项 1/20；中译英 22/100、关键项 3/20，均未达到整体 95% 与关键项 20/20 的门槛。当前 Hy-MT3 入口已启用。
+历史 Marian 结果单列，不计入发布硬门（已归档于 Git 历史）：英译中 14/100、关键项 1/20；中译英 22/100、关键项 3/20，均未达到整体 95% 与关键项 20/20 的门槛。当前 Hy-MT3 入口已启用。
 
 | 项目 | 状态 | 证据 |
 | --- | --- | --- |

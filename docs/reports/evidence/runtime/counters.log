@@ -1,9 +1,0 @@
-    Finished `test` profile [unoptimized] target(s) in 0.23s
-     Running unittests src\lib.rs (target\debug\deps\fb_win-7df80aa3a8ab3ac6.exe)
-
-running 1 test
-GPU 2 disk 5 network 17
-test metrics::tests::native_counters_are_readable ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 1.34s
-

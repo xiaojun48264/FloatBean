@@ -1,13 +1,27 @@
-## Agent skills
+# FloatBean Agent Guidelines
 
-### Issue tracker
+## Engineering Constraints
 
-浮豆使用 `xiaojun48264/FloatBean` 的 GitHub Issues 管理工单与规格。详见 `docs/agents/issue-tracker.md`。
+- **Pinned Toolchain**: Rust `1.99.1` (`x86_64-pc-windows-msvc`), Rust Edition `2024`, Cargo resolver `3`. Always use `--locked` for Cargo checks/tests/builds.
+- **Crate Boundaries** (enforced by `scripts/test/Test-Architecture.ps1`):
+  - `fb-core`, `fb-metrics`, `fb-image`, `fb-wire`, `fb-language` MUST NOT depend on `rune`, `windows`, or inference libraries directly or transitively.
+  - `windows` crate is isolated strictly to `fb-win` under `cfg(windows)`.
+  - `rune` is isolated to `fb-ui`.
+  - `fb-language` depends only on `fb-wire`; `fb-wire` has zero dependencies.
+  - `floatbean` wires all workspace crates together.
+- **Verification**:
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  - `cargo test --workspace --locked`
+  - `pwsh -NoProfile -File ./scripts/test/Test-Architecture.ps1 -Scope Core -Offline`
 
-### Triage labels
+## Issue Tracker & Triage
 
-使用五个默认分诊标签，角色名与标签名一致。详见 `docs/agents/triage-labels.md`。
+- Issues and specifications are tracked in `xiaojun48264/FloatBean` GitHub Issues via `gh`. Verify the target repo with `gh repo view --json nameWithOwner` before writing.
+- **PRs as a triage surface: no.** External PRs do not enter triage by default.
+- Use the five standard triage labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`.
+- Record parent/blocker relationships via `--parent` / `--blocked-by` (or `Part of #N` / `Blocked by: #N` when native links are unavailable).
 
-### Domain docs
+## Domain Docs
 
-采用单一领域上下文（single-context），共用 `GLOSSARY.md` 和 `docs/adr/`。详见 `docs/agents/domain.md`。
+- Single domain context: consult `docs/FloatBean.md` (product & acceptance spec) and `docs/architecture/FloatBean-Architecture.md` (architecture spec), plus `GLOSSARY.md` / `docs/adr/` if present.

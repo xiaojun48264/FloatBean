@@ -1,6 +1,0 @@
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package-Wrapper~31bf3856ad364e35~amd64~~10.0.26100.10248
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package-Wrapper~31bf3856ad364e35~amd64~~10.0.26100.1742
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package-Wrapper~31bf3856ad364e35~amd64~~10.0.26100.9974
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package~31bf3856ad364e35~amd64~~10.0.26100.10248
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package~31bf3856ad364e35~amd64~~10.0.26100.1742
-Microsoft-Windows-LanguageFeatures-OCR-zh-cn-Package~31bf3856ad364e35~amd64~~10.0.26100.9974

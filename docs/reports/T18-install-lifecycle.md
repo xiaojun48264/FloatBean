@@ -1,6 +1,6 @@
 # T18 安装生命周期记录
 
-2026-12-29 阶段五部分通过。Windows x64、PowerShell 7.7、Debug 0.1.0、协议 1。[脱敏执行日志](evidence/windows-install-20261229.txt)记录包摘要、管道结果、目录切换、Core 6 项测试及签名状态。全程使用命令行，没有操作用户桌面、注册表或现有安装。无安装 UI 截图。
+2026-12-29 阶段五部分通过。Windows x64、PowerShell 7.7、Debug 0.1.0、协议 1。脱敏执行日志记录了包摘要、管道结果、目录切换、Core 6 项测试及签名状态（原始日志已归档于 Git 历史）。全程使用命令行，没有操作用户桌面、注册表或现有安装。无安装 UI 截图。
 
 ## 复现
 
@@ -8,10 +8,10 @@
 
 ```powershell
 cargo build --locked --offline -p floatbean -p fb-language -p fb-win
-pwsh -NoProfile -File scripts/Prepare-HyMt3.ps1 -Offline -Profile debug
+pwsh -NoProfile -File scripts/build/Prepare-HyMt3.ps1 -Offline -Profile debug
 cargo test --locked --offline -p fb-core --test install
-pwsh -NoProfile -File scripts/Test-OfflineBundle.ps1
-pwsh -NoProfile -File scripts/Test-WindowsBundle.ps1
+pwsh -NoProfile -File scripts/test/Test-OfflineBundle.ps1
+pwsh -NoProfile -File scripts/test/Test-WindowsBundle.ps1
 ```
 
 ## 实测与边界
@@ -38,5 +38,5 @@ pwsh -NoProfile -File scripts/Test-WindowsBundle.ps1
 
 | 项目 | 状态 | 证据 |
 | --- | --- | --- |
-| Debug 隔离安装与恢复 | 通过 | [安装日志](evidence/windows-install-20261229.txt)，同字节包目录切换 |
+| Debug 隔离安装与恢复 | 通过 | 脱敏安装日志（见 Git 历史），同字节包目录切换 |
 | 正式生命周期 | 受阻 | 未签名，缺真实跨版本升级回退、设置迁移、系统卸载及重装 |

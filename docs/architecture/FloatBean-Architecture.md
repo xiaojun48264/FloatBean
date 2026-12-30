@@ -4,7 +4,7 @@ Rust · Rune　|　架构评审稿 v1.0　|　2026 年 12 月 26 日
 
 桌面进程保管截图与采样历史，语言进程按需启动。核心规则独立编译，界面与系统行为分层回归。
 
-[离线阅读](./FloatBean-Architecture.html)　[打印评审](../../output/pdf/FloatBean-Architecture.pdf)　[产品设计](../FloatBean.md)　[验证工程与复测指南](./verification/README.md)
+[产品设计](../FloatBean.md)　[验收矩阵](../development/regression-matrix.csv)
 
 | 导航 | 章节 |
 | --- | --- |
@@ -298,7 +298,7 @@ rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75"
 
 先验证 DXGI Desktop Duplication。按输出匹配图形适配器。建议隐藏和取帧共用 1 秒超时，从 T 起算。拒绝仅鼠标更新、时间戳过旧、访问丢失或拓扑改变的帧。系统已遮蔽部分内容且仍返回合格纹理时，原样保留遮蔽像素并提示。系统拒绝访问时停止，禁止尝试还原被遮蔽内容。每次取得的帧须配对释放。
 
-Windows 首帧策略见[实机记录](../reports/Windows-Capture-Phase1.md)。[阶段三](../reports/Windows-Desktop-Phase3.md)起，仅当 DuplicateOutput 成功、累计等待首个有效桌面帧 250 毫秒仍超时且未见保护标志时，释放复制对象，使用同一设备及输出新建 Windows Graphics Capture 会话，沿用本次取景时限。检查会话、相对时间、内容尺寸和拓扑。拒绝访问或设备不可用时不切换。已显示的贴图在编辑器退出后恢复，避免盖住选区与贴图上限选择。
+Windows 首帧策略：仅当 DuplicateOutput 成功、累计等待首个有效桌面帧 250 毫秒仍超时且未见保护标志时，释放复制对象，使用同一设备及输出新建 Windows Graphics Capture 会话，沿用本次取景时限。检查会话、相对时间、内容尺寸和拓扑。拒绝访问或设备不可用时不切换。已显示的贴图在编辑器退出后恢复，避免盖住选区与贴图上限选择。
 
 多屏先评估所需内存，分别冻结各输出，框选限制在起始屏。跨卡输出不假定同一时刻完成。预算不足时让用户先选屏再重新触发，明确更新 T。禁止复用前一次截图。
 
@@ -579,7 +579,7 @@ Windows 首帧策略见[实机记录](../reports/Windows-Capture-Phase1.md)。[�
 
 ## 23 验证工程与合并检查
 
-[验证工程](./verification/README.md)是独立的 Cargo 工作区。它用两个小包验证依赖方向和接口。`fb-core-check` 无外部依赖。`fb-ui-check` 依赖前者和指定 Rune，含不进入事件循环的链接样本。
+生产工作区通过 `scripts/test/Test-Architecture.ps1` 直接验证所有 8 个 Crate 的依赖方向、边界隔离与锁定版本（早期独立验证原型已归档于 Git 历史）。
 
 ### 已执行的检查
 
@@ -597,7 +597,7 @@ Windows 首帧策略见[实机记录](../reports/Windows-Capture-Phase1.md)。[�
 
 正式项目采用同样原则。修改包时要验证自身和所有依赖它的包。修改协议、工作区配置、公共类型、特性或锁文件时跑全工作区。PR 完成 R0 至 R2，平台或窗口变更补 R3。发布前运行 R4。
 
-[回归矩阵](./verification/regression-matrix.csv)可直接登记首次结果、证据和复测结论。18 条产品用例已有部分规则验证。删除必测用例时需评审替代覆盖。保留提交、工具链、锁文件和设备信息。
+[回归矩阵](../development/regression-matrix.csv)可直接登记首次结果、证据和复测结论。18 条产品用例已有部分规则验证。删除必测用例时需评审替代覆盖。保留提交、工具链、锁文件和设备信息。
 
 > 20 项是架构验证，26 项是产品验收。附录未启动真实桌面窗口，未注册系统热键，未采集屏幕、硬件或文字，也未执行真实模型推理。客户端验收必须逐条记录状态、设备前提、证据、首次结果和复测结果。
 
@@ -665,9 +665,9 @@ Windows 首帧策略见[实机记录](../reports/Windows-Capture-Phase1.md)。[�
 
 ### 随附材料
 
-[产品设计文档](../FloatBean.md)记录需求与原始用例。[原始设计稿](../reference/浮豆FloatBean-产品定位.pdf)和[动效原片](../reference/浮豆FloatBean-灵动岛动效.mp4)提供视觉基线。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面深色 [ICO](../../assets/brand/FloatBean-app.ico)。
+[产品设计文档](../FloatBean.md)记录需求与原始用例。独立 Logo 沿用正式 [SVG](../../assets/brand/FloatBean.svg)、[PNG](../../assets/brand/FloatBean.png) 与桌面深色 [ICO](../../assets/brand/FloatBean-app.ico)。
 
-[验证工程说明](./verification/README.md)列出源码、执行命令与证据边界。[构建汇总](./verification/results/summary.csv)可对照六组原始数据。[测试记录](./verification/results/tests.txt)列出实际执行的用例。
+[验收矩阵](../development/regression-matrix.csv)列出 26 项产品验收用例，[构建基线](../../scripts/benchmark/baselines/production-baseline.csv)供构建耗时门禁对比。
 
 
 
