@@ -214,6 +214,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if self.locked || !self.hidden.is_empty() {
             return;
         }
+        if self.editor_visible() && self.preferences.value.island.hide_during_capture {
+            self.resume_islands = true;
+            return;
+        }
         let prefs = &self.preferences.value.island;
         let mut placements = self.islands.environment.placements(prefs.placement_mode);
         // Crossing a monitor boundary is still a normal pointer leave. Let the

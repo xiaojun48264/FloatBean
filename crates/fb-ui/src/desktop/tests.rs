@@ -761,3 +761,70 @@ fn sticker_exit_and_replace_use_self_drawn_desktop_confirm_dialogs() {
     assert!(rt.state.confirm.is_none());
     assert!(rt.state.handler.locked);
 }
+
+#[test]
+fn restoring_capture_surfaces_while_editor_is_visible_defers_main_window_and_hidden_island() {
+    let mut state = DesktopAppState::new(FakeHandler::default());
+    let (_, editor_handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
+    state.attach_editor(RuneEditorSurface::new(
+        editor_handle,
+        EditorSnapshot::new(100, 80, fb_core::Revision::new(1)),
+    ));
+    let (_, island_handle) = rune::OverlayHandle::<IslandOverlayState>::pending();
+    let mut island = RuneIslandSurface::new(
+        island_handle,
+        IslandPlacement::new(1, RectPx::new(0, 0, 460, 92)),
+    );
+    island.show();
+    state.attach_island(island);
+    state.preferences.value.island.hide_during_capture = true;
+    assert!(state.is_visible());
+    assert!(state.island_visible());
+
+    let capture = fb_core::CaptureId::new(42);
+    let make_req = |surface, visible| {
+        let (reply, rx) = mpsc::sync_channel(1);
+        (
+            DesktopSurfaceRequest {
+                capture,
+                surface,
+                visible,
+                reply,
+            },
+            rx,
+        )
+    };
+
+    // Hide MainWindow for capture and record Island as hidden by this capture.
+    let (req, rx) = make_req(DesktopSurface::MainWindow, false);
+    state.apply_surface_request(req);
+    assert!(rx.try_recv().unwrap().is_ok());
+    state.islands.suspend();
+    state.hidden.insert(DesktopSurface::Island, (capture, true));
+    assert!(!state.is_visible());
+    assert!(!state.island_visible());
+
+    // Open the fullscreen editor overlay.
+    state.show_editor();
+    assert!(state.editor_visible());
+
+    // Worker calls restore_capture_surfaces() on the first stroke (CommitSelection -> select).
+    // MainWindow and hidden Island MUST remain deferred while the fullscreen editor is open
+    // so they never steal focus or flash over the editor.
+    let (req, rx) = make_req(DesktopSurface::MainWindow, true);
+    state.apply_surface_request(req);
+    assert!(rx.try_recv().unwrap().is_ok());
+    let (req, rx) = make_req(DesktopSurface::Island, true);
+    state.apply_surface_request(req);
+    assert!(rx.try_recv().unwrap().is_ok());
+    assert!(!state.is_visible());
+    assert!(state.resume_main_window);
+    assert!(state.resume_islands);
+
+    // Closing the editor resumes the deferred MainWindow cleanly.
+    state.close_editor();
+    assert!(!state.editor_visible());
+    assert!(state.is_visible());
+    assert!(!state.resume_main_window);
+    assert!(!state.resume_islands);
+}

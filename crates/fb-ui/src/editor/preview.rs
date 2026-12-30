@@ -3,7 +3,7 @@
 
 use super::language_card::has_language_drawer;
 use super::*;
-use rune::{LineCap, Path, Shape, canvas};
+use rune::{LineCap, LineJoin, Path, Shape, StrokeStyle, canvas};
 
 pub(super) fn shift_rect(r: RectPx, dx: i32, dy: i32, size: (u32, u32)) -> RectPx {
     RectPx::new(
@@ -298,14 +298,136 @@ pub(super) fn magnifier_loupe(state: &EditorSnapshot, layout: CanvasLayout) -> E
         ))
 }
 
+const TEXT_CORNERS: [(i32, i32, Cursor); 4] = [
+    (-1, -1, Cursor::ResizeNwse),
+    (1, -1, Cursor::ResizeNesw),
+    (1, 1, Cursor::ResizeNwse),
+    (-1, 1, Cursor::ResizeNesw),
+];
+
+fn resize_rect_corner(
+    origin: RectPx,
+    dir: (i32, i32),
+    delta: (i32, i32),
+    bounds: RectPx,
+    min_size: (u32, u32),
+) -> RectPx {
+    let (dir_x, dir_y) = dir;
+    let (dx, dy) = delta;
+    let (min_w, min_h) = min_size;
+    let b_left = bounds.x;
+    let b_top = bounds.y;
+    let b_right = bounds.x.saturating_add(bounds.width as i32);
+    let b_bottom = bounds.y.saturating_add(bounds.height as i32);
+    let eff_min_w = min_w.min(bounds.width).max(1) as i32;
+    let eff_min_h = min_h.min(bounds.height).max(1) as i32;
+    let orig_right = origin.x.saturating_add(origin.width as i32);
+    let orig_bottom = origin.y.saturating_add(origin.height as i32);
+    let (left, right) = if dir_x < 0 {
+        let max_left = orig_right.saturating_sub(eff_min_w).max(b_left);
+        ((origin.x + dx).clamp(b_left, max_left), orig_right)
+    } else {
+        let min_right = origin.x.saturating_add(eff_min_w).min(b_right);
+        (origin.x, (orig_right + dx).clamp(min_right, b_right))
+    };
+    let (top, bottom) = if dir_y < 0 {
+        let max_top = orig_bottom.saturating_sub(eff_min_h).max(b_top);
+        ((origin.y + dy).clamp(b_top, max_top), orig_bottom)
+    } else {
+        let min_bottom = origin.y.saturating_add(eff_min_h).min(b_bottom);
+        (origin.y, (orig_bottom + dy).clamp(min_bottom, b_bottom))
+    };
+    RectPx::new(
+        left,
+        top,
+        u32::try_from(right.saturating_sub(left))
+            .unwrap_or(1)
+            .max(1),
+        u32::try_from(bottom.saturating_sub(top))
+            .unwrap_or(1)
+            .max(1),
+    )
+}
+
+fn dashed_box_outline(key: String, w: f32, h: f32) -> El {
+    let bw = w.max(4.0);
+    let bh = h.max(4.0);
+    let stroke_style = StrokeStyle::new()
+        .with_cap(LineCap::Butt)
+        .with_join(LineJoin::Miter)
+        .with_dash_array([4.5, 3.5]);
+    let outline = Shape::new()
+        .stroke_styled(
+            [
+                [0.75, 0.75],
+                [bw - 0.75, 0.75],
+                [bw - 0.75, bh - 0.75],
+                [0.75, bh - 0.75],
+            ],
+            true,
+            1.25,
+            stroke_style,
+            Color::srgba_u8(188, 188, 188, 228),
+        )
+        .view_box(bw, bh);
+    canvas(outline).key(key).absolute(0.0, 0.0).size(bw, bh)
+}
+
 fn annotation_display_metrics(scale_percent: u32) -> (f32, f32, f32, f32, f32) {
     let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let rect_border_px = (2.5 * dpi).round().max(2.0);
     let stroke_px = (3.0 * dpi).round().max(3.0);
-    let head_min_px = 10.0 * dpi;
-    let head_max_px = 28.0 * dpi;
-    let font_px = (16.0 * dpi).round().clamp(14.0, 64.0);
+    let head_min_px = 15.0 * dpi;
+    let head_max_px = 36.0 * dpi;
+    let font_px = (20.0 * dpi).round().clamp(16.0, 72.0);
     (rect_border_px, stroke_px, head_min_px, head_max_px, font_px)
+}
+
+fn tapered_arrow_polygon(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dpi: f32,
+    head_min_px: f32,
+    head_max_px: f32,
+) -> Option<[[f32; 2]; 6]> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 1e-3 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+    let head_len = (len * 0.22).clamp(head_min_px, head_max_px).min(len * 0.52);
+    let head_half_w = (head_len * 0.44).max(3.0 * dpi);
+    let neck_dist = head_len * 0.80;
+    let neck_half_w = (head_half_w * 0.34)
+        .clamp(2.4 * dpi, 6.2 * dpi)
+        .min(head_half_w * 0.65);
+    Some([
+        [x1, y1],
+        [
+            x1 - ux * head_len + nx * head_half_w,
+            y1 - uy * head_len + ny * head_half_w,
+        ],
+        [
+            x1 - ux * neck_dist + nx * neck_half_w,
+            y1 - uy * neck_dist + ny * neck_half_w,
+        ],
+        [x0, y0],
+        [
+            x1 - ux * neck_dist - nx * neck_half_w,
+            y1 - uy * neck_dist - ny * neck_half_w,
+        ],
+        [
+            x1 - ux * head_len - nx * head_half_w,
+            y1 - uy * head_len - ny * head_half_w,
+        ],
+    ])
 }
 
 fn render_live_annotation(
@@ -319,6 +441,7 @@ fn render_live_annotation(
 ) -> El {
     let (rect_border_px, stroke_px, head_min_px, head_max_px, font_px) =
         annotation_display_metrics(display_scale_percent);
+    let dpi = (display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let red = Color::srgb(0xFF4741);
     match mark {
         LiveAnnotation::Rectangle(r) => {
@@ -339,22 +462,22 @@ fn render_live_annotation(
             el().key(key).absolute(x, y).size(w, h).fill(Color::BLACK)
         }
         LiveAnnotation::Arrow { start, end } => {
-            let x0 = inset_x + start.0 as f32 * scale;
-            let y0 = start.1 as f32 * scale;
-            let x1 = inset_x + end.0 as f32 * scale;
-            let y1 = end.1 as f32 * scale;
-            let dx_px = (end.0 - start.0) as f32;
-            let dy_px = (end.1 - start.1) as f32;
-            let len_px = dx_px.hypot(dy_px).max(1.0);
-            let head = (len_px * 0.24).clamp(head_min_px, head_max_px) * scale;
-            let (ux, uy) = (dx_px / len_px, dy_px / len_px);
-            let stroke_vp = (stroke_px * scale).max(1.5);
-            let mut shape = Shape::new().line([x0, y0], [x1, y1], stroke_vp, LineCap::Round, red);
-            for side in [-1.0_f32, 1.0_f32] {
-                let hx = x1 - head * (ux + side * uy * 0.45);
-                let hy = y1 - head * (uy - side * ux * 0.45);
-                shape = shape.line([hx, hy], [x1, y1], stroke_vp, LineCap::Round, red);
-            }
+            let Some(poly) = tapered_arrow_polygon(
+                start.0 as f32,
+                start.1 as f32,
+                end.0 as f32,
+                end.1 as f32,
+                dpi,
+                head_min_px,
+                head_max_px,
+            ) else {
+                return el();
+            };
+            let pts: Vec<[f32; 2]> = poly
+                .into_iter()
+                .map(|[px, py]| [inset_x + px * scale, py * scale])
+                .collect();
+            let shape = Shape::new().fill(pts, red);
             canvas(shape.view_box(grid_w.max(1.0), grid_h.max(1.0)))
                 .key(key)
                 .absolute(0.0, 0.0)
@@ -389,15 +512,20 @@ fn render_live_annotation(
         LiveAnnotation::Text { rect, text: value } => {
             let x = inset_x + rect.x as f32 * scale;
             let y = rect.y as f32 * scale;
-            let max_w = (grid_w - x).max(40.0);
-            let font_vp = (font_px * scale).clamp(11.0, 48.0);
-            el().key(key).absolute(x, y).w(max_w).child(
-                text(value)
-                    .font(TextStyle::new(font_vp, 500.))
-                    .color(Color::srgb(0xE6361E))
-                    .wrap()
-                    .w_full(),
-            )
+            let w = (rect.width as f32 * scale).max(24.0);
+            let h = (rect.height as f32 * scale).max(20.0);
+            let font_vp = (font_px * scale).clamp(11.0, 56.0);
+            el().key(key)
+                .absolute(x, y)
+                .size(w, h)
+                .padding((6.0 * dpi * scale).max(2.0))
+                .child(
+                    text(value)
+                        .font(TextStyle::new(font_vp, 500.))
+                        .color(red)
+                        .wrap()
+                        .w_full(),
+                )
         }
     }
 }
@@ -519,8 +647,14 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
     let mut grid = el()
         .key("editor-pixel-grid")
         .absolute(layout.grid_x, layout.grid_y)
-        .size(layout.grid_w, layout.grid_h)
-        .pixels(&state.preview_image)
+        .size(layout.grid_w, layout.grid_h);
+    // While selecting with a live fullscreen capture, `editor-frozen-backdrop` already renders
+    // the frozen desktop directly behind `editor-pixel-grid` so we avoid drawing the full-screen
+    // texture twice or swapping it out on the first stroke.
+    if !state.selecting || state.display_extent.0 == 0 {
+        grid = grid.pixels(&state.preview_image);
+    }
+    grid = grid
         .cursor(cursor)
         .hit()
         .on_pointer_move_local(move |s: &mut EditorOverlayState, ev, _: &mut Tx| {
@@ -591,8 +725,28 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             }
         })
         .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
-            if !s.screenshot_available() || s.has_modal() || s.draft_rect.is_some() {
+            if !s.screenshot_available() || s.has_modal() {
                 return;
+            }
+            if s.dismissed_draft_on_down {
+                if drag.cancelled() || matches!(drag.phase, rune::Phase::Up) {
+                    s.dismissed_draft_on_down = false;
+                }
+                return;
+            }
+            if s.draft_rect.is_some() {
+                if matches!(drag.phase, rune::Phase::Down) {
+                    tx.instant();
+                    let has_text = !s.draft.text.trim().is_empty();
+                    s.finish_text(has_text);
+                    s.dismissed_draft_on_down = true;
+                }
+                return;
+            }
+            if s.drawing_annotation || matches!(drag.phase, rune::Phase::Down) {
+                // Snap live annotation mount, pending handoff, selection highlight, and inline
+                // text box creation so nothing fades in from opacity 0 on press or release.
+                tx.instant();
             }
             if drag.cancelled() {
                 s.dragging_selection = false;
@@ -658,12 +812,14 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             }
                             // Drawing directly on top of the frozen selection with zero reload
                             if s.tool() == EditorTool::Text {
-                                let w = 180u32
-                                    .min(r.width.saturating_sub((start_pt.0 - r.x) as u32))
-                                    .max(24);
-                                let h = 28u32
-                                    .min(r.height.saturating_sub((start_pt.1 - r.y) as u32))
-                                    .max(20);
+                                let dpi = (s.display_scale_percent.max(100) as f32 / 100.0)
+                                    .clamp(1.0, 4.0);
+                                let default_w = (120.0 * dpi).round() as u32;
+                                let default_h = (48.0 * dpi).round() as u32;
+                                let avail_w = r.width.saturating_sub((start_pt.0 - r.x) as u32);
+                                let avail_h = r.height.saturating_sub((start_pt.1 - r.y) as u32);
+                                let w = default_w.min(avail_w).max(24.min(avail_w).max(1));
+                                let h = default_h.min(avail_h).max(24.min(avail_h).max(1));
                                 s.start_text(RectPx::new(start_pt.0, start_pt.1, w, h), tx);
                                 return;
                             }
@@ -705,12 +861,13 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     return;
                 }
                 if s.tool() == EditorTool::Text {
-                    let w = 180u32
-                        .min(source.0.saturating_sub(start_pt.0 as u32))
-                        .max(24);
-                    let h = 28u32
-                        .min(source.1.saturating_sub(start_pt.1 as u32))
-                        .max(20);
+                    let dpi = (s.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
+                    let default_w = (120.0 * dpi).round() as u32;
+                    let default_h = (48.0 * dpi).round() as u32;
+                    let avail_w = source.0.saturating_sub(start_pt.0 as u32);
+                    let avail_h = source.1.saturating_sub(start_pt.1 as u32);
+                    let w = default_w.min(avail_w).max(24.min(avail_w).max(1));
+                    let h = default_h.min(avail_h).max(24.min(avail_h).max(1));
                     s.start_text(RectPx::new(start_pt.0, start_pt.1, w, h), tx);
                     return;
                 }
@@ -915,19 +1072,90 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             .child(el().absolute(cx, 0.0).size(1.0, layout.grid_h).fill(guide));
     }
 
-    // Selected annotation highlight in editing mode
-    if !state.selecting && state.tool() == EditorTool::Select && state.selected_mark.is_some() {
+    // Selected annotation highlight in editing mode (text annotations use the reference
+    // dashed bounding box with 4 circular corner resize handles; other marks keep the mint frame).
+    if !state.selecting
+        && state.tool() == EditorTool::Select
+        && let Some(mark) = state
+            .preview_annotations
+            .iter()
+            .copied()
+            .find(|m| Some(m.id) == state.selected_mark)
+    {
         let r = state.selection;
         let x = inset_x + r.x as f32 * scale;
         let y = r.y as f32 * scale;
-        let (w, h) = (r.width as f32 * scale, r.height as f32 * scale);
-        for (left, top, a, b) in [
-            (x, y, w, 2.),
-            (x, y + h - 2., w, 2.),
-            (x, y, 2., h),
-            (x + w - 2., y, 2., h),
-        ] {
-            grid = grid.child(el().absolute(left, top).size(a, b).fill(theme::hud_mint()));
+        let (w, h) = (
+            (r.width as f32 * scale).max(16.0),
+            (r.height as f32 * scale).max(16.0),
+        );
+        if mark.is_text() {
+            let dpi = (state.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
+            let min_w = (44.0 * dpi).round() as u32;
+            let min_h = (28.0 * dpi).round() as u32;
+            let bounds = RectPx::new(0, 0, source.0, source.1);
+            grid = grid.child(
+                el().key("selected-text-box")
+                    .absolute(x, y)
+                    .size(w, h)
+                    .child(dashed_box_outline("selected-text-border".to_owned(), w, h)),
+            );
+            for (idx, (dir_x, dir_y, handle_cursor)) in TEXT_CORNERS.into_iter().enumerate() {
+                let hx = if dir_x < 0 { x - 5.0 } else { x + w - 5.0 };
+                let hy = if dir_y < 0 { y - 5.0 } else { y + h - 5.0 };
+                let mark_id = mark.id();
+                let mark_rect = mark.rect();
+                grid = grid.child(
+                    el().key(format!("selected-text-handle-{idx}"))
+                        .absolute(hx, hy)
+                        .size(10.0, 10.0)
+                        .radius(5.0)
+                        .fill(Color::WHITE)
+                        .border(1.5, Color::srgba_u8(115, 115, 115, 240))
+                        .shadow(1.0, 4.0, Color::BLACK.alpha(0.35))
+                        .cursor(handle_cursor)
+                        .hit()
+                        .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
+                            tx.instant();
+                            if drag.cancelled() {
+                                if let Some(origin) = s.text_resize_origin.take() {
+                                    s.selection = origin;
+                                }
+                                return;
+                            }
+                            if matches!(drag.phase, rune::Phase::Down) {
+                                s.text_resize_origin = Some(s.selection);
+                                return;
+                            }
+                            let origin = s.text_resize_origin.unwrap_or(mark_rect);
+                            let dx_px = (drag.dx / scale.max(1e-3)).round() as i32;
+                            let dy_px = (drag.dy / scale.max(1e-3)).round() as i32;
+                            let next = resize_rect_corner(
+                                origin,
+                                (dir_x, dir_y),
+                                (dx_px, dy_px),
+                                bounds,
+                                (min_w, min_h),
+                            );
+                            s.selection = next;
+                            if matches!(drag.phase, rune::Phase::Up) {
+                                s.text_resize_origin = None;
+                                if next != mark_rect {
+                                    s.queue(EditorCommand::ResizeAnnotation(mark_id, next));
+                                }
+                            }
+                        }),
+                );
+            }
+        } else {
+            for (left, top, a, b) in [
+                (x, y, w, 2.),
+                (x, y + h - 2., w, 2.),
+                (x, y, 2., h),
+                (x + w - 2., y, 2., h),
+            ] {
+                grid = grid.child(el().absolute(left, top).size(a, b).fill(theme::hud_mint()));
+            }
         }
     }
 
@@ -957,79 +1185,101 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
         ));
     }
 
-    // Inline on-canvas text editor right at the clicked location
+    // Inline on-canvas transparent dashed text editor with 4 circular corner resize handles.
     if let Some(rect) = state.draft_rect {
         let (_, _, _, _, font_px) = annotation_display_metrics(state.display_scale_percent);
-        let font_vp = (font_px * scale).clamp(11.0, 48.0);
-        let box_w = (rect.width as f32 * scale).clamp(168.0, (layout.grid_w - 16.0).max(168.0));
-        let box_h = (font_vp * 1.45 + 10.0).max(32.0);
-        let bx =
-            (inset_x + rect.x as f32 * scale).clamp(4.0, (layout.grid_w - box_w - 4.0).max(4.0));
-        let by = (rect.y as f32 * scale).clamp(4.0, (layout.grid_h - box_h - 4.0).max(4.0));
-        let action_y = if by + box_h + 30.0 <= layout.grid_h {
-            by + box_h + 4.0
+        let dpi = (state.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
+        let font_vp = (font_px * scale).clamp(11.0, 56.0);
+        let box_w = (rect.width as f32 * scale).clamp(24.0, (layout.grid_w - 8.0).max(24.0));
+        let box_h = (rect.height as f32 * scale).clamp(20.0, (layout.grid_h - 8.0).max(20.0));
+        let bx = (inset_x + rect.x as f32 * scale).clamp(0.0, (layout.grid_w - box_w).max(0.0));
+        let by = (rect.y as f32 * scale).clamp(0.0, (layout.grid_h - box_h).max(0.0));
+        let pad_vp = (6.0 * dpi * scale).max(2.0);
+        let bounds = if state.selecting {
+            state
+                .draft_crop
+                .or(state.crop)
+                .unwrap_or_else(|| RectPx::new(0, 0, source.0, source.1))
         } else {
-            (by - 30.0).max(4.0)
+            RectPx::new(0, 0, source.0, source.1)
         };
-        grid = grid
-            .child(
-                el().absolute(bx, by)
-                    .size(box_w, box_h)
-                    .radius(6.0)
-                    .fill(Color::srgba_u8(255, 255, 255, 232))
-                    .border(1.5, theme::hud_mint())
-                    .shadow(4.0, 14.0, Color::BLACK.alpha(0.32))
-                    .child(
-                        rune::text_input(&state.draft, TextStyle::new(font_vp, 500.))
-                            .key("editor-draft")
-                            .label("标注文字")
-                            .single_line()
-                            .w_full()
-                            .h_full()
-                            .padding(5.0)
-                            .color(Color::srgb(0xE6361E))
-                            .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
-                            .on_submit(|s: &mut EditorSnapshot, _| s.finish_text(true)),
-                    ),
-            )
-            .child(
-                row()
-                    .absolute(bx, action_y)
-                    .h(26.0)
-                    .radius(8.0)
-                    .fill(theme::hud_surface().alpha(0.94))
-                    .border(1.0, Color::WHITE.alpha(0.16))
-                    .center_y()
-                    .padding(3.0)
-                    .gap(4.0)
-                    .child(
-                        el().key("editor-draft-apply")
-                            .role("button")
-                            .label("添加文字标注")
-                            .size(44.0, 20.0)
-                            .radius(6.0)
-                            .center()
-                            .fill(theme::hud_mint())
-                            .hover_fill(theme::hud_mint_hover())
-                            .cursor(Cursor::Pointer)
-                            .hit()
-                            .child(theme::label("添加", 11.0, 650., Color::BLACK))
-                            .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(true)),
-                    )
-                    .child(
-                        el().key("editor-draft-cancel")
-                            .role("button")
-                            .label("取消文字输入")
-                            .size(44.0, 20.0)
-                            .radius(6.0)
-                            .center()
-                            .hover_fill(Color::WHITE.alpha(0.12))
-                            .cursor(Cursor::Pointer)
-                            .hit()
-                            .child(theme::label("取消", 11.0, 500., theme::hud_ink_secondary()))
-                            .on_press(|s: &mut EditorSnapshot, _: &mut Tx| s.finish_text(false)),
-                    ),
+        let min_w = (44.0 * dpi).round() as u32;
+        let min_h = (28.0 * dpi).round() as u32;
+        grid = grid.child(
+            el().key("editor-draft-box")
+                .absolute(bx, by)
+                .size(box_w, box_h)
+                .child(dashed_box_outline(
+                    "editor-draft-border".to_owned(),
+                    box_w,
+                    box_h,
+                ))
+                .child(
+                    rune::text_input(&state.draft, TextStyle::new(font_vp, 500.))
+                        .key("editor-draft")
+                        .label("标注文字")
+                        .w_full()
+                        .h_full()
+                        .padding(pad_vp)
+                        .color(Color::srgb(0xFF4741))
+                        .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
+                        .on_submit(|s: &mut EditorSnapshot, tx: &mut Tx| {
+                            tx.instant();
+                            s.finish_text(true);
+                        }),
+                ),
+        );
+        for (idx, (dir_x, dir_y, handle_cursor)) in TEXT_CORNERS.into_iter().enumerate() {
+            let hx = if dir_x < 0 {
+                bx - 5.0
+            } else {
+                bx + box_w - 5.0
+            };
+            let hy = if dir_y < 0 {
+                by - 5.0
+            } else {
+                by + box_h - 5.0
+            };
+            grid = grid.child(
+                el().key(format!("editor-draft-handle-{idx}"))
+                    .absolute(hx, hy)
+                    .size(10.0, 10.0)
+                    .radius(5.0)
+                    .fill(Color::WHITE)
+                    .border(1.5, Color::srgba_u8(115, 115, 115, 240))
+                    .shadow(1.0, 4.0, Color::BLACK.alpha(0.35))
+                    .cursor(handle_cursor)
+                    .hit()
+                    .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
+                        tx.instant();
+                        if drag.cancelled() {
+                            if let Some(origin) = s.text_resize_origin.take() {
+                                s.draft_rect = Some(origin);
+                            }
+                            return;
+                        }
+                        if matches!(drag.phase, rune::Phase::Down) {
+                            s.text_resize_origin = s.draft_rect;
+                            return;
+                        }
+                        let Some(origin) = s.text_resize_origin.or(s.draft_rect) else {
+                            return;
+                        };
+                        let dx_px = (drag.dx / scale.max(1e-3)).round() as i32;
+                        let dy_px = (drag.dy / scale.max(1e-3)).round() as i32;
+                        s.draft_rect = Some(resize_rect_corner(
+                            origin,
+                            (dir_x, dir_y),
+                            (dx_px, dy_px),
+                            bounds,
+                            (min_w, min_h),
+                        ));
+                        if matches!(drag.phase, rune::Phase::Up) {
+                            s.text_resize_origin = None;
+                        }
+                    }),
             );
+        }
     }
 
     // In-place translated text block overlays painted right over original text bounding boxes
@@ -1169,15 +1419,7 @@ pub(super) fn selection_chrome(state: &EditorSnapshot, layout: CanvasLayout) -> 
     } else {
         theme::hud_mint()
     };
-    let mut layer = el().w_full().h_full();
-    for (left, top, bw, bh) in [
-        (x, y, w, 2.0),
-        (x, y + h - 2.0, w, 2.0),
-        (x, y, 2.0, h),
-        (x + w - 2.0, y, 2.0, h),
-    ] {
-        layer = layer.child(el().absolute(left, top).size(bw, bh).fill(stroke));
-    }
+    let mut layer = el().key("editor-selection-chrome").w_full().h_full();
     for (i, (a, b)) in GRIPS.iter().enumerate() {
         layer = layer.child(
             el().key(format!("crop-grip-{i}"))

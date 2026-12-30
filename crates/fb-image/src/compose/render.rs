@@ -652,9 +652,9 @@ fn annotation_metrics(scale_percent: u32) -> (i32, f32, f32, f32, u32) {
     let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let rect_border_px = (2.5 * dpi).round().max(2.0) as i32;
     let stroke_px = (3.0 * dpi).round().max(3.0);
-    let head_min_px = 10.0 * dpi;
-    let head_max_px = 28.0 * dpi;
-    let font_px = (16.0 * dpi).round().clamp(14.0, 64.0) as u32;
+    let head_min_px = 15.0 * dpi;
+    let head_max_px = 36.0 * dpi;
+    let font_px = (20.0 * dpi).round().clamp(16.0, 72.0) as u32;
     (rect_border_px, stroke_px, head_min_px, head_max_px, font_px)
 }
 
@@ -667,6 +667,7 @@ pub(super) fn draw_annotations(
 ) -> usize {
     let (rect_border_px, stroke_px, head_min_px, head_max_px, font_px) =
         annotation_metrics(scale_percent);
+    let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let mut count = 0;
     for annotation in annotations {
         let color = match annotation.kind {
@@ -674,7 +675,7 @@ pub(super) fn draw_annotations(
             AnnotationKind::Ellipse => [255, 190, 80, 255],
             AnnotationKind::Arrow | AnnotationKind::DirectedArrow { .. } => [255, 71, 65, 255],
             AnnotationKind::Brush | AnnotationKind::Freehand(_) => [255, 71, 65, 255],
-            AnnotationKind::Text(_) => [230, 54, 30, 255],
+            AnnotationKind::Text(_) => [255, 71, 65, 255],
         };
         let rect = annotation.rect;
         match &annotation.kind {
@@ -732,7 +733,7 @@ pub(super) fn draw_annotations(
                     start.1,
                     end.0,
                     end.1,
-                    stroke_px,
+                    dpi,
                     head_min_px,
                     head_max_px,
                     color,
@@ -785,7 +786,7 @@ pub(super) fn draw_annotations(
                         y0,
                         x1,
                         y1,
-                        stroke_px,
+                        dpi,
                         head_min_px,
                         head_max_px,
                         color,
@@ -798,7 +799,7 @@ pub(super) fn draw_annotations(
                 }
             }
             AnnotationKind::Text(text) => {
-                draw_annotation_text(out, row, extent, rect.x, rect.y, text, font_px, color)
+                draw_annotation_text(out, row, extent, rect, text, font_px, dpi, color)
             }
         }
         count += 1;
@@ -870,6 +871,125 @@ fn draw_capsule(
     }
 }
 
+fn tapered_arrow_polygon(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    dpi: f32,
+    head_min_px: f32,
+    head_max_px: f32,
+) -> Option<[[f32; 2]; 6]> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length < 1e-3 {
+        return None;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    let nx = -uy;
+    let ny = ux;
+    let head_len = (length * 0.22)
+        .clamp(head_min_px, head_max_px)
+        .min(length * 0.52);
+    let head_half_w = (head_len * 0.44).max(3.0 * dpi);
+    let neck_dist = head_len * 0.80;
+    let neck_half_w = (head_half_w * 0.34)
+        .clamp(2.4 * dpi, 6.2 * dpi)
+        .min(head_half_w * 0.65);
+    Some([
+        [x1, y1],
+        [
+            x1 - ux * head_len + nx * head_half_w,
+            y1 - uy * head_len + ny * head_half_w,
+        ],
+        [
+            x1 - ux * neck_dist + nx * neck_half_w,
+            y1 - uy * neck_dist + ny * neck_half_w,
+        ],
+        [x0, y0],
+        [
+            x1 - ux * neck_dist - nx * neck_half_w,
+            y1 - uy * neck_dist - ny * neck_half_w,
+        ],
+        [
+            x1 - ux * head_len - nx * head_half_w,
+            y1 - uy * head_len - ny * head_half_w,
+        ],
+    ])
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let [xi, yi] = poly[i];
+        let [xj, yj] = poly[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi;
+            if px < x_intersect {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// 4x4 supersampled anti-aliased polygon fill matching Rune's GPU `Shape::fill`.
+fn fill_polygon_aa(
+    out: &mut [u8],
+    row: usize,
+    extent: PixelExtent,
+    poly: &[[f32; 2]],
+    color: [u8; 4],
+) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &[vx, vy] in poly {
+        min_x = min_x.min(vx);
+        min_y = min_y.min(vy);
+        max_x = max_x.max(vx);
+        max_y = max_y.max(vy);
+    }
+    let x0 = (min_x.floor() as i32 - 1).max(0);
+    let y0 = (min_y.floor() as i32 - 1).max(0);
+    let x1 = (max_x.ceil() as i32 + 1).min(extent.width.saturating_sub(1) as i32);
+    let y1 = (max_y.ceil() as i32 + 1).min(extent.height.saturating_sub(1) as i32);
+    const SAMPLES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let mut hits = 0u32;
+            for &sy in &SAMPLES {
+                let fy = py as f32 + sy;
+                for &sx in &SAMPLES {
+                    if point_in_polygon(px as f32 + sx, fy, poly) {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                let alpha = ((hits * u32::from(color[3]) + 8) / 16).min(255) as u8;
+                blend_pixel(
+                    out,
+                    row,
+                    extent,
+                    px,
+                    py,
+                    [color[0], color[1], color[2], alpha],
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_arrow(
     out: &mut [u8],
@@ -879,25 +999,21 @@ fn draw_arrow(
     y0: i32,
     x1: i32,
     y1: i32,
-    stroke_px: f32,
+    dpi: f32,
     head_min_px: f32,
     head_max_px: f32,
     color: [u8; 4],
 ) {
-    let dx = (x1 - x0) as f32;
-    let dy = (y1 - y0) as f32;
-    let length = dx.hypot(dy).max(1.0);
-    let head = (length * 0.24).clamp(head_min_px, head_max_px);
-    let (ux, uy) = (dx / length, dy / length);
-    draw_capsule(
-        out, row, extent, x0 as f32, y0 as f32, x1 as f32, y1 as f32, stroke_px, color,
-    );
-    for side in [-1.0_f32, 1.0_f32] {
-        let hx = x1 as f32 - head * (ux + side * uy * 0.45);
-        let hy = y1 as f32 - head * (uy - side * ux * 0.45);
-        draw_capsule(
-            out, row, extent, hx, hy, x1 as f32, y1 as f32, stroke_px, color,
-        );
+    if let Some(poly) = tapered_arrow_polygon(
+        x0 as f32,
+        y0 as f32,
+        x1 as f32,
+        y1 as f32,
+        dpi,
+        head_min_px,
+        head_max_px,
+    ) {
+        fill_polygon_aa(out, row, extent, &poly, color);
     }
 }
 
@@ -958,36 +1074,54 @@ fn draw_annotation_text(
     out: &mut [u8],
     row: usize,
     extent: PixelExtent,
-    x: i32,
-    y: i32,
+    rect: fb_core::RectPx,
     text: &str,
     font_px: u32,
+    dpi: f32,
     color: [u8; 4],
 ) {
-    let available = extent.width.saturating_sub(x.max(0) as u32);
-    if let Some(renderer) = SIZED_GLYPHS.get()
-        && let Some((w, h, mask)) = renderer(text, available, font_px)
-    {
-        for (i, alpha) in mask.into_iter().take(w as usize * h as usize).enumerate() {
-            if alpha == 0 {
-                continue;
-            }
-            let px = x + i as i32 % w as i32;
-            let py = y + i as i32 / w as i32;
-            if px < 0 || py < 0 || px >= extent.width as i32 || py >= extent.height as i32 {
-                continue;
-            }
-            let dst = py as usize * row + px as usize * 4;
-            for ch in 0..3 {
-                out[dst + ch] = ((u32::from(color[ch]) * u32::from(alpha)
-                    + u32::from(out[dst + ch]) * (255 - u32::from(alpha)))
-                    / 255) as u8;
-            }
-            out[dst + 3] = 255;
+    let pad = (6.0 * dpi).round() as i32;
+    let inner_x = rect.x.saturating_add(pad);
+    let inner_y = rect.y.saturating_add(pad);
+    let max_from_extent = extent.width.saturating_sub(inner_x.max(0) as u32);
+    let box_inner_w = rect.width.saturating_sub((pad * 2) as u32).max(1);
+    let wrap_w = box_inner_w.min(max_from_extent.max(1));
+    let lines = wrap_overlay_text(text, wrap_w, font_px);
+    let clip = ClipRect {
+        x0: rect.x.max(0),
+        y0: rect.y.max(0),
+        x1: rect
+            .x
+            .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX))
+            .min(i32::try_from(extent.width).unwrap_or(i32::MAX)),
+        y1: rect
+            .y
+            .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX))
+            .min(i32::try_from(extent.height).unwrap_or(i32::MAX)),
+    };
+    let mut cursor_y = inner_y;
+    let gap = (2.0 * dpi).round().max(2.0) as u32;
+    for line in &lines {
+        if cursor_y >= clip.y1 {
+            break;
         }
-        return;
+        let rendered = SIZED_GLYPHS
+            .get()
+            .and_then(|render| render(line, wrap_w, font_px))
+            .or_else(|| GLYPHS.get().and_then(|render| render(line, wrap_w)));
+        match rendered {
+            Some((w, h, mask)) if w > 0 && h > 0 => {
+                blit_mask_clipped(
+                    out, row, extent, inner_x, cursor_y, w, h, &mask, color, clip,
+                );
+                cursor_y = cursor_y.saturating_add(h.saturating_add(gap) as i32);
+            }
+            _ => {
+                draw_bitmap_text_clipped(out, row, extent, inner_x, cursor_y, line, color, clip);
+                cursor_y = cursor_y.saturating_add(7 + gap as i32);
+            }
+        }
     }
-    draw_text_at(out, row, extent, x, y, text, color);
 }
 
 fn draw_text_at(
@@ -1169,13 +1303,14 @@ mod tests {
     fn annotation_metrics_scale_consistently_with_display_dpi() {
         let m100 = annotation_metrics(100);
         let m150 = annotation_metrics(150);
-        assert_eq!(m100, (3, 3.0, 10.0, 28.0, 16));
-        assert_eq!(m150, (4, 5.0, 15.0, 42.0, 24));
+        assert_eq!(m100, (3, 3.0, 15.0, 36.0, 20));
+        assert_eq!(m150, (4, 5.0, 22.5, 54.0, 30));
 
-        // Verify a 150% DPI rectangle renders a 4px border and a 5px arrow shaft.
-        let extent = PixelExtent::new(64, 64);
-        let row = 64 * 4;
-        let mut buf = vec![0u8; 64 * 64 * 4];
+        // Verify a 150% DPI rectangle renders a 4px border and a tapered filled arrow widens
+        // monotonically from tail toward the arrowhead.
+        let extent = PixelExtent::new(160, 96);
+        let row = 160 * 4;
+        let mut buf = vec![0u8; 160 * 96 * 4];
         let annotations = vec![
             Annotation {
                 id: 1,
@@ -1185,10 +1320,10 @@ mod tests {
             Annotation {
                 id: 2,
                 kind: AnnotationKind::DirectedArrow {
-                    start: (10, 48),
-                    end: (54, 48),
+                    start: (10, 64),
+                    end: (146, 64),
                 },
-                rect: fb_core::RectPx::new(10, 48, 45, 1),
+                rect: fb_core::RectPx::new(10, 44, 137, 41),
             },
         ];
         assert_eq!(
@@ -1197,15 +1332,17 @@ mod tests {
         );
         // Rectangle top border covers y = 4, 5, 6, 7 (4px thick) and leaves y = 8 untouched.
         for y in 4..8 {
-            let idx = (y * 64 + 12) * 4;
+            let idx = (y * 160 + 12) * 4;
             assert_eq!(&buf[idx..idx + 4], &[255, 71, 65, 255], "row {y}");
         }
-        assert_eq!(buf[(8 * 64 + 12) * 4], 0);
-        // Arrow shaft at x = 26 spans 5px vertically around y = 48.
-        let shaft_rows = (44..=52).filter(|&y| buf[(y * 64 + 26) * 4] > 128).count();
+        assert_eq!(buf[(8 * 160 + 12) * 4], 0);
+        let red_span = |x: usize| (32..96).filter(|&y| buf[(y * 160 + x) * 4] > 128).count();
+        let tail_span = red_span(24);
+        let mid_span = red_span(84);
+        let head_span = red_span(122);
         assert!(
-            (4..=6).contains(&shaft_rows),
-            "expected ~5px shaft at 150% DPI, got {shaft_rows}"
+            tail_span < mid_span && mid_span < head_span,
+            "expected tapered arrow tail ({tail_span}) < mid ({mid_span}) < head ({head_span})"
         );
     }
 }

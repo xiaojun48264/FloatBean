@@ -322,6 +322,26 @@ impl EditorSession {
         Ok(())
     }
 
+    pub fn resize_annotation(&mut self, id: u64, rect: RectPx) -> Result<(), EditError> {
+        self.ensure_active()?;
+        if rect.width == 0 || rect.height == 0 {
+            return Err(EditError::ZeroAreaSelection);
+        }
+        if !rect_within_extent(rect, self.extent) {
+            return Err(EditError::OutOfBounds);
+        }
+        let mark = self
+            .annotations
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(EditError::OutOfBounds)?;
+        if mark.rect != rect {
+            mark.rect = rect;
+            self.commit_edit(InvalidationReason::AnnotationChanged);
+        }
+        Ok(())
+    }
+
     pub fn remove_annotation(&mut self, id: u64) -> Result<(), EditError> {
         self.ensure_active()?;
         let Some(index) = self

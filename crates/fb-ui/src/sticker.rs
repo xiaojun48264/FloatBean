@@ -118,8 +118,19 @@ pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
         .h_full()
         .pixels(image)
         .border(1., theme::card_ink_primary().alpha(0.18))
+        .cursor(rune::Cursor::Grab)
         .hit()
-        .window_drag_thresholded()
+        .on_drag(|_: &mut View, drag, tx: &mut Tx| {
+            // `window_drag_thresholded()` is ignored by Rune whenever the same node also
+            // handles `on_double_press`. Start the OS window move explicitly once pointer
+            // travel crosses the drag threshold so dragging and double-click zoom reset coexist.
+            if !drag.cancelled()
+                && matches!(drag.phase, rune::Phase::Move)
+                && drag.dx.hypot(drag.dy) >= 3.0
+            {
+                tx.drag_window();
+            }
+        })
         .on_secondary_press(|s: &mut View, _, _| s.toggle_menu())
         .on_double_press(|s: &mut View, _: &mut Tx| s.zoom(1.0))
         .on_wheel(|s: &mut View, wheel: rune::WheelEvent, _: &mut Tx| {
@@ -568,6 +579,12 @@ mod tests {
         let mut rt = rune::Runtime::new(state, view, (200.0, 100.0), rune::Env::new(false, 1.0));
         rt.frame(0.0);
         let (x, y) = rt.find("sticker-image").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 12.0, y + 6.0);
+        rt.frame(0.016);
+        assert_eq!(rt.take_titlebar_action(), Some(rune::TitlebarAction::Drag));
+        rt.pointer_up(x + 12.0, y + 6.0);
+        rt.frame(0.016);
         rt.wheel_event(rune::WheelEvent::new(0.0, 40.0).at(x, y));
         rt.frame(0.016);
         assert!(rt.state.scale > 1.0);
@@ -577,6 +594,7 @@ mod tests {
             rt.frame(0.016);
         }
         assert_eq!(rt.state.scale, 1.0);
+        assert_eq!(rt.take_titlebar_action(), None);
         rt.secondary_down(x, y);
         rt.secondary_up(x, y);
         rt.frame(0.016);

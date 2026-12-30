@@ -1,7 +1,10 @@
 //! Fullscreen PixPin-style screenshot capture scrim, floating selection-anchored toolbar,
 //! translation control bar, and optional text drawer.
 
-use super::language_card::{has_language_drawer, ocr_only_card, screenshot_translation};
+use super::language_card::{
+    OCR_CARD_HEIGHT, TRANSLATION_CARD_HEIGHT, has_language_drawer, ocr_only_card,
+    screenshot_translation,
+};
 use super::preview::{
     CanvasLayout, compute_layout, magnifier_loupe, preview_grid, selection_chrome,
 };
@@ -189,7 +192,8 @@ fn add_scrim(mut root: El, layout: CanvasLayout, dim_whole: bool) -> El {
     let (vw, vh) = layout.viewport;
     if dim_whole {
         return root.child(
-            el().absolute(0.0, 0.0)
+            el().key("editor-scrim-full")
+                .absolute(0.0, 0.0)
                 .size(vw, vh)
                 .fill(Color::BLACK.alpha(0.32)),
         );
@@ -200,16 +204,24 @@ fn add_scrim(mut root: El, layout: CanvasLayout, dim_whole: bool) -> El {
     let scrim = theme::hud_scrim();
     let right = (sx + sw).min(vw);
     let bottom = (sy + sh).min(vh);
-    for (l, t, w, h) in [
-        (0.0, 0.0, vw, sy.max(0.0)),
-        (0.0, bottom, vw, (vh - bottom).max(0.0)),
+    for (key, l, t, w, h) in [
+        ("editor-scrim-top", 0.0, 0.0, vw, sy.max(0.0)),
         (
+            "editor-scrim-bottom",
+            0.0,
+            bottom,
+            vw,
+            (vh - bottom).max(0.0),
+        ),
+        (
+            "editor-scrim-left",
             0.0,
             sy.max(0.0),
             sx.max(0.0),
             (bottom - sy.max(0.0)).max(0.0),
         ),
         (
+            "editor-scrim-right",
             right,
             sy.max(0.0),
             (vw - right).max(0.0),
@@ -217,7 +229,7 @@ fn add_scrim(mut root: El, layout: CanvasLayout, dim_whole: bool) -> El {
         ),
     ] {
         if w > 0.5 && h > 0.5 {
-            root = root.child(el().absolute(l, t).size(w, h).fill(scrim));
+            root = root.child(el().key(key).absolute(l, t).size(w, h).fill(scrim));
         }
     }
     root
@@ -239,19 +251,19 @@ fn build_floating_toolbar(
         .child(el().w(6.));
     let mut width = 12.0_f32;
 
-    if selecting_crop.is_none() {
-        bar = bar
-            .child(tool_icon_button(
-                state.tool(),
-                false,
-                "editor-tool-select",
-                "选择",
-                theme::ICON_SELECT,
-                EditorTool::Select,
-            ))
-            .child(el().w(2.));
-        width += 32.0;
-    }
+    // Keep Select, Undo, and Redo mounted across selecting -> editing so the floating toolbar
+    // never changes width or jumps horizontally when the first annotation commits.
+    bar = bar
+        .child(tool_icon_button(
+            state.tool(),
+            selecting_crop.is_some(),
+            "editor-tool-select",
+            "选择",
+            theme::ICON_SELECT,
+            EditorTool::Select,
+        ))
+        .child(el().w(2.));
+    width += 32.0;
 
     for (key, title, icon, tool) in [
         (
@@ -298,47 +310,51 @@ fn build_floating_toolbar(
         width += 32.0;
     }
 
-    if selecting_crop.is_none() {
-        bar = bar
-            .child(el().w(3.))
-            .child(el().size(1., 16.).fill(Color::WHITE.alpha(0.16)))
-            .child(el().w(3.))
-            .child(icon_action(
-                "editor-undo",
-                "撤销",
-                theme::ICON_UNDO,
-                theme::hud_ink_secondary(),
-                EditorCommand::Undo,
-            ))
-            .child(el().w(2.))
-            .child(icon_action(
-                "editor-redo",
-                "重做",
-                theme::ICON_REDO,
-                theme::hud_ink_secondary(),
-                EditorCommand::Redo,
-            ));
-        width += 69.0;
-        if let Some(id) = state
+    let history_tint = if selecting_crop.is_some() {
+        theme::hud_ink_secondary().alpha(0.38)
+    } else {
+        theme::hud_ink_secondary()
+    };
+    bar = bar
+        .child(el().w(3.))
+        .child(el().size(1., 16.).fill(Color::WHITE.alpha(0.16)))
+        .child(el().w(3.))
+        .child(icon_action(
+            "editor-undo",
+            "撤销",
+            theme::ICON_UNDO,
+            history_tint,
+            EditorCommand::Undo,
+        ))
+        .child(el().w(2.))
+        .child(icon_action(
+            "editor-redo",
+            "重做",
+            theme::ICON_REDO,
+            history_tint,
+            EditorCommand::Redo,
+        ));
+    width += 69.0;
+    if selecting_crop.is_none()
+        && let Some(id) = state
             .selected_mark
             .filter(|_| state.tool() == EditorTool::Select)
-        {
-            bar = bar.child(el().w(4.)).child(
-                bar_button(
-                    "delete-mark",
-                    "删",
-                    "删除标注",
-                    32.,
-                    30.,
-                    None,
-                    PillStyle::Danger,
-                )
-                .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
-                    perform(s, EditorCommand::DeleteAnnotation(id), tx);
-                }),
-            );
-            width += 36.0;
-        }
+    {
+        bar = bar.child(el().w(4.)).child(
+            bar_button(
+                "delete-mark",
+                "删",
+                "删除标注",
+                32.,
+                30.,
+                None,
+                PillStyle::Danger,
+            )
+            .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                perform(s, EditorCommand::DeleteAnnotation(id), tx);
+            }),
+        );
+        width += 36.0;
     }
 
     bar = bar
@@ -878,12 +894,22 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         .h_full()
         .fill(backdrop_fill);
 
-    // 1. Canvas image & interactive hit layer
+    // 1. Canvas image & interactive hit layer.
+    // Always keep the fullscreen frozen backdrop mounted as child 0 whenever a display capture
+    // is active, so committing the first stroke never remounts or re-uploads the backdrop texture
+    // and never shifts the child order of the scrim or crop canvas.
     let mut canvas_layer = el().key("editor-canvas").w_full().h_full();
-    if !state.selecting
-        && state.display_extent.0 > 0
-        && let Some(((bw, bh), backdrop)) = state.frozen_backdrop()
-    {
+    let backdrop_source = if state.display_extent.0 > 0 {
+        if state.selecting {
+            (!state.preview_pixels().is_empty())
+                .then(|| (state.preview_extent(), &state.preview_image))
+        } else {
+            state.frozen_backdrop()
+        }
+    } else {
+        None
+    };
+    if let Some(((bw, bh), backdrop)) = backdrop_source {
         let (dw, dh) = state.display_extent;
         let scale = (vw / dw.max(1) as f32).min(vh / dh.max(1) as f32);
         let back_w = bw as f32 * scale;
@@ -906,26 +932,27 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         state.selecting && state.crop.is_none(),
     );
 
-    // Crisp focus outline around committed crop during editing
-    if !state.selecting
-        && let Some([sx, sy, sw, sh]) = layout.selection_rect
-    {
-        let stroke = if has_overlay_or_translation {
+    // 3. Stable crop outline shared between selecting and editing so the first stroke never
+    //    changes border thickness or remounts the outline layer.
+    if let Some([sx, sy, sw, sh]) = layout.selection_rect {
+        let stroke = if (state.selecting && state.intent == CaptureIntent::Translate)
+            || has_overlay_or_translation
+        {
             theme::hud_crop_stroke()
         } else {
-            theme::hud_mint().alpha(0.85)
+            theme::hud_mint()
         };
-        for (l, t, w, h) in [
-            (sx, sy, sw, 1.5),
-            (sx, sy + sh - 1.5, sw, 1.5),
-            (sx, sy, 1.5, sh),
-            (sx + sw - 1.5, sy, 1.5, sh),
+        for (key, l, t, w, h) in [
+            ("editor-crop-border-top", sx, sy, sw, 2.0),
+            ("editor-crop-border-bottom", sx, sy + sh - 2.0, sw, 2.0),
+            ("editor-crop-border-left", sx, sy, 2.0, sh),
+            ("editor-crop-border-right", sx + sw - 2.0, sy, 2.0, sh),
         ] {
-            canvas_layer = canvas_layer.child(el().absolute(l, t).size(w, h).fill(stroke));
+            canvas_layer = canvas_layer.child(el().key(key).absolute(l, t).size(w, h).fill(stroke));
         }
     }
 
-    // 3. Selection chrome & PixPin magnifier loupe drawn crisp above the dark scrim
+    // 4. Selection handles & PixPin magnifier loupe drawn crisp above the dark scrim
     if state.selecting {
         canvas_layer = canvas_layer
             .child(selection_chrome(state, layout))
@@ -1030,7 +1057,11 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         };
         let status_w = 276.0_f32.min((vw - 24.0).max(140.0));
         let status_x = sel[0].clamp(12.0, (vw - status_w - 12.0).max(12.0));
-        let status_y = if sel[1] >= 32.0 { sel[1] - 30.0 } else { 10.0 };
+        let status_y = if sel[1] >= 28.0 {
+            sel[1] - 28.0
+        } else {
+            sel[1] + 6.0
+        };
         root = root.child(
             row()
                 .absolute(status_x, status_y)
@@ -1122,15 +1153,18 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
 
     if show_drawer {
         let card_w = 560.0_f32.min((vw - 24.0).max(320.0));
-        let card = if let Some(value) = state.combined_translation()
+        let (card, card_h) = if let Some(value) = state.combined_translation()
             && state.can_translate
         {
-            screenshot_translation(state, &value, card_w)
+            (
+                screenshot_translation(state, &value, card_w),
+                TRANSLATION_CARD_HEIGHT,
+            )
         } else {
-            ocr_only_card(state, card_w)
+            (ocr_only_card(state, card_w), OCR_CARD_HEIGHT)
         };
         let cx_pos = (sel[0] + (sel[2] - card_w) * 0.5).clamp(12.0, (vw - card_w - 12.0).max(12.0));
-        let cy_pos = next_float_y(136.0);
+        let cy_pos = next_float_y(card_h);
         root = root.child(card.absolute(cx_pos, cy_pos));
     }
 

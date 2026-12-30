@@ -557,7 +557,8 @@ fn first_annotation_commit_snaps_canvas_without_spring_redraw_and_keeps_frozen_b
 
     let full_rect = rt.presented("editor-pixel-grid").unwrap().0;
     assert_eq!(full_rect, [0.0, 0.0, 1000.0, 600.0]);
-    assert!(rt.presented("editor-frozen-backdrop").is_none());
+    assert_eq!(rt.presented("editor-frozen-backdrop").unwrap().0, full_rect);
+    let toolbar_before = rt.presented("editor-toolbar").unwrap().0;
 
     // Select Rectangle tool and draw the first stroke inside the crop.
     let (tx, ty) = rt.find("editor-tool-rectangle").unwrap();
@@ -566,9 +567,20 @@ fn first_annotation_commit_snaps_canvas_without_spring_redraw_and_keeps_frozen_b
     rt.frame(0.016);
     rt.pointer_down(250.0, 160.0);
     rt.pointer_move(420.0, 280.0);
+    rt.frame(0.016);
+    let (_, live_opacity) = rt.presented("live-annotation-draft").unwrap();
+    assert!(
+        live_opacity >= 0.99,
+        "live first stroke must render at full opacity immediately (got {live_opacity})"
+    );
     rt.pointer_up(420.0, 280.0);
     rt.frame(0.016);
     assert_eq!(rt.state.pending_live_marks_len(), 1);
+    let (_, pending_opacity) = rt.presented("pending-annotation-0").unwrap();
+    assert!(
+        pending_opacity >= 0.99,
+        "pending handoff after first stroke release must stay at full opacity without fade-in flicker (got {pending_opacity})"
+    );
     assert_eq!(
         rt.state.take_commands(),
         [EditorCommand::CommitSelection {
@@ -592,22 +604,26 @@ fn first_annotation_commit_snaps_canvas_without_spring_redraw_and_keeps_frozen_b
 
     // On the very first frame after commit, the canvas must snap immediately to the exact crop
     // rect (no spring zoom/shrink redraw from full screen), while keeping the frozen backdrop
-    // across the full screen so the region outside the crop never flashes to the live desktop.
+    // across the full screen and keeping the floating toolbar at the exact same bounds.
     rt.frame(0.016);
-    let [gx, gy, gw, gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let ([gx, gy, gw, gh], grid_opacity) = rt.presented("editor-pixel-grid").unwrap();
     assert!(
         (gx - 200.0).abs() < 0.5
             && (gy - 120.0).abs() < 0.5
             && (gw - 400.0).abs() < 0.5
-            && (gh - 240.0).abs() < 0.5,
-        "expected immediate snap to crop rect [200, 120, 400, 240], got [{gx}, {gy}, {gw}, {gh}]"
+            && (gh - 240.0).abs() < 0.5
+            && grid_opacity >= 0.99,
+        "expected immediate full-opacity snap to crop rect [200, 120, 400, 240], got [{gx}, {gy}, {gw}, {gh}] opacity={grid_opacity}"
     );
-    let backdrop_rect = rt.presented("editor-frozen-backdrop").unwrap().0;
+    let (backdrop_rect, backdrop_opacity) = rt.presented("editor-frozen-backdrop").unwrap();
     assert_eq!(backdrop_rect, full_rect);
+    assert!(backdrop_opacity >= 0.99);
+    let toolbar_after = rt.presented("editor-toolbar").unwrap().0;
+    assert_eq!(toolbar_after, toolbar_before);
     assert_eq!(rt.state.pending_live_marks_len(), 0);
     assert_eq!(rt.state.tool(), EditorTool::Rectangle);
 
-    // Starting a new capture must drop the previous capture's frozen backdrop.
+    // Starting a new capture must replace the backdrop cleanly and drop it when cleared.
     let mut next_capture = EditorSnapshot::new(1000, 600, Revision::new(4));
     next_capture.capture_id = CaptureId::new(8);
     next_capture.display_extent = (1000, 600);
@@ -615,6 +631,9 @@ fn first_annotation_commit_snaps_canvas_without_spring_redraw_and_keeps_frozen_b
     next_capture.set_screenshot_available(true);
     next_capture.set_preview_pixels(vec![120; 1000 * 600 * 4]);
     rt.update(|s, tx| s.apply_worker_snapshot(next_capture, tx));
+    rt.frame(0.016);
+    assert_eq!(rt.presented("editor-frozen-backdrop").unwrap().0, full_rect);
+    rt.update(|s, tx| s.apply_worker_snapshot(EditorSnapshot::new(0, 0, Revision::new(0)), tx));
     rt.frame(0.016);
     assert!(rt.presented("editor-frozen-backdrop").is_none());
 }
@@ -725,4 +744,142 @@ fn existing_png_save_opens_self_drawn_replace_modal_and_handles_cancel_or_confir
     );
 
     let _ = std::fs::remove_file(existing);
+}
+
+#[test]
+fn ocr_card_clips_long_text_inside_scroll_viewport_and_shows_draggable_scrollbar() {
+    let mut state = EditorSnapshot::new(600, 260, Revision::new(3));
+    state.capture_id = CaptureId::new(11);
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![220; 600 * 260 * 4]);
+    let long_ocr = (1..=18)
+        .map(|i| format!("第 {i} 行离线识别文本内容用于验证滚动区域裁剪与滚动条显示"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.set_original(Revision::new(3), &long_ocr);
+
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    // Second frame applies the reported scroll metrics from the first layout pass.
+    rt.frame(0.016);
+
+    let [card_x, card_y, card_w, card_h] = rt.presented("screenshot-ocr-card").unwrap().0;
+    let [scroll_x, scroll_y, scroll_w, scroll_h] = rt.presented("editor-ocr-scroll").unwrap().0;
+    assert!(
+        scroll_x >= card_x
+            && scroll_y >= card_y
+            && scroll_x + scroll_w <= card_x + card_w + 0.5
+            && scroll_y + scroll_h <= card_y + card_h + 0.5,
+        "scroll viewport [{scroll_x}, {scroll_y}, {scroll_w}, {scroll_h}] must stay inside card [{card_x}, {card_y}, {card_w}, {card_h}]"
+    );
+    let [bar_x, bar_y, bar_w, bar_h] = rt
+        .presented("editor-ocr-scrollbar")
+        .expect("overflowing OCR text must show vertical scrollbar")
+        .0;
+    let [thumb_x, thumb_y_before, thumb_w, thumb_h] = rt
+        .presented("editor-ocr-scrollbar-thumb")
+        .expect("scrollbar thumb must be rendered")
+        .0;
+    assert!(thumb_w > 0.0 && thumb_h >= 24.0 && thumb_h < bar_h);
+    assert!(thumb_x >= bar_x && thumb_x + thumb_w <= bar_x + bar_w + 0.5);
+
+    // Dragging the scrollbar thumb down scrolls the OCR text smoothly.
+    let drag_x = bar_x + bar_w * 0.5;
+    rt.pointer_down(drag_x, bar_y + 10.0);
+    rt.pointer_move(drag_x, bar_y + bar_h - 10.0);
+    rt.pointer_up(drag_x, bar_y + bar_h - 10.0);
+    for _ in 0..4 {
+        rt.frame(0.016);
+    }
+    let [_, thumb_y_after, _, _] = rt.presented("editor-ocr-scrollbar-thumb").unwrap().0;
+    assert!(
+        thumb_y_after > thumb_y_before + 10.0,
+        "expected thumb to move down on drag ({thumb_y_before} -> {thumb_y_after})"
+    );
+}
+
+#[test]
+fn text_annotation_shows_dashed_resizable_box_only_while_drafting_or_selected() {
+    let mut state = EditorSnapshot::new(400, 260, Revision::new(2));
+    state.capture_id = CaptureId::new(12);
+    state.set_tool(EditorTool::Text);
+    state.set_screenshot_available(true);
+    state.set_preview_pixels(vec![30; 400 * 260 * 4]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900.0, 680.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Click to start inline text editing -> shows dashed border + 4 corner handles.
+    let [gx0, gy0, _, _] = rt.presented("editor-pixel-grid").unwrap().0;
+    rt.pointer_down(gx0 + 60.0, gy0 + 50.0);
+    rt.pointer_up(gx0 + 60.0, gy0 + 50.0);
+    rt.frame(0.016);
+    assert!(rt.presented("editor-draft-border").is_some());
+    assert!(rt.find("editor-draft-apply").is_none());
+    assert!(rt.find("editor-draft-cancel").is_none());
+    for i in 0..4 {
+        assert!(rt.find(&format!("editor-draft-handle-{i}")).is_some());
+    }
+    let [_, _, w_before, h_before] = rt.presented("editor-draft-box").unwrap().0;
+
+    // 2. Dragging the bottom-right corner handle (index 2) resizes the draft text box.
+    let (hx, hy) = rt.find("editor-draft-handle-2").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_move(hx + 80.0, hy + 50.0);
+    rt.pointer_up(hx + 80.0, hy + 50.0);
+    rt.frame(0.016);
+    let [_, _, w_after, h_after] = rt.presented("editor-draft-box").unwrap().0;
+    assert!(
+        w_after > w_before + 40.0 && h_after > h_before + 25.0,
+        "expected corner handle drag to enlarge text box: ({w_before}, {h_before}) -> ({w_after}, {h_after})"
+    );
+
+    // 3. Clicking outside the empty draft closes it and removes dashed border and handles.
+    let [gx0, gy0, _, _] = rt.presented("editor-pixel-grid").unwrap().0;
+    rt.pointer_down(gx0 + 10.0, gy0 + 10.0);
+    rt.pointer_up(gx0 + 10.0, gy0 + 10.0);
+    rt.frame(0.016);
+    assert!(rt.presented("editor-draft-border").is_none());
+    assert!(rt.find("editor-draft-handle-0").is_none());
+
+    // 4. Selecting a committed text annotation shows dashed border + 4 corner resize handles,
+    //    and dragging corner handle 2 emits EditorCommand::ResizeAnnotation.
+    rt.update(|s, _| {
+        s.set_tool(EditorTool::Select);
+        s.set_preview_annotations(vec![fb_ui::PreviewAnnotation::text(
+            7,
+            RectPx::new(40, 40, 120, 48),
+        )]);
+    });
+    rt.frame(0.016);
+    assert!(rt.presented("selected-text-border").is_none());
+    let [gx0, gy0, gw, gh] = rt.presented("editor-pixel-grid").unwrap().0;
+    let sx = gw / 400.0;
+    let sy = gh / 260.0;
+    rt.pointer_down(gx0 + 80.0 * sx, gy0 + 60.0 * sy);
+    rt.pointer_up(gx0 + 80.0 * sx, gy0 + 60.0 * sy);
+    rt.frame(0.016);
+    assert!(rt.presented("selected-text-border").is_some());
+    let (shx, shy) = rt.find("selected-text-handle-2").unwrap();
+    rt.pointer_down(shx, shy);
+    rt.pointer_move(shx + 60.0 * sx, shy + 40.0 * sy);
+    rt.pointer_up(shx + 60.0 * sx, shy + 40.0 * sy);
+    rt.frame(0.016);
+    let cmds = rt.state.take_commands();
+    assert!(
+        matches!(
+            cmds.as_slice(),
+            [EditorCommand::ResizeAnnotation(7, rect)] if rect.width > 140 && rect.height > 65
+        ),
+        "expected ResizeAnnotation with larger rect, got {cmds:?}"
+    );
 }

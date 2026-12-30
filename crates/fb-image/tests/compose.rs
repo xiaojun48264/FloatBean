@@ -464,7 +464,13 @@ fn directed_arrow_and_freehand_brush_rasterize_and_shift_cleanly() {
         let i = (y * 80 + x) * 4;
         rendered.rgba8()[i..i + 4].try_into().unwrap()
     };
-    // Shifted arrow tip at (15, 12) and shifted brush midpoint at (25, 45)
-    assert_eq!(px(15, 12), [255, 71, 65, 255]);
+    // Shifted tapered arrow tip at (15, 12) is anti-aliased red, arrowhead interior at (21, 17)
+    // is solid red, and shifted brush midpoint at (25, 45) is solid red.
+    let tip = px(15, 12);
+    assert!(
+        tip[0] == 255 && tip[1] < 180 && tip[2] < 180 && tip[3] == 255,
+        "expected anti-aliased red arrow tip at (15, 12), got {tip:?}"
+    );
+    assert_eq!(px(21, 17), [255, 71, 65, 255]);
     assert_eq!(px(25, 45), [255, 71, 65, 255]);
 }

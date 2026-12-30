@@ -187,6 +187,8 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     selection_pending: bool,
     stickers: Board,
     resume_stickers: bool,
+    resume_main_window: bool,
+    resume_islands: bool,
     handler: H,
     hidden: std::collections::BTreeMap<DesktopSurface, (fb_core::CaptureId, bool)>,
     locked: bool,
@@ -220,6 +222,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             selection_pending: false,
             stickers: Board::default(),
             resume_stickers: false,
+            resume_main_window: false,
+            resume_islands: false,
             islands: Default::default(),
             island_host: None,
             hidden: Default::default(),
@@ -343,6 +347,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if self.locked || !self.hidden.is_empty() {
             return;
         }
+        self.resume_main_window = false;
         self.visible = true;
         self.shell.open_editor();
         if let Some(callback) = self.show_callback.as_ref() {
@@ -374,8 +379,22 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 self.hidden.remove(&surface);
                 if was_visible && !self.locked {
                     match surface {
-                        DesktopSurface::MainWindow => self.set_native_visibility(true),
-                        DesktopSurface::Island => {}
+                        DesktopSurface::MainWindow => {
+                            if self.editor_visible() {
+                                // Keep the main window hidden until the fullscreen editor closes
+                                // so committing the first annotation never steals focus or flashes.
+                                self.resume_main_window = true;
+                            } else {
+                                self.set_native_visibility(true);
+                            }
+                        }
+                        DesktopSurface::Island => {
+                            if self.editor_visible()
+                                && self.preferences.value.island.hide_during_capture
+                            {
+                                self.resume_islands = true;
+                            }
+                        }
                         DesktopSurface::Editor => {}
                         DesktopSurface::Stickers => {
                             // Topmost stickers would obscure the crop and the
@@ -387,7 +406,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 }
             }
             if self.hidden.is_empty() && !self.locked {
-                self.reconcile_islands();
+                if self.editor_visible() && self.preferences.value.island.hide_during_capture {
+                    self.resume_islands = true;
+                } else {
+                    self.reconcile_islands();
+                }
             }
             request.respond(Ok(()));
             return;
@@ -447,14 +470,20 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     fn resume_stickers_if_idle(&mut self) {
-        if self.resume_stickers && !self.locked && !self.editor_visible() && self.hidden.is_empty()
-        {
-            self.resume_stickers = false;
-            self.stickers.resume_after_capture();
-            if self.panel.pinned
-                && let Some(h) = &self.panel.pin
-            {
-                h.show();
+        if !self.locked && !self.editor_visible() && self.hidden.is_empty() {
+            if std::mem::take(&mut self.resume_main_window) {
+                self.set_native_visibility(true);
+            }
+            if std::mem::take(&mut self.resume_islands) {
+                self.reconcile_islands();
+            }
+            if std::mem::take(&mut self.resume_stickers) {
+                self.stickers.resume_after_capture();
+                if self.panel.pinned
+                    && let Some(h) = &self.panel.pin
+                {
+                    h.show();
+                }
             }
         }
     }
@@ -470,6 +499,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             // A pending capture no longer owns the right to restore any window.
             self.hidden.clear();
             self.resume_stickers = false;
+            self.resume_main_window = false;
+            self.resume_islands = false;
             self.set_native_visibility(false);
             self.islands.suspend();
             self.preferences.open = false;
@@ -823,6 +854,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     | EditorCommand::Undo
                     | EditorCommand::Redo
                     | EditorCommand::MoveAnnotation(..)
+                    | EditorCommand::ResizeAnnotation(..)
                     | EditorCommand::DeleteAnnotation(_)
                     | EditorCommand::ApplyAnnotation {
                         tool: crate::EditorTool::Occlusion,

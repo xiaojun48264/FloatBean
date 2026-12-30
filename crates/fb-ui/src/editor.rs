@@ -112,6 +112,7 @@ pub enum EditorCommand {
     CloseLanguage,
     ToggleLanguage(String),
     MoveAnnotation(u64, i32, i32),
+    ResizeAnnotation(u64, RectPx),
     DeleteAnnotation(u64),
     SetTool(EditorTool),
     SetText(String),
@@ -148,16 +149,30 @@ pub enum EditorCommand {
 }
 
 /// A small, UI-owned annotation projection. The image adapter keeps the annotation kind and
-/// source pixels, while Rune only needs a stable id and physical rectangle to draw its overlay.
+/// source pixels, while Rune only needs a stable id, physical rectangle, and whether it is a
+/// resizable text box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewAnnotation {
     id: u64,
     rect: RectPx,
+    is_text: bool,
 }
 
 impl PreviewAnnotation {
     pub const fn new(id: u64, rect: RectPx) -> Self {
-        Self { id, rect }
+        Self {
+            id,
+            rect,
+            is_text: false,
+        }
+    }
+
+    pub const fn text(id: u64, rect: RectPx) -> Self {
+        Self {
+            id,
+            rect,
+            is_text: true,
+        }
     }
 
     pub const fn id(self) -> u64 {
@@ -166,6 +181,10 @@ impl PreviewAnnotation {
 
     pub const fn rect(self) -> RectPx {
         self.rect
+    }
+
+    pub const fn is_text(self) -> bool {
+        self.is_text
     }
 }
 
@@ -195,6 +214,8 @@ pub struct EditorSnapshot {
     pub show_translation_overlay: bool,
     pub translation_progress: Option<(usize, usize)>,
     pub(crate) show_text_drawer: bool,
+    pub(crate) ocr_scroll: (f32, f32, f32),
+    pub(crate) translation_scroll: (f32, f32, f32),
     pub(crate) pointer_px: Option<(i32, i32)>,
     pub(crate) dragging_selection: bool,
     pub(crate) down_had_crop: bool,
@@ -216,6 +237,8 @@ pub struct EditorSnapshot {
     cursor: (i32, i32),
     anchor: Option<(i32, i32)>,
     draft_rect: Option<RectPx>,
+    pub(crate) dismissed_draft_on_down: bool,
+    pub(crate) text_resize_origin: Option<RectPx>,
     draft: rune::TextEdit,
     pub(crate) sticker_choices: Vec<u64>,
     pub(crate) discard_prompt: Option<DiscardPrompt>,
@@ -262,6 +285,8 @@ impl EditorSnapshot {
             show_translation_overlay: true,
             translation_progress: None,
             show_text_drawer: false,
+            ocr_scroll: (0.0, 0.0, 0.0),
+            translation_scroll: (0.0, 0.0, 0.0),
             pointer_px: None,
             dragging_selection: false,
             down_had_crop: false,
@@ -279,6 +304,8 @@ impl EditorSnapshot {
             cursor: (0, 0),
             anchor: None,
             draft_rect: None,
+            dismissed_draft_on_down: false,
+            text_resize_origin: None,
             draft: Default::default(),
             sticker_choices: Vec::new(),
             discard_prompt: None,
@@ -359,12 +386,26 @@ impl EditorSnapshot {
             || self.preview_extent() != snapshot.preview_extent()
             || self.crop_origin != snapshot.crop_origin;
         if geometry_jumped {
-            tx.instant();
+            tx.settle();
         }
         let reuse_image = same
             && self.preview_extent() == snapshot.preview_extent()
             && self.preview_pixels() == snapshot.preview_pixels();
-        let prev_image = reuse_image.then(|| self.preview_image.clone());
+        let update_in_place = same
+            && !self.selecting
+            && !snapshot.selecting
+            && self.preview_extent() == snapshot.preview_extent()
+            && !snapshot.preview_pixels().is_empty();
+        let prev_image = if reuse_image {
+            Some(self.preview_image.clone())
+        } else if update_in_place {
+            let image = self.preview_image.clone();
+            let (w, h) = snapshot.preview_extent();
+            image.set_shared(w, h, snapshot.preview_pixels.clone());
+            Some(image)
+        } else {
+            None
+        };
         let frozen_backdrop = if same {
             if self.selecting && !self.preview_pixels().is_empty() {
                 Some((self.preview_extent(), self.preview_image.clone()))
@@ -376,6 +417,8 @@ impl EditorSnapshot {
         };
         if same && snapshot.original.is_some() && snapshot.original == self.original {
             snapshot.correction = std::mem::take(&mut self.correction);
+            snapshot.ocr_scroll = self.ocr_scroll;
+            snapshot.translation_scroll = self.translation_scroll;
         }
         if same {
             snapshot.show_text_drawer = self.show_text_drawer;
@@ -402,6 +445,8 @@ impl EditorSnapshot {
             snapshot.live_draft = self.live_draft.clone();
             snapshot.draft = std::mem::take(&mut self.draft);
             snapshot.draft_rect = self.draft_rect;
+            snapshot.dismissed_draft_on_down = self.dismissed_draft_on_down;
+            snapshot.text_resize_origin = self.text_resize_origin;
             snapshot.draft_crop = self.draft_crop;
             snapshot.drafting.store(self.has_draft(), Ordering::Release);
             snapshot.anchor = self.anchor;
@@ -507,8 +552,10 @@ impl EditorSnapshot {
     }
 
     pub(crate) fn start_text(&mut self, rect: RectPx, tx: &mut Tx) {
+        tx.instant();
         self.drafting.store(true, Ordering::Release);
         self.draft_rect = Some(rect);
+        self.text_resize_origin = None;
         self.draft_crop = if self.selecting { self.crop } else { None };
         self.draft = Default::default();
         tx.focus("editor-draft", true);
@@ -516,6 +563,7 @@ impl EditorSnapshot {
 
     pub(crate) fn finish_text(&mut self, apply: bool) {
         self.drafting.store(false, Ordering::Release);
+        self.text_resize_origin = None;
         let draft_crop = self.draft_crop.take();
         if let Some(rect) = self.draft_rect.take() {
             let mut draft = std::mem::take(&mut self.draft);
@@ -1014,8 +1062,14 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
     }
     if s.draft_rect.is_some() {
         match event.key {
-            Key::Enter => s.finish_text(true),
-            Key::Escape => s.finish_text(false),
+            Key::Enter if !event.mods.shift => {
+                tx.instant();
+                s.finish_text(true);
+            }
+            Key::Escape => {
+                tx.instant();
+                s.finish_text(false);
+            }
             _ => return false,
         }
         return true;

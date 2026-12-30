@@ -108,6 +108,97 @@ fn language_card_header(badge: &str, right: El) -> El {
         .child(el().w(10.))
 }
 
+pub(super) const OCR_CARD_HEIGHT: f32 = 214.0;
+pub(super) const TRANSLATION_CARD_HEIGHT: f32 = 190.0;
+
+#[allow(clippy::too_many_arguments)]
+fn scrollable_text_area(
+    scroll_key: &'static str,
+    bar_key: &'static str,
+    thumb_key: &'static str,
+    box_h: f32,
+    metrics: (f32, f32, f32),
+    framed: bool,
+    content: El,
+    update_metrics: fn(&mut EditorSnapshot, (f32, f32, f32)) -> bool,
+) -> El {
+    let (offset, max, viewport) = metrics;
+    let scrollable = col()
+        .key(scroll_key)
+        .grow(1.)
+        .h_full()
+        .min_h(0.)
+        .padding(8.)
+        .scroll(rune::ScrollSpec::default())
+        .on_scroll_offset_state(move |s: &mut EditorSnapshot, pos, tx: &mut Tx| {
+            let next = (pos.offset[1], pos.max[1], pos.viewport[1]);
+            if !update_metrics(s, next) {
+                tx.live_only();
+            }
+        })
+        .child(content);
+
+    let mut inner = row().w_full().h_full().min_h(0.).child(scrollable);
+    if max > 0.5 {
+        let vp = if viewport > 1.0 { viewport } else { box_h };
+        let content_h = (vp + max).max(1.0);
+        let pad_y = 4.0_f32;
+        let track_h = (box_h - pad_y * 2.0).max(20.0);
+        let thumb_h = ((vp / content_h) * track_h).clamp(24.0, track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let ratio = (offset / max).clamp(0.0, 1.0);
+        let thumb_y = pad_y + ratio * travel;
+        let bar = el()
+            .key(bar_key)
+            .role("scrollbar")
+            .label("滚动条")
+            .w(12.)
+            .h_full()
+            .wheel_scrolls(scroll_key)
+            .cursor(Cursor::Pointer)
+            .hit()
+            .on_drag(move |_: &mut EditorSnapshot, drag, tx: &mut Tx| {
+                if drag.cancelled() {
+                    return;
+                }
+                let usable = (drag.h - pad_y * 2.0 - thumb_h).max(1.0);
+                let frac = ((drag.y - pad_y - thumb_h * 0.5) / usable).clamp(0.0, 1.0);
+                tx.scroll_to_y(scroll_key, frac * max);
+            })
+            .child(
+                el().key(thumb_key)
+                    .absolute(3.0, thumb_y)
+                    .size(5.0, thumb_h)
+                    .radius(2.5)
+                    .fill(theme::card_ink_muted().alpha(0.45))
+                    .hover_fill(theme::brand_primary().alpha(0.75)),
+            );
+        inner = inner.child(bar);
+    }
+
+    let mut box_el = el().w_full().h(box_h);
+    if framed {
+        box_el = box_el
+            .radius(9.)
+            .fill(theme::card_surface_subtle())
+            .border(1., theme::brand_primary().alpha(0.48));
+    }
+    el().w_full()
+        .h(box_h + 16.)
+        .padding(8.)
+        .child(box_el.child(inner))
+}
+
+fn update_scroll_slot(slot: &mut (f32, f32, f32), next: (f32, f32, f32)) -> bool {
+    let changed = (slot.0 - next.0).abs() >= 0.25
+        || (slot.1 - next.1).abs() >= 0.25
+        || (slot.2 - next.2).abs() >= 0.25;
+    if changed {
+        *slot = next;
+    }
+    changed
+}
+
 pub(super) fn screenshot_translation(state: &EditorSnapshot, value: &str, card_w: f32) -> El {
     let direction = if state.target == fb_core::SelectionLanguage::English {
         "中文 → 英文"
@@ -125,21 +216,21 @@ pub(super) fn screenshot_translation(state: &EditorSnapshot, value: &str, card_w
             direction,
             card_close_button("editor-close-language"),
         ))
-        .child(
-            col()
+        .child(scrollable_text_area(
+            "editor-translation-scroll",
+            "editor-translation-scrollbar",
+            "editor-translation-scrollbar-thumb",
+            96.,
+            state.translation_scroll,
+            false,
+            text(value)
+                .key("editor-language-result")
+                .font(TextStyle::new(14.5, 500.))
+                .wrap()
                 .w_full()
-                .h(56.)
-                .padding(10.)
-                .scroll(rune::ScrollSpec::default())
-                .child(
-                    text(value)
-                        .key("editor-language-result")
-                        .font(TextStyle::new(14.5, 500.))
-                        .wrap()
-                        .w_full()
-                        .color(theme::card_ink_primary()),
-                ),
-        )
+                .color(theme::card_ink_primary()),
+            |s, next| update_scroll_slot(&mut s.translation_scroll, next),
+        ))
         .child(
             row()
                 .w_full()
@@ -221,32 +312,38 @@ pub(super) fn screenshot_translation(state: &EditorSnapshot, value: &str, card_w
 
 pub(super) fn ocr_only_card(state: &EditorSnapshot, card_w: f32) -> El {
     let body = if state.attached_language {
-        col()
-            .w_full()
-            .h(52.)
-            .padding(10.)
-            .scroll(rune::ScrollSpec::default())
-            .child(
-                text(&state.correction.text)
-                    .key("editor-language-result")
-                    .font(TextStyle::new(14., 450.))
-                    .wrap()
-                    .w_full()
-                    .color(theme::card_ink_primary()),
-            )
+        scrollable_text_area(
+            "editor-ocr-scroll",
+            "editor-ocr-scrollbar",
+            "editor-ocr-scrollbar-thumb",
+            120.,
+            state.ocr_scroll,
+            false,
+            text(&state.correction.text)
+                .key("editor-language-result")
+                .font(TextStyle::new(14., 450.))
+                .wrap()
+                .w_full()
+                .color(theme::card_ink_primary()),
+            |s, next| update_scroll_slot(&mut s.ocr_scroll, next),
+        )
     } else {
-        el().w_full().h(54.).padding(8.).child(
+        scrollable_text_area(
+            "editor-ocr-scroll",
+            "editor-ocr-scrollbar",
+            "editor-ocr-scrollbar-thumb",
+            120.,
+            state.ocr_scroll,
+            true,
             rune::text_input(&state.correction, TextStyle::new(14., 450.))
                 .key("editor-original")
                 .label("提取的原文")
                 .w_full()
-                .h(36.)
-                .padding(8.)
-                .radius(9.)
-                .fill(theme::card_surface_subtle())
-                .border(1., theme::brand_primary().alpha(0.48))
+                .reveal_caret_on_focus(true)
+                .return_inserts_newline(true)
                 .color(theme::card_ink_primary())
                 .on_edit(|s: &mut EditorSnapshot| &mut s.correction),
+            |s, next| update_scroll_slot(&mut s.ocr_scroll, next),
         )
     };
     let mut footer = row()

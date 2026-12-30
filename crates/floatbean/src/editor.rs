@@ -90,7 +90,13 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         .map(|crop| {
             crop.annotations()
                 .iter()
-                .map(|annotation| PreviewAnnotation::new(annotation.id, annotation.rect))
+                .map(|annotation| {
+                    if matches!(annotation.kind, AnnotationKind::Text(_)) {
+                        PreviewAnnotation::text(annotation.id, annotation.rect)
+                    } else {
+                        PreviewAnnotation::new(annotation.id, annotation.rect)
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -449,14 +455,16 @@ pub(super) fn handle_editor_command_with_auth(
                 "无法附加文字，请缩短内容".into()
             }
         }
-        EditorCommand::MoveAnnotation(id, _, _) | EditorCommand::DeleteAnnotation(id) => {
+        EditorCommand::MoveAnnotation(id, _, _)
+        | EditorCommand::ResizeAnnotation(id, _)
+        | EditorCommand::DeleteAnnotation(id) => {
             let Some(editor) = runtime.capture.editor_mut() else {
                 return "编辑器未打开".into();
             };
-            let edit = if let EditorCommand::MoveAnnotation(_, x, y) = command {
-                editor.move_annotation(id, x, y)
-            } else {
-                editor.remove_annotation(id)
+            let edit = match command {
+                EditorCommand::MoveAnnotation(_, x, y) => editor.move_annotation(id, x, y),
+                EditorCommand::ResizeAnnotation(_, rect) => editor.resize_annotation(id, rect),
+                _ => editor.remove_annotation(id),
             };
             let next = editor.revision();
             if edit.is_ok() && runtime.capture.rebuild_composite(next).is_ok() {

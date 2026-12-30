@@ -376,6 +376,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 | EditorCommand::ApplyDirectedArrow { .. }
                 | EditorCommand::ApplyBrushStroke { .. }
                 | EditorCommand::MoveAnnotation(..)
+                | EditorCommand::ResizeAnnotation(..)
                 | EditorCommand::DeleteAnnotation(_)
                 | EditorCommand::AddText { .. }
                 | EditorCommand::SetText(_)
