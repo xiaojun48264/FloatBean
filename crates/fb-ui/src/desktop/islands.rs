@@ -709,7 +709,7 @@ mod tests {
             s.selection_pending = true;
             s.tick_islands(t, &mut tx);
             s.tick_islands(t + Duration::from_millis(300), &mut tx);
-            assert_eq!(s.islands.windows[0].motion.frame.face, Face::Progress);
+            assert_eq!(s.islands.windows[0].motion.face, Face::Progress);
             s.handler.pending = false;
             s.handler.reply = Some(crate::TranslationReply {
                 input: crate::TranslationInput {

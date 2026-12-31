@@ -155,7 +155,7 @@ fn reduced_motion(s: &IslandOverlayState) -> bool {
 // The detail sheet travels the full width over the dimming overview, which
 // moves only 35% as far. Keep both inside the island's existing rounded clip.
 pub(super) fn monitor_page(s: &IslandOverlayState, page: El) -> El {
-    let slide = Curve::tween(0.39, Easing::cubic(0.33, 0., 0.67, 1.));
+    let slide = Curve::Spring(Spring::new(0.28, 0.0));
     let page = if reduced_motion(s) {
         let fade = Curve::ease_in_out(0.14);
         page.transition(Transition::opacity())
@@ -168,9 +168,9 @@ pub(super) fn monitor_page(s: &IslandOverlayState, page: El) -> El {
         page.transition(Transition::offset(-172., 0.).combined(Transition::opacity()))
             .transition_motion(slide, slide)
             .transition_opacity_motion(
-                Curve::tween(0.39, Easing::EASE_OUT),
-                // Dim the outgoing hover tint early while keeping the full slide duration.
-                Curve::tween(0.39, Easing::EASE_OUT),
+                Curve::tween(0.22, Easing::EASE_OUT),
+                // Dim the outgoing hover tint early while keeping the full slide spring.
+                Curve::tween(0.22, Easing::EASE_OUT),
             )
     };
     el().key("monitor-pages")

@@ -1,9 +1,26 @@
-//! One interaction clock per display. Sampling never starts or restarts a transition.
+//! One interaction clock per display. Semantic face transitions are handed off to Rune's
+//! VSync-paced spring and transition runtime instead of polling on a 16 ms timer.
 use fb_core::{
     IslandAnimation, IslandEvent, IslandPreferences, IslandState, IslandStateMachine, IslandTiming,
     MonoTime, SystemMonotonicClock,
 };
+use rune::Spring;
 use std::time::{Duration, Instant};
+
+/// Elastic, immediate-launch spring for opening the island overview.
+/// ~2% overshoot peaks around 497 × 302 inside ISLAND_CANVAS (502 × 306).
+pub(crate) const SPRING_EXPAND: Spring = Spring::new(0.28, 0.22);
+/// Shorter, critically damped spring for crisp zero-bounce collapse.
+pub(crate) const SPRING_COLLAPSE: Spring = Spring::new(0.22, 0.0);
+/// Snappy sub-100ms-feel hover anticipation cue.
+pub(crate) const SPRING_HOVER: Spring = Spring::new(0.14, 0.0);
+/// Lively spring for revealing the translation progress ring or completion capsule.
+pub(crate) const SPRING_ACTIVITY_ENTER: Spring = Spring::new(0.26, 0.16);
+/// Critically damped spring for returning from activity / completion to compact.
+pub(crate) const SPRING_ACTIVITY_EXIT: Spring = Spring::new(0.22, 0.0);
+
+const COLLAPSE_HANDOFF_MS: u64 = 230;
+const REDUCED_HANDOFF_MS: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum Face {
@@ -14,9 +31,11 @@ pub(crate) enum Face {
     Completed,
     Overview,
 }
+
 pub(crate) fn extra_width(prefs: &IslandPreferences) -> f32 {
     prefs.primary_metrics.len().min(5).saturating_sub(2) as f32 * 69.
 }
+
 impl Face {
     pub fn sized(self, extra: f32) -> (f32, f32) {
         let (w, h) = self.size();
@@ -25,6 +44,7 @@ impl Face {
             _ => (w, h),
         }
     }
+
     pub fn size(self) -> (f32, f32) {
         match self {
             Face::Compact => (230., 37.),
@@ -35,172 +55,37 @@ impl Face {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Frame {
-    pub face: Face,
-    pub size: (f32, f32),
-    pub opacity: f32,
-    pub phase: f32,
-}
-impl Default for Frame {
-    fn default() -> Self {
-        Self {
-            face: Face::Compact,
-            size: Face::Compact.size(),
-            opacity: 1.,
-            phase: 0.,
-        }
-    }
-}
-struct Transition {
-    extra: f32,
-    start: Instant,
-    from: Frame,
-    target: Face,
-    animation: IslandAnimation,
-}
-impl Transition {
-    fn smooth(x: f32) -> f32 {
-        let t = x.clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    }
-
-    fn spring(t: f32, opening: bool) -> f32 {
-        // In the film the width reaches 996 before settling at 984, and
-        // 448 before returning to 460. Both turns have zero velocity.
-        let peak = if opening { 0.77 } else { 0.68 };
-        const EXTRA: f32 = 12. / (984. - 460.);
-        if t < peak {
-            let x = t / peak;
-            (1. + EXTRA) * (1. - (1. - x).powi(3) * (1. + 3. * x))
-        } else {
-            1. + EXTRA * (1. - Self::smooth((t - peak) / (1. - peak)))
-        }
-    }
-
-    fn sample(&self, now: Instant) -> (Frame, bool) {
-        let faded = self.animation == IslandAnimation::Fade;
-        let hover = !faded
-            && matches!(self.from.face, Face::Compact | Face::Hovered)
-            && matches!(self.target, Face::Compact | Face::Hovered)
-            && self.from.size.1 <= Face::Hovered.size().1;
-        let duration = if faded {
-            120.
-        } else if hover {
-            200.
-        } else if self.target == Face::Overview {
-            300.
-        } else {
-            240.
-        };
-        let t = (now.saturating_duration_since(self.start).as_secs_f32() * 1000. / duration)
-            .clamp(0., 1.);
-        let target = self.target.sized(self.extra);
-        if t >= 1. {
-            return (
-                Frame {
-                    face: self.target,
-                    size: target,
-                    ..Frame::default()
-                },
-                true,
-            );
-        }
-        let panel = !faded
-            && (self.target == Face::Overview
-                || self.from.face == Face::Overview
-                || (matches!(self.from.face, Face::Compact | Face::Hovered)
-                    && self.from.size.1 > Face::Hovered.size().1)
-                || self.from.size.1 > Face::Completed.size().1);
-        let mut face = if t < 0.5 { self.from.face } else { self.target };
-        let size = if faded {
-            face.sized(self.extra)
-        } else {
-            let f = if panel {
-                Self::spring(t, self.target == Face::Overview)
-            } else if hover {
-                Self::smooth(t)
-            } else {
-                1. - (1. - t).powi(3)
-            };
-            let lerp = |a: f32, b: f32| a + (b - a) * f;
-            (
-                lerp(self.from.size.0, target.0),
-                lerp(self.from.size.1, target.1),
-            )
-        };
-        let opacity = if hover {
-            1.
-        } else if panel {
-            // The spring crosses the halfway point well before half-time.
-            // Match the face and its fade to the available vertical space,
-            // including when Escape reverses a partially opened panel.
-            let height = Face::Compact.size().1;
-            let p = (size.1 - height) / (Face::Overview.size().1 - height);
-            // At film frames 98–100 both readouts approach black but the
-            // silhouette never goes completely empty. Switch at low contrast.
-            if p >= 0.35 {
-                face = Face::Overview;
-                Self::smooth((p - 0.26) / 0.49)
-            } else {
-                face = if self.target == Face::Overview {
-                    self.from.face
-                } else {
-                    self.target
-                };
-                1. - Self::smooth((p - 0.10) / 0.34)
-            }
-        } else if t < 0.5 {
-            (1. - 2. * t) * self.from.opacity
-        } else {
-            2. * t - 1.
-        };
-        (
-            Frame {
-                face,
-                size,
-                opacity,
-                phase: 0.,
-            },
-            false,
-        )
-    }
-}
 
 pub(crate) struct Interaction {
-    extra: f32,
     origin: Instant,
     machine: IslandStateMachine,
     pub active: bool,
-    pub frame: Frame,
-    transition: Option<Transition>,
+    pub face: Face,
+    pub prev_face: Face,
     pub reduced: bool,
+    closing_until: Option<Instant>,
 }
+
 impl Default for Interaction {
     fn default() -> Self {
         Self {
-            extra: 0.,
             origin: Instant::now(),
             machine: IslandStateMachine::from_clock(SystemMonotonicClock::default()),
             active: false,
-            frame: Frame::default(),
-            transition: None,
+            face: Face::Compact,
+            prev_face: Face::Compact,
             reduced: false,
+            closing_until: None,
         }
     }
 }
+
 impl Interaction {
     fn time(&self, now: Instant) -> MonoTime {
         MonoTime::from_millis(now.saturating_duration_since(self.origin).as_millis() as u64)
     }
+
     pub fn configure(&mut self, prefs: &IslandPreferences, system_reduced: bool) {
-        let extra = extra_width(prefs);
-        if extra != self.extra {
-            self.extra = extra;
-            self.transition = None;
-            self.frame.size = self.frame.face.sized(extra);
-            self.frame.opacity = 1.;
-        }
         if self.machine.mode() != prefs.interaction_mode {
             self.machine.set_mode(prefs.interaction_mode);
         }
@@ -211,9 +96,15 @@ impl Interaction {
         self.reduced = prefs.reduced_motion || system_reduced;
         self.machine.set_reduced_motion(self.reduced);
     }
+
     pub fn expanded(&self) -> bool {
         self.machine.state() == IslandState::Expanded
     }
+
+    pub fn animation(&self) -> IslandAnimation {
+        self.machine.animation()
+    }
+
     pub fn hover_due(&self, now: Instant) -> bool {
         !self.expanded()
             && self.machine.pointer_inside()
@@ -222,13 +113,11 @@ impl Interaction {
                 .next_deadline()
                 .is_some_and(|at| self.time(now) >= at)
     }
+
     pub fn showing_overview(&self) -> bool {
-        self.expanded()
-            || self
-                .transition
-                .as_ref()
-                .is_some_and(|t| t.from.face == Face::Overview)
+        self.expanded() || self.closing_until.is_some()
     }
+
     pub fn hover(&mut self, inside: bool, now: Instant) {
         if self.machine.pointer_inside() != inside {
             self.machine.handle(
@@ -241,22 +130,29 @@ impl Interaction {
             );
         }
     }
+
     pub fn open(&mut self) {
         self.machine.open();
         self.active = true;
     }
+
     pub fn collapse(&mut self) {
         self.machine.escape();
         self.active = false;
     }
+
     pub fn reset(&mut self) {
         self.machine.pointer_leave();
         self.machine.dismiss();
         self.active = false;
-        self.transition = None;
-        self.frame = Frame::default();
-        self.frame.size = Face::Compact.sized(self.extra);
+        self.face = Face::Compact;
+        self.prev_face = Face::Compact;
+        self.closing_until = None;
     }
+
+    /// Advance the interaction state machine and return the next discrete deadline (hover,
+    /// long-press, dismiss, or multi-monitor collapse handoff). Never requests per-frame polling;
+    /// Rune animates every face transition on its VSync render clock.
     pub fn tick(&mut self, now: Instant, activity: Face) -> Option<Duration> {
         let at = self.time(now);
         self.machine.tick_at(at);
@@ -270,152 +166,315 @@ impl Interaction {
             && self.machine.pointer_inside()
             && self.machine.next_deadline().is_some()
         {
-            // The 460 → 476 px cue happens *during* the hover delay. An
-            // aborted hover reverses only this cue without opening the panel.
+            // Subtle hover anticipation cue while waiting for hover_delay_ms.
             Face::Hovered
         } else {
             activity
         };
-        let animation = self.machine.animation();
-        if self
-            .transition
-            .as_ref()
-            .map(|v| v.target)
-            .unwrap_or(self.frame.face)
-            != target
-        {
-            self.transition = Some(Transition {
-                extra: self.extra,
-                start: now,
-                from: self.frame,
-                target,
-                animation,
-            });
-        }
-        if let Some(anim) = &self.transition {
-            let (frame, done) = anim.sample(now);
-            self.frame = frame;
-            if done {
-                self.transition = None;
+        if target != self.face {
+            let previous = self.face;
+            self.prev_face = previous;
+            self.face = target;
+            if previous == Face::Overview {
+                let handoff_ms = if self.reduced {
+                    REDUCED_HANDOFF_MS
+                } else {
+                    COLLAPSE_HANDOFF_MS
+                };
+                self.closing_until = Some(now + Duration::from_millis(handoff_ms));
+            } else if target == Face::Overview {
+                self.closing_until = None;
             }
+        }
+        if self.closing_until.is_some_and(|until| now >= until) {
+            self.closing_until = None;
         }
         let mut next = self
             .machine
             .next_deadline()
             .map(|d| Duration::from_millis(d.saturating_duration_since(at)));
-        if self.frame.face == Face::Progress && !self.reduced {
-            self.frame.phase = (at.as_millis() % 1100) as f32 / 1100.;
-            next = Some(next.unwrap_or(Duration::MAX).min(Duration::from_millis(32)));
-        }
-        if self.transition.is_some() {
-            next = Some(Duration::from_millis(16));
+        if let Some(until) = self.closing_until {
+            let rem = until.saturating_duration_since(now);
+            next = Some(next.map_or(rem, |d| d.min(rem)));
         }
         next
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reference_widths_include_expansion_and_return_overshoot() {
-        let start = Instant::now();
-        let mut i = Interaction::default();
-        i.open();
-        i.tick(start, Face::Compact);
-        for (ms, width) in [(16, 476.), (210, 996.), (300, 984.)] {
-            i.tick(start + Duration::from_millis(ms), Face::Compact);
-            assert!((2. * i.frame.size.0 - width).abs() < 3.);
+    use crate::island::{ISLAND_CANVAS, IslandOverlayState, island_window_view};
+    use rune::{Env, Runtime};
+
+    fn window_runtime(reduced: bool) -> Runtime<IslandOverlayState> {
+        let mut state = IslandOverlayState::default();
+        if reduced {
+            state.animation = IslandAnimation::Fade;
+            state.prefs.reduced_motion = true;
         }
-        i.collapse();
-        for (ms, width) in [(310, 984.), (480, 448.), (550, 460.)] {
-            i.tick(start + Duration::from_millis(ms), Face::Compact);
-            assert!((2. * i.frame.size.0 - width).abs() < 3.);
-        }
+        let mut rt = Runtime::new(state, island_window_view, ISLAND_CANVAS, Env::new(true, 1.));
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.);
+        rt
     }
+
+    fn body_rect(rt: &Runtime<IslandOverlayState>) -> [f32; 4] {
+        rt.presented("island-body").unwrap().0
+    }
+
     #[test]
-    fn panel_reversals_preserve_the_anchor_and_never_truncate_the_face() {
-        use crate::island::ISLAND_CANVAS;
-        for reverse in [16, 35, 65, 87, 105, 137, 175, 210, 300] {
-            let mut i = Interaction::default();
-            let t = i.origin;
-            let at = |ms| t + Duration::from_millis(ms);
-            i.open();
-            i.tick(t, Face::Compact);
-            i.tick(at(reverse), Face::Compact);
-            let previous = i.frame;
-            i.collapse();
-            i.tick(at(reverse), Face::Compact);
-            assert_eq!(i.frame, previous);
-            for ms in 1..=240 {
-                i.tick(at(reverse + ms), Face::Compact);
-                let Frame {
-                    face,
-                    size: (w, h),
-                    opacity,
-                    ..
-                } = i.frame;
-                assert!(w < ISLAND_CANVAS.0 && h < ISLAND_CANVAS.1);
-                assert!((0.08..=1.0).contains(&opacity));
-                assert_eq!(face == Face::Overview, h >= 37. + 260. * 0.35);
-                if face == Face::Overview && opacity == 1. {
-                    assert!(h > 230.);
-                }
+    fn rune_spring_launches_immediately_overshoots_within_canvas_and_collapses_critically() {
+        let mut rt = window_runtime(false);
+        let compact = body_rect(&rt);
+        assert!((compact[2] - 230.).abs() < 0.5 && (compact[3] - 37.).abs() < 0.5);
+        let center_x = compact[0] + compact[2] / 2.;
+        assert!((center_x - ISLAND_CANVAS.0 / 2.).abs() < 0.5);
+
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = true;
+            s.from_overview = false;
+            s.from_hovered = false;
+        });
+        rt.frame(0.);
+        let commits_after_open = rt.stats.commits;
+
+        let mut max_w = 0_f32;
+        let mut max_h = 0_f32;
+        let mut width_at_50ms = 0_f32;
+        for step in 1..=72 {
+            rt.frame(1. / 120.);
+            let r = body_rect(&rt);
+            // Midpoint stays anchored at the canvas centre throughout the spring.
+            assert!(((r[0] + r[2] / 2.) - center_x).abs() < 1.0);
+            assert!(r[2] < ISLAND_CANVAS.0 && r[3] < ISLAND_CANVAS.1);
+            // Content anchor stays pinned at (502 - 492) / 2 = 5.0 so text never drifts sideways.
+            let anchor = rt.presented("island-anchor").unwrap().0;
+            assert!((anchor[0] - 5.0).abs() < 1.0, "anchor drifted: {anchor:?}");
+            max_w = max_w.max(r[2]);
+            max_h = max_h.max(r[3]);
+            if step == 6 {
+                width_at_50ms = r[2];
             }
-            assert_eq!(i.frame, Frame::default());
+        }
+        // Zero view commits while Rune animates at 120 Hz.
+        assert_eq!(rt.stats.commits, commits_after_open);
+        // Immediate launch: already well past 30% of travel at 50 ms.
+        assert!(
+            width_at_50ms > 230. + (492. - 230.) * 0.30,
+            "sluggish launch: w@50ms={width_at_50ms}"
+        );
+        // Gentle elastic overshoot on expand, bounded inside ISLAND_CANVAS.
+        assert!(max_w > 494. && max_w < ISLAND_CANVAS.0, "max_w={max_w}");
+        assert!(max_h > 299. && max_h < ISLAND_CANVAS.1, "max_h={max_h}");
+        let settled = body_rect(&rt);
+        assert!((settled[2] - 492.).abs() < 0.5 && (settled[3] - 297.).abs() < 0.5);
+
+        // Collapse uses critically damped spring: crisp settle, zero undershoot below 230.
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = false;
+            s.from_overview = true;
+        });
+        rt.frame(0.);
+        let commits_after_close = rt.stats.commits;
+        let mut min_w = f32::MAX;
+        let mut width_at_close_100ms = 492_f32;
+        for step in 1..=60 {
+            rt.frame(1. / 120.);
+            let r = body_rect(&rt);
+            assert!(((r[0] + r[2] / 2.) - center_x).abs() < 1.0);
+            min_w = min_w.min(r[2]);
+            if step == 12 {
+                width_at_close_100ms = r[2];
+            }
+        }
+        assert_eq!(rt.stats.commits, commits_after_close);
+        assert!(
+            width_at_close_100ms < 492. - (492. - 230.) * 0.65,
+            "sluggish collapse: w@100ms={width_at_close_100ms}"
+        );
+        assert!(min_w >= 229.5, "unexpected collapse undershoot: {min_w}");
+        let closed = body_rect(&rt);
+        assert!((closed[2] - 230.).abs() < 0.5 && (closed[3] - 37.).abs() < 0.5);
+    }
+
+    #[test]
+    fn mid_flight_reversal_preserves_center_and_velocity_without_snapping() {
+        for reverse_steps in [3, 6, 12, 20] {
+            let mut rt = window_runtime(false);
+            let center_x = ISLAND_CANVAS.0 / 2.;
+            rt.update(|s, tx| {
+                tx.animated();
+                s.expanded = true;
+            });
+            rt.frame(0.);
+            for _ in 0..reverse_steps {
+                rt.frame(1. / 120.);
+            }
+            let before_reverse = body_rect(&rt);
+            rt.update(|s, tx| {
+                tx.animated();
+                s.expanded = false;
+                s.from_overview = true;
+            });
+            rt.frame(0.);
+            let at_reverse = body_rect(&rt);
+            // Retargeting never teleports geometry.
+            assert!((at_reverse[2] - before_reverse[2]).abs() < 1.0);
+            assert!((at_reverse[3] - before_reverse[3]).abs() < 1.0);
+            for _ in 0..72 {
+                rt.frame(1. / 120.);
+                let r = body_rect(&rt);
+                assert!(((r[0] + r[2] / 2.) - center_x).abs() < 1.0);
+                assert!(r[2] < ISLAND_CANVAS.0 && r[3] < ISLAND_CANVAS.1);
+            }
+            let final_r = body_rect(&rt);
+            assert!((final_r[2] - 230.).abs() < 0.5 && (final_r[3] - 37.).abs() < 0.5);
         }
     }
+
     #[test]
-    fn hover_threshold_return_spring_and_dismiss_are_independent() {
+    fn unprompted_monitor_updates_mid_flight_never_snap_running_spring() {
+        let mut rt = window_runtime(false);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = true;
+        });
+        rt.frame(0.);
+        for _ in 0..6 {
+            rt.frame(1. / 120.);
+        }
+        let mid = body_rect(&rt);
+        assert!(mid[2] > 260. && mid[2] < 460.);
+        // Periodic 1 Hz metric refresh (unprompted commit, no tx.animated()).
+        rt.update(|s, _| {
+            s.cpu_value = "42%".into();
+            s.monitor.values[0] = "42%".into();
+        });
+        rt.frame(1. / 120.);
+        let after_metric = body_rect(&rt);
+        assert!(
+            after_metric[2] < 480.,
+            "unprompted update snapped running spring: {after_metric:?}"
+        );
+    }
+
+    #[test]
+    fn progress_ring_rotates_on_rune_clock_without_view_commits() {
+        let mut rt = window_runtime(false);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.activity = "翻译中".into();
+        });
+        rt.frame(0.);
+        let commits = rt.stats.commits;
+        let phase_at = |rt: &Runtime<IslandOverlayState>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("island-progress"))
+                .and_then(|e| e.loop_phase)
+        };
+        assert!(rt.frame(0.25));
+        let p1 = phase_at(&rt).expect("rotation loop phase");
+        assert!(rt.frame(0.25));
+        let p2 = phase_at(&rt).expect("rotation loop phase");
+        assert!(p2 != p1, "ring did not rotate: p1={p1}, p2={p2}");
+        assert_eq!(rt.stats.commits, commits);
+    }
+
+    #[test]
+    fn reduced_motion_never_interpolates_geometry() {
+        let mut rt = window_runtime(true);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = true;
+        });
+        rt.frame(0.);
+        assert_eq!(body_rect(&rt)[2], 492.);
+        assert_eq!(body_rect(&rt)[3], 297.);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = false;
+            s.from_overview = true;
+        });
+        rt.frame(0.);
+        assert_eq!(body_rect(&rt)[2], 230.);
+        assert_eq!(body_rect(&rt)[3], 37.);
+    }
+
+    #[test]
+    fn hover_threshold_dismiss_and_no_16ms_polling() {
         let mut i = Interaction::default();
         let t = i.origin;
         let at = |ms| t + Duration::from_millis(ms);
+
         i.hover(true, t);
-        i.tick(t, Face::Compact);
+        let first_wake = i.tick(t, Face::Compact);
+        assert_eq!(i.face, Face::Hovered);
+        // Schedules only the discrete hover deadline (300 ms), never 16 ms polling.
+        assert_eq!(first_wake, Some(Duration::from_millis(300)));
+
         assert_eq!(
             i.tick(at(250), Face::Compact),
             Some(Duration::from_millis(50))
         );
-        assert_eq!(i.frame.size, Face::Hovered.size());
+        assert_eq!(i.face, Face::Hovered);
+
+        // Aborted hover cancels cleanly with no further wakeups.
         i.hover(false, at(250));
-        i.tick(at(250), Face::Compact);
-        i.tick(at(310), Face::Compact);
+        assert_eq!(i.tick(at(250), Face::Compact), None);
+        assert_eq!(i.face, Face::Compact);
         assert!(!i.expanded());
-        assert!(i.frame.size.0 < Face::Hovered.size().0 && i.frame.opacity == 1.);
+
+        // Full hover dwell expands to Overview.
         i.hover(true, at(400));
-        i.tick(at(400), Face::Compact);
+        assert_eq!(
+            i.tick(at(400), Face::Compact),
+            Some(Duration::from_millis(300))
+        );
         i.tick(at(699), Face::Compact);
         assert!(!i.expanded());
-        i.tick(at(700), Face::Compact);
+        assert_eq!(i.tick(at(700), Face::Compact), None);
         assert!(i.expanded() && !i.active);
-        assert_eq!(i.frame.size, Face::Hovered.size());
-        i.tick(at(900), Face::Progress);
-        assert!(i.frame.size.0 > Face::Overview.size().0);
-        i.tick(at(1000), Face::Completed);
-        assert_eq!(i.frame.size, Face::Overview.size());
+        assert_eq!(i.face, Face::Overview);
+
+        // Pointer leave schedules the 450 ms dismiss deadline; re-entry cancels it.
         i.hover(false, at(1010));
         i.hover(true, at(1210));
-        i.tick(at(1510), Face::Compact);
+        assert_eq!(i.tick(at(1510), Face::Compact), None);
         assert!(i.expanded());
+
+        // Full leave collapses and holds showing_overview() until the collapse handoff window.
         i.hover(false, at(1600));
-        i.tick(at(2049), Face::Compact);
+        assert_eq!(
+            i.tick(at(2049), Face::Compact),
+            Some(Duration::from_millis(1))
+        );
         assert!(i.expanded());
-        i.tick(at(2050), Face::Compact);
+        assert_eq!(
+            i.tick(at(2050), Face::Compact),
+            Some(Duration::from_millis(COLLAPSE_HANDOFF_MS))
+        );
         assert!(!i.expanded());
-        i.tick(at(2290), Face::Compact);
-        assert_eq!(i.frame, Frame::default());
+        assert!(i.showing_overview());
+        assert_eq!(i.face, Face::Compact);
+        assert_eq!(i.tick(at(2050 + COLLAPSE_HANDOFF_MS), Face::Compact), None);
+        assert!(!i.showing_overview());
     }
+
     #[test]
-    fn active_escape_requires_reentry_and_reduced_motion_never_interpolates_geometry() {
+    fn active_escape_requires_reentry_and_reduced_motion_skips_hover_cue() {
         let mut i = Interaction::default();
         i.configure(&Default::default(), true);
         let t = i.origin;
         i.hover(true, t);
+        i.tick(t, Face::Compact);
+        assert_eq!(i.face, Face::Compact);
         i.open();
         i.tick(t, Face::Compact);
-        for ms in 1..=120 {
-            i.tick(t + Duration::from_millis(ms), Face::Compact);
-            assert!(i.frame.size == Face::Compact.size() || i.frame.size == Face::Overview.size());
-        }
+        assert_eq!(i.face, Face::Overview);
         assert!(i.active);
         i.collapse();
         i.hover(true, t + Duration::from_millis(125));

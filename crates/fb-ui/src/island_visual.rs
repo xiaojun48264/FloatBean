@@ -1,10 +1,13 @@
 //! The compact view, activity and detail pages share one surface and one time series.
 use super::*;
-use crate::island_motion::extra_width;
+use crate::island_motion::{
+    SPRING_ACTIVITY_ENTER, SPRING_ACTIVITY_EXIT, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
+    extra_width,
+};
 use fb_core::{IslandMetric, IslandMode, IslandPreferences};
 use rune::{
-    AnimExt, Curve, Easing, FillRule, LineCap, Path, Shape, ShapeGradient, Spring, TextStyle,
-    Transition, Tx, canvas,
+    Anim, AnimExt, Curve, Easing, FillRule, LineCap, LoopSpec, Path, Shape, ShapeGradient, Spring,
+    TextStyle, Transition, Tx, canvas,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -186,9 +189,9 @@ fn stroke(d: &str, ink: Color, size: f32) -> El {
 mod monitor;
 use monitor::{details, overview};
 
-fn progress(s: &IslandOverlayState, diameter: f32) -> El {
+fn progress(s: &IslandOverlayState, diameter: f32, animate_ring: bool) -> El {
     let start = -FRAC_PI_2
-        + if s.progress.is_none() {
+        + if s.progress.is_none() && !animate_ring {
             s.ring_phase * TAU
         } else {
             0.
@@ -210,14 +213,16 @@ fn progress(s: &IslandOverlayState, diameter: f32) -> El {
             mint(),
         );
     let k = diameter / 37.;
+    let mut ring = canvas(arc.view_box(28., 28.))
+        .key("island-progress")
+        .size(28. * k, 28. * k)
+        .absolute(4.5 * k, 4.5 * k);
+    if animate_ring && s.progress.is_none() {
+        ring = ring.looping(LoopSpec::rotation(1.1));
+    }
     rounded_surface(diameter, diameter, diameter / 2.)
         .key("island-activity")
-        .child(
-            canvas(arc.view_box(28., 28.))
-                .key("island-progress")
-                .size(28. * k, 28. * k)
-                .absolute(4.5 * k, 4.5 * k),
-        )
+        .child(ring)
         .child(
             el().size(diameter, diameter)
                 .absolute(0., 0.5 * k)
@@ -266,14 +271,16 @@ fn completion(message: &str) -> El {
 }
 // Rune's native overlay input uses rectangles. Narrow the ends of each band so
 // the transparent corners and the gap before the progress ring stay pass-through.
-fn rounded_surface(w: f32, h: f32, r: f32) -> El {
-    let mut root = el().size(w, h).radius(r).clip_rounded(r).fill(Color::BLACK);
+// `instant_changes` keeps the invisible hit bands from allocating 21 spring tracks
+// while the parent `island-body` springs its rounded clip.
+fn hit_bands(w: f32, h: f32, r: f32) -> El {
+    let mut layer = el().size(w, h).instant_changes();
     let bands = 10;
     for i in 0..bands {
         let y = r * i as f32 / bands as f32;
         let inset = r - (r * r - (r - y).powi(2)).max(0.).sqrt();
         for offset in [y, h - y - r / bands as f32] {
-            root = root.child(
+            layer = layer.child(
                 el().absolute(inset, offset)
                     .size((w - 2. * inset).max(1.), r / bands as f32)
                     .hit(),
@@ -281,36 +288,251 @@ fn rounded_surface(w: f32, h: f32, r: f32) -> El {
         }
     }
     if h > 2. * r {
-        root = root.child(el().absolute(0., r).size(w, h - 2. * r).hit());
+        layer = layer.child(el().absolute(0., r).size(w, h - 2. * r).hit());
     }
-    root
+    layer
+}
+
+fn rounded_surface(w: f32, h: f32, r: f32) -> El {
+    el().size(w, h)
+        .radius(r)
+        .clip_rounded(r)
+        .fill(Color::BLACK)
+        .child(hit_bands(w, h, r).absolute(0., 0.))
 }
 
 pub(crate) fn island_window_view(s: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
     let (width, height) = super::ISLAND_CANVAS;
-    let (surface, size) = island_surface(s);
+    let (surface, size, frame_anim) = island_surface_with_motion(s);
     let extra = extra_width(&s.prefs);
     let inset = (width - extra - super::island_window_size((size.0 - extra, size.1)).0) / 2.;
     // Only the rounded surface contributes native input regions.
-    let mut host = el().size(width, height).child(surface.absolute(inset, 0.));
+    let mut host = el()
+        .size(width, height)
+        .child(surface.absolute(inset, 0.).frame_motion(frame_anim));
     if s.frame.is_none() && !s.expanded {
         // Rune resolves Windows fallback fonts asynchronously. Shape the
-        // Chinese title at initial layout, while only the Latin readings are
-        // visible, so the first panel frame already has its glyphs.
+        // overview's Chinese labels while compact so the first expand frame
+        // never stalls on font fallback.
         host = host.child(
-            label("浮豆", 18., 600., Color::WHITE)
-                .absolute(width / 2., 0.)
-                .opacity(0.),
+            label(
+                "浮豆最近秒内存读写截图翻译提取文字已暂停不可用",
+                18.,
+                600.,
+                Color::WHITE,
+            )
+            .absolute(width / 2., 0.)
+            .opacity(0.),
         );
     }
     host
 }
 
 pub fn island_overlay_view(s: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
-    island_surface(s).0
+    island_surface_with_motion(s).0
 }
 
-fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
+fn island_surface_with_motion(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
+    if let Some((w, h)) = s.frame {
+        let (el, size) = island_surface_snapshot(s, (w, h));
+        return (el, size, Anim::INSTANT);
+    }
+    island_surface_live(s)
+}
+
+fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
+    use crate::island_motion::Face;
+    const ANCHOR_W: f32 = 492.;
+    const ANCHOR_H: f32 = 297.;
+
+    let fade = s.animation == IslandAnimation::Fade || s.prefs.reduced_motion;
+    let complete = s
+        .completion
+        .as_deref()
+        .filter(|_| s.prefs.show_activity && !s.expanded);
+    let busy = complete.is_none() && !s.expanded && s.prefs.show_activity && !s.activity.is_empty();
+    let face = if s.expanded {
+        Face::Overview
+    } else if busy {
+        Face::Progress
+    } else if complete.is_some() {
+        Face::Completed
+    } else if s.hovered && !fade {
+        Face::Hovered
+    } else {
+        Face::Compact
+    };
+    let surface_spring = if fade {
+        Spring::NONE
+    } else if face == Face::Overview {
+        SPRING_EXPAND
+    } else if face == Face::Hovered {
+        SPRING_HOVER
+    } else if matches!(face, Face::Progress | Face::Completed) {
+        if s.from_overview {
+            SPRING_COLLAPSE
+        } else {
+            SPRING_ACTIVITY_ENTER
+        }
+    } else if s.from_hovered {
+        SPRING_HOVER
+    } else {
+        SPRING_COLLAPSE
+    };
+    let frame_anim: Anim = if fade {
+        Anim::INSTANT
+    } else {
+        surface_spring.into()
+    };
+
+    let extra = extra_width(&s.prefs);
+    let (w, h) = face.sized(extra);
+    let compact_w = Face::Compact.sized(extra).0;
+    let body_w = if busy { compact_w } else { w };
+    let radius = (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.));
+
+    let face_content = if let Some(value) = complete {
+        let base = el()
+            .key("island-face-completion")
+            .absolute((ANCHOR_W - 265.) / 2., 0.)
+            .size(265., 46.)
+            .origin(0.5, 0.)
+            .mount_whole()
+            .child(completion(value));
+        if fade {
+            let f = Curve::ease_in_out(0.12);
+            base.transition(Transition::opacity())
+                .transition_motion(f, f)
+        } else {
+            base.transition(Transition::scale(0.92).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::Spring(SPRING_ACTIVITY_ENTER),
+                    Curve::tween(0.09, Easing::EASE_OUT),
+                )
+                .transition_opacity_motion(
+                    Curve::tween(0.11, Easing::EASE_OUT),
+                    Curve::tween(0.07, Easing::EASE_OUT),
+                )
+                .enter_delay(0.03)
+        }
+    } else if s.expanded {
+        let content = if let Some(i) = s.detail.filter(|&i| i < 5) {
+            details(s, i)
+        } else {
+            overview(s)
+        };
+        let base = el()
+            .key("island-face-overview")
+            .absolute(0., 0.)
+            .size(ANCHOR_W, ANCHOR_H)
+            .origin(0.5, 0.)
+            .mount_whole()
+            .child(content);
+        if fade {
+            let f = Curve::ease_in_out(0.12);
+            base.transition(Transition::opacity())
+                .transition_motion(f, f)
+        } else {
+            base.transition(Transition::scale(0.90).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::Spring(SPRING_EXPAND),
+                    Curve::tween(0.11, Easing::EASE_OUT),
+                )
+                .transition_opacity_motion(
+                    Curve::tween(0.15, Easing::EASE_OUT),
+                    Curve::tween(0.08, Easing::EASE_OUT),
+                )
+                .enter_delay(0.04)
+        }
+    } else {
+        let base = el()
+            .key("island-face-compact")
+            .absolute((ANCHOR_W - compact_w) / 2., 0.)
+            .size(compact_w, 37.)
+            .origin(0.5, 0.)
+            .mount_whole()
+            .child(capsule(&s.prefs, &s.monitor));
+        if fade {
+            let f = Curve::ease_in_out(0.12);
+            base.transition(Transition::opacity())
+                .transition_motion(f, f)
+        } else {
+            base.transition(Transition::scale(0.92).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::Spring(SPRING_COLLAPSE),
+                    Curve::tween(0.09, Easing::EASE_OUT),
+                )
+                .transition_opacity_motion(
+                    Curve::tween(0.11, Easing::EASE_OUT),
+                    Curve::tween(0.07, Easing::EASE_OUT),
+                )
+                .enter_delay(0.05)
+        }
+    };
+
+    // Pin the content anchor to the capsule's horizontal centre on the exact same
+    // spring as `island-surface` and `island-body`, so content never drifts sideways
+    // through expansion, overshoot, or mid-flight reversals.
+    let anchor = el()
+        .key("island-anchor")
+        .absolute((body_w - ANCHOR_W) / 2., 0.)
+        .size(ANCHOR_W, ANCHOR_H)
+        .token_motion(Spring::SMOOTH)
+        .frame_motion(frame_anim)
+        .child(face_content);
+
+    let body = rounded_surface(body_w, h, radius)
+        .key("island-body")
+        .motion(surface_spring)
+        .frame_motion(frame_anim)
+        .child(anchor);
+
+    let mut root = el()
+        .key("island-surface")
+        .size(w, h)
+        .motion(surface_spring)
+        .frame_motion(frame_anim)
+        .on_hover_change(hover)
+        .child(body.absolute(0., 0.));
+
+    if busy {
+        let ring = progress(s, 37., !fade)
+            .absolute(w - 37., 0.)
+            .frame_motion(frame_anim);
+        let ring = if fade {
+            let f = Curve::ease_in_out(0.12);
+            ring.transition(Transition::opacity())
+                .transition_motion(f, f)
+        } else {
+            ring.transition(
+                Transition::scale(0.5)
+                    .allow_small_scale()
+                    .combined(Transition::opacity()),
+            )
+            .transition_motion(
+                Curve::Spring(SPRING_ACTIVITY_ENTER),
+                Curve::Spring(SPRING_ACTIVITY_EXIT),
+            )
+            .transition_opacity_motion(
+                Curve::tween(0.12, Easing::EASE_OUT),
+                Curve::tween(0.09, Easing::EASE_OUT),
+            )
+        };
+        root = root.child(ring);
+    }
+
+    if !s.expanded && s.prefs.interaction_mode != IslandMode::Hover {
+        root = root
+            .on_long_press(|s: &mut IslandOverlayState, _, _: &mut Tx| send(s, MonitorAction::Open))
+            .long_press_delay(std::time::Duration::from_millis(
+                fb_core::LONG_PRESS_DELAY_MS,
+            ));
+    }
+    (root, (w, h), frame_anim)
+}
+
+/// Explicit-geometry snapshot renderer used by deterministic preview scenes (`island_preview`).
+fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (f32, f32)) {
     use crate::island_motion::Face;
     let complete = s
         .completion
@@ -327,8 +549,6 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
         Face::Compact
     };
     let extra = extra_width(&s.prefs);
-    let (w, h) = s.frame.unwrap_or_else(|| face.sized(extra));
-    // Both the normal and completed capsules have semicircular ends.
     let radius = (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.));
     let content = if let Some(value) = complete {
         completion(value)
@@ -342,8 +562,6 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
         capsule(&s.prefs, &s.monitor)
     };
     let fade = s.animation == IslandAnimation::Fade;
-    // A progress transition only changes the space beside the readouts.
-    // Never stretch or blank the main capsule while the ring arrives.
     let sliding = s.prefs.show_activity
         && !fade
         && !s.expanded
@@ -363,8 +581,6 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
     } else {
         face.sized(extra)
     };
-    // Keep every row in the silhouette as the panel recedes. The upper
-    // midpoint, including the scale pivot, stays on the capsule's axis.
     let fit = (body_w / content_w).min(h / content_h);
     let zoom = if s.expanded { fit } else { fit.min(1.) };
     let body = rounded_surface(body_w, h, radius).key("island-body").child(
@@ -390,7 +606,7 @@ fn island_surface(s: &IslandOverlayState) -> (El, (f32, f32)) {
     if scale > 0.15 {
         let diameter = 37. * scale;
         root = root.child(
-            progress(s, diameter)
+            progress(s, diameter, false)
                 .absolute(w - diameter, (37. - diameter) / 2.)
                 .opacity(if sliding {
                     scale

@@ -102,6 +102,30 @@ fn settings_pill_tracks_the_latest_tab_without_moving_buttons() {
 }
 
 #[test]
+fn settings_toggle_thumb_springs_smoothly_and_snaps_under_reduced_motion() {
+    let mut rt = runtime(640.);
+    let thumb_x = |rt: &rune::Runtime<App>| rt.presented("island-activity-thumb").unwrap().0[0];
+    let on_x = thumb_x(&rt);
+    click(&mut rt, "island-activity");
+    rt.frame(0.04);
+    let mid_x = thumb_x(&rt);
+    assert!(
+        mid_x < on_x && mid_x > on_x - 20.,
+        "expected mid-flight thumb slide, got on_x={on_x}, mid_x={mid_x}"
+    );
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    let off_x = thumb_x(&rt);
+    assert!((off_x - (on_x - 20.)).abs() < 0.1);
+
+    rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
+    rt.frame(0.016);
+    click(&mut rt, "island-activity");
+    assert!((thumb_x(&rt) - on_x).abs() < 0.1);
+}
+
+#[test]
 fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     let mut rt = runtime(640.);
     for key in [

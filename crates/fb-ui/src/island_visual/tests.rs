@@ -260,17 +260,23 @@ fn overview_tabs_and_device_menu_select_only_the_chosen_generation() {
     }
     click(&mut rt, "monitor-2");
     assert_eq!(rt.state.detail, Some(2));
-    advance(&mut rt, 11);
+    advance(&mut rt, 5);
     let sheet_x = rt.presented("monitor-detail-sheet").unwrap().0[0];
     let ([overview_x, ..], opacity) = rt.presented("monitor-overview").unwrap();
     assert!(
-        opacity > 0.2 && opacity < 0.4,
+        opacity > 0.1 && opacity < 0.7,
         "mid-slide opacity {opacity}"
     );
-    assert!((190.0..290.0).contains(&sheet_x));
-    assert!((-110.0..-65.0).contains(&overview_x));
+    assert!(
+        (80.0..320.0).contains(&sheet_x),
+        "mid-slide sheet_x {sheet_x}"
+    );
+    assert!(
+        (-135.0..-35.0).contains(&overview_x),
+        "mid-slide overview_x {overview_x}"
+    );
     assert_eq!(rt.presented("island-body").unwrap().0, [0., 0., 492., 297.]);
-    advance(&mut rt, 16);
+    advance(&mut rt, 24);
     click(&mut rt, "monitor-device");
     assert!(rt.state.device_menu);
     click(&mut rt, "monitor-device-1");

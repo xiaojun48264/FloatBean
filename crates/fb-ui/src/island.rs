@@ -87,6 +87,9 @@ pub struct IslandOverlayState {
     control: MonitorControl,
     pub monitor: MonitorView,
     pub expanded: bool,
+    pub hovered: bool,
+    pub from_overview: bool,
+    pub from_hovered: bool,
     pub active: bool,
     pub prefs: fb_core::IslandPreferences,
     pub translation_allowed: bool,
@@ -114,6 +117,9 @@ impl Default for IslandOverlayState {
             monitor: Default::default(),
             control: Default::default(),
             expanded: false,
+            hovered: false,
+            from_overview: false,
+            from_hovered: false,
             active: false,
             prefs: Default::default(),
             translation_allowed: false,
@@ -175,6 +181,8 @@ pub struct RuneIslandSurface {
     pub(crate) on_presented: Option<fn()>,
     pub(crate) motion: Interaction,
     keys: bool,
+    last_face: Face,
+    last_reduced: bool,
     handle: OverlayHandle<IslandOverlayState>,
     placement: IslandPlacement,
     pending_placement: Option<IslandPlacement>,
@@ -199,14 +207,15 @@ impl RuneIslandSurface {
     ) {
         self.motion.configure(prefs, reduced);
         let prefs = prefs.clone();
-        let frame = self.motion.frame;
+        let animation = self.motion.animation();
         self.handle.update(move |s, tx| {
             if s.prefs.primary_metrics != prefs.primary_metrics {
                 tx.instant();
-                s.frame = Some(frame.size);
-                s.opacity = frame.opacity;
+                s.frame = None;
+                s.opacity = 1.;
             }
             s.prefs = prefs;
+            s.animation = animation;
             s.translation_allowed = translation;
             s.shortcut_warning = shortcut_warning;
         });
@@ -219,14 +228,19 @@ impl RuneIslandSurface {
         if !self.visible {
             return;
         }
-        let old = self.motion.frame;
         if let Some(delay) = self.motion.tick(now, activity) {
             tx.wake_after(delay);
         }
+        let face = self.motion.face;
+        let prev_face = self.motion.prev_face;
         let active = self.motion.active;
-        if self.keys == active && self.motion.frame == old {
+        let reduced = self.motion.reduced;
+        let face_changed = face != self.last_face;
+        if !face_changed && self.keys == active && self.last_reduced == reduced {
             return;
         }
+        self.last_face = face;
+        self.last_reduced = reduced;
         if self.keys != active {
             if active {
                 self.handle.request_keys();
@@ -235,34 +249,34 @@ impl RuneIslandSurface {
             }
             self.keys = active;
         }
-        let frame = self.motion.frame;
-        let reduced = self.motion.reduced;
         self.handle.update(move |s, tx| {
-            // Interaction already sampled this frame. A second layout spring
-            // would move the content and its clip on different clocks.
-            if old.size != frame.size || old.opacity != frame.opacity {
-                tx.instant();
+            // Semantic face changes animate on Rune's VSync-paced spring engine.
+            // Unprompted periodic metric refreshes stay instant without touching running tracks.
+            if face_changed {
+                tx.animated();
             }
-            s.frame = Some(frame.size);
-            s.opacity = frame.opacity;
-            s.ring_phase = frame.phase;
+            s.frame = None;
+            s.opacity = 1.;
+            s.hovered = face == Face::Hovered;
+            s.from_overview = prev_face == Face::Overview;
+            s.from_hovered = prev_face == Face::Hovered;
             s.active = active;
             s.animation = if reduced {
                 IslandAnimation::Fade
             } else {
                 IslandAnimation::Spring
             };
-            s.expanded = frame.face == Face::Overview;
+            s.expanded = face == Face::Overview;
             if !s.expanded {
                 s.detail = None;
                 s.device_menu = false;
             }
-            s.activity = if frame.face == Face::Progress {
+            s.activity = if face == Face::Progress {
                 "翻译中".into()
             } else {
                 String::new()
             };
-            s.completion = (frame.face == Face::Completed).then(|| "翻译完成".into());
+            s.completion = (face == Face::Completed).then(|| "翻译完成".into());
         });
     }
     pub(crate) fn update_monitor(&self, monitor: MonitorView) {
@@ -296,6 +310,8 @@ impl RuneIslandSurface {
             on_presented: None,
             motion: Default::default(),
             keys: false,
+            last_face: Face::Compact,
+            last_reduced: false,
             placement,
             pending_placement: None,
             visible: false,
@@ -342,9 +358,14 @@ impl IslandSurface for RuneIslandSurface {
             self.placement = placement;
         }
         self.motion.reset();
+        self.last_face = Face::Compact;
         self.apply_placement(self.placement);
-        self.handle.update(|state, _| {
+        self.handle.update(|state, tx| {
+            tx.settle();
             state.expanded = false;
+            state.hovered = false;
+            state.from_overview = false;
+            state.from_hovered = false;
             state.frame = None;
             state.opacity = 1.;
             state.detail = None;
@@ -368,6 +389,7 @@ impl IslandSurface for RuneIslandSurface {
 
     fn hide(&mut self) {
         self.motion.reset();
+        self.last_face = Face::Compact;
         if self.keys {
             self.handle.release_keys();
             self.keys = false;
@@ -381,8 +403,12 @@ impl IslandSurface for RuneIslandSurface {
         } else {
             self.handle.hide();
         }
-        self.handle.update(|state, _| {
+        self.handle.update(|state, tx| {
+            tx.settle();
             state.expanded = false;
+            state.hovered = false;
+            state.from_overview = false;
+            state.from_hovered = false;
             state.frame = None;
             state.opacity = 1.;
             state.detail = None;
@@ -407,10 +433,14 @@ impl IslandSurface for RuneIslandSurface {
 
     fn begin_expand(&mut self, animation: IslandAnimation) {
         self.animation_starts = self.animation_starts.saturating_add(1);
+        self.last_face = Face::Overview;
         self.handle.update(move |state, tx| {
-            tx.instant();
+            tx.animated();
             state.expanded = true;
-            state.frame = Some(Face::Overview.size());
+            state.hovered = false;
+            state.from_overview = false;
+            state.from_hovered = false;
+            state.frame = None;
             state.animation = animation;
         });
     }

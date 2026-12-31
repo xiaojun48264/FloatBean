@@ -298,8 +298,14 @@ fn toggle<H: DesktopCommandHandler>(
     key: &'static str,
     title: &'static str,
     enabled: bool,
+    reduced: bool,
     field: fn(&mut fb_core::IslandPreferences) -> &mut bool,
 ) -> El {
+    let slide = if reduced {
+        Curve::Instant
+    } else {
+        Curve::Spring(Spring::new(0.20, 0.12))
+    };
     setting(
         title,
         el().key(key)
@@ -313,13 +319,21 @@ fn toggle<H: DesktopCommandHandler>(
                 Color::srgb(0xC2C2C2)
             })
             .child(
-                el().absolute(if enabled { 22. } else { 2. }, 2.)
+                el().key(format!("{key}-thumb"))
+                    .absolute(if enabled { 22. } else { 2. }, 2.)
                     .size(20., 20.)
                     .radius(10.)
-                    .fill(Color::WHITE),
+                    .fill(Color::WHITE)
+                    .frame_motion(slide),
             )
-            .on_press(move |s: &mut DesktopAppState<H>, _: &mut Tx| {
+            .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                let was_reduced = s.reduce_island_motion();
                 commit(s, |p| *field(&mut p.island) = !enabled);
+                if was_reduced || s.reduce_island_motion() {
+                    tx.instant();
+                } else {
+                    tx.color_motion(Spring::from_response(0.14, 1.));
+                }
             }),
     )
 }
@@ -521,7 +535,7 @@ fn preview(ui: &PreferencesUi) -> El {
     })
 }
 
-fn island<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
+fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
     let p = &ui.value.island;
     let group = col()
         .w_full()
@@ -552,24 +566,28 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
             "island-activity",
             "活动提醒",
             p.show_activity,
+            reduced,
             |p| &mut p.show_activity,
         ))
         .child(toggle::<H>(
             "island-fullscreen",
             "全屏时隐藏",
             p.hide_in_fullscreen,
+            reduced,
             |p| &mut p.hide_in_fullscreen,
         ))
         .child(toggle::<H>(
             "island-hide-capture",
             "截图时隐藏",
             p.hide_during_capture,
+            reduced,
             |p| &mut p.hide_during_capture,
         ))
         .child(toggle::<H>(
             "island-reduce",
             "减少动态效果",
             p.reduced_motion,
+            reduced,
             |p| &mut p.reduced_motion,
         ))
         .child(setting(
@@ -773,7 +791,7 @@ pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
             .child(if ui.shortcuts {
                 keyboard::<H>(ui)
             } else {
-                island::<H>(ui)
+                island::<H>(ui, s.reduce_island_motion())
             }),
     );
     col()
