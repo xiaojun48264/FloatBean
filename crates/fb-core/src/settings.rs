@@ -175,6 +175,7 @@ impl Default for PrivacyPreferences {
 pub struct GeneralPreferences {
     pub launch_at_login: bool,
     pub interface_language: String,
+    pub interface_font: Option<String>,
     pub auto_check_updates: bool,
 }
 impl Default for GeneralPreferences {
@@ -182,6 +183,7 @@ impl Default for GeneralPreferences {
         Self {
             launch_at_login: false,
             interface_language: "zh-CN".into(),
+            interface_font: None,
             auto_check_updates: true,
         }
     }
@@ -288,8 +290,23 @@ impl Preferences {
                 "general.interface_language is empty".into(),
             ));
         }
+        if let Some(font) = &self.general.interface_font
+            && !is_valid_interface_font(font)
+        {
+            return Err(SettingsError::Invalid(
+                "general.interface_font is invalid".into(),
+            ));
+        }
         Ok(())
     }
+}
+
+fn is_valid_interface_font(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed == name
+        && trimmed.chars().count() <= 128
+        && !trimmed.chars().any(char::is_control)
 }
 
 fn shortcut_identity(v: &str) -> Option<(u8, u8)> {
@@ -435,10 +452,11 @@ fn serialize_preferences(p: &Preferences) -> String {
             .unwrap_or_else(|| "null".into())
     };
     format!(
-        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"style\":\"{}\",\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"interfaceFont\":{},\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"style\":\"{}\",\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
         p.schema_version,
         p.general.launch_at_login,
         escape(&p.general.interface_language),
+        opt(&p.general.interface_font),
         p.general.auto_check_updates,
         metrics,
         p.island.style,
@@ -579,6 +597,17 @@ fn parse_preferences(root: crate::json::JsonObject<'_>) -> (Preferences, Vec<Str
         match val.as_str() {
             Some(v) if !v.trim().is_empty() => p.general.interface_language = v.to_owned(),
             _ => reset.push("general.interface_language".into()),
+        }
+    }
+    if let Some(val) = field(root, "general", "interfaceFont") {
+        if val.is_null() {
+            p.general.interface_font = None;
+        } else if let Some(v) = val.as_str()
+            && is_valid_interface_font(v.trim())
+        {
+            p.general.interface_font = Some(v.trim().to_owned());
+        } else {
+            reset.push("general.interface_font".into());
         }
     }
     if let Some(val) = field(root, "island", "primaryMetrics") {

@@ -270,61 +270,64 @@ fn settings_toggle_thumb_springs_smoothly_and_snaps_under_reduced_motion() {
 }
 
 #[test]
-fn style_switcher_pill_slides_smoothly_and_snaps_under_reduced_motion() {
+fn style_select_popover_animates_preview_without_reflow_and_dismisses_outside() {
     let mut rt = runtime(640.);
-    let pill = |rt: &rune::Runtime<App>| rt.presented("island-style-indicator").unwrap().0;
     let preview_offset = |rt: &rune::Runtime<App>| {
         rt.presented("island-preview-capsule").unwrap().0[1]
             - rt.presented("island-preview").unwrap().0[1]
     };
-    let left = rt.presented("island-style-0").unwrap().0;
-    let right = rt.presented("island-style-1").unwrap().0;
-    assert_eq!(pill(&rt), left);
-    assert_eq!(right[2], left[2]);
+    let mode_rect_before = rt.presented("island-mode").unwrap().0;
     assert!((preview_offset(&rt) - crate::island_top_margin(IslandStyle::DockedNotch)).abs() < 0.1);
+    assert!(rt.find("select-popover").is_none());
+
+    // Opening the Select popover floats above the layout without pushing rows below.
+    click(&mut rt, "island-style");
+    assert!(rt.find("select-popover").is_some());
+    assert!(rt.find("select-backdrop").is_some());
+    assert_eq!(rt.presented("island-mode").unwrap().0, mode_rect_before);
 
     click(&mut rt, "island-style-1");
     assert_eq!(
         rt.state.preferences.value.island.style,
         IslandStyle::FloatingPill
     );
+    assert!(rt.find("select-popover").is_none());
     rt.frame(0.04);
-    let mid_x = pill(&rt)[0];
+    let mid_y = preview_offset(&rt);
     assert!(
-        mid_x > left[0] && mid_x < right[0],
-        "expected mid-flight style indicator slide, got left={left:?}, mid_x={mid_x}, right={right:?}"
+        mid_y > crate::island_top_margin(IslandStyle::DockedNotch)
+            && mid_y < crate::island_top_margin(IslandStyle::FloatingPill),
+        "expected mid-flight preview capsule slide, got mid_y={mid_y}"
     );
-    assert_eq!(rt.presented("island-style-0").unwrap().0, left);
-    assert_eq!(rt.presented("island-style-1").unwrap().0, right);
     for _ in 0..30 {
         rt.frame(0.016);
     }
-    assert!((pill(&rt)[0] - right[0]).abs() < 0.1);
     assert!(
         (preview_offset(&rt) - crate::island_top_margin(IslandStyle::FloatingPill)).abs() < 0.1
     );
 
+    // Clicking outside on the backdrop closes the popover without mutating the value.
+    click(&mut rt, "island-style");
+    assert!(rt.find("select-popover").is_some());
+    rt.pointer_down(20., 20.);
+    rt.pointer_up(20., 20.);
+    rt.frame(0.016);
+    assert!(rt.find("select-popover").is_none());
+    assert_eq!(
+        rt.state.preferences.value.island.style,
+        IslandStyle::FloatingPill
+    );
+
+    // Reduced motion snaps the preview immediately when switching back via Select.
+    rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
+    rt.frame(0.016);
+    click(&mut rt, "island-style");
     click(&mut rt, "island-style-0");
     assert_eq!(
         rt.state.preferences.value.island.style,
         IslandStyle::DockedNotch
     );
-    rt.frame(0.04);
-    let back_x = pill(&rt)[0];
-    assert!(back_x > left[0] && back_x < right[0]);
-    for _ in 0..30 {
-        rt.frame(0.016);
-    }
-    assert!((pill(&rt)[0] - left[0]).abs() < 0.1);
     assert!((preview_offset(&rt) - crate::island_top_margin(IslandStyle::DockedNotch)).abs() < 0.1);
-
-    rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
-    rt.frame(0.016);
-    click(&mut rt, "island-style-1");
-    assert!((pill(&rt)[0] - right[0]).abs() < 0.1);
-    assert!(
-        (preview_offset(&rt) - crate::island_top_margin(IslandStyle::FloatingPill)).abs() < 0.1
-    );
 }
 
 #[test]
@@ -361,6 +364,7 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     let memory = rt.find("island-memory").unwrap();
     assert!(disk.0 < memory.0);
     for key in [
+        "island-style",
         "island-style-1",
         "island-mode",
         "island-mode-2",
@@ -387,6 +391,7 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     assert_eq!(p.placement_mode, IslandPlacementMode::EveryDisplay);
     assert!(p.reduced_motion && !p.hide_in_fullscreen && p.hide_during_capture && !p.show_activity);
     assert_eq!(p.hover_delay_ms, 450);
+    click(&mut rt, "island-style");
     click(&mut rt, "island-style-0");
     assert_eq!(
         rt.state.preferences.value.island.style,
@@ -619,4 +624,105 @@ fn compact_window_keeps_close_and_conflict_visible() {
     }
     click(&mut rt, "island-conflict");
     assert!(rt.find("island-shortcut-input-1").is_some());
+}
+
+#[test]
+fn general_settings_toggles_launch_at_login_and_switches_interface_font_live() {
+    let mut rt = runtime(1200.);
+    rt.update(|s, _| {
+        s.preferences.set_font_catalog_for_test(vec![
+            "@SimSun".into(),
+            ".SF NS".into(),
+            "Wingdings".into(),
+            "Arial".into(),
+            "Segoe UI".into(),
+            "Microsoft YaHei UI".into(),
+            "Cascadia Mono".into(),
+        ]);
+    });
+    rt.frame(0.016);
+
+    assert!(rt.find("general-card").is_some());
+    assert!(!rt.state.preferences.value.general.launch_at_login);
+    assert_eq!(rt.state.preferences.value.general.interface_font, None);
+
+    // Toggle launch at login on and off.
+    let (tx, ty) = rt
+        .find("general-launch-at-login")
+        .expect("general-launch-at-login");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    assert!(rt.state.preferences.value.general.launch_at_login);
+
+    let (tx, ty) = rt
+        .find("general-launch-at-login")
+        .expect("general-launch-at-login");
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    assert!(!rt.state.preferences.value.general.launch_at_login);
+
+    // Open searchable interface font Select popover without moving the update card below.
+    let update_rect_before = rt.presented("update-card").unwrap().0;
+    let (fx, fy) = rt
+        .find("general-interface-font")
+        .expect("general-interface-font");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.016);
+    assert!(rt.find("select-popover").is_some());
+    assert!(rt.find("general-font-search").is_some());
+    assert!(rt.find("general-font-default").is_some());
+    assert_eq!(rt.presented("update-card").unwrap().0, update_rect_before);
+    // Recommended fonts come first: option 0 = Microsoft YaHei UI, 1 = Segoe UI, 2 = Cascadia Mono, 3 = Arial.
+    assert!(rt.find("general-font-option-0").is_some());
+    assert!(rt.find("general-font-option-3").is_some());
+    assert!(rt.find("general-font-option-4").is_none());
+
+    // Search by Chinese alias "微软雅黑" narrows list to Microsoft YaHei UI.
+    rt.update(|s, _| {
+        s.preferences.font_query.replace_text("微软雅黑");
+    });
+    rt.frame(0.016);
+    assert!(rt.find("general-font-option-0").is_some());
+    assert!(rt.find("general-font-option-1").is_none());
+    let (ox, oy) = rt.find("general-font-option-0").unwrap();
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.016);
+
+    assert_eq!(
+        rt.state.preferences.value.general.interface_font.as_deref(),
+        Some("Microsoft YaHei UI")
+    );
+    assert!(rt.find("select-popover").is_none());
+    assert_eq!(
+        rt.font_families(),
+        ("\"Microsoft YaHei UI\", Inter", "ui-monospace")
+    );
+
+    // Reopen and restore system default font.
+    let (fx, fy) = rt
+        .find("general-interface-font")
+        .expect("general-interface-font");
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.016);
+    let (dx, dy) = rt.find("general-font-default").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(0.016);
+
+    assert_eq!(rt.state.preferences.value.general.interface_font, None);
+    assert_eq!(rt.font_families(), ("Inter", "ui-monospace"));
+}
+
+#[test]
+fn non_hotkey_notice_does_not_show_shortcut_conflict_button() {
+    let mut rt = runtime(640.);
+    rt.update(|s, _| s.preferences.notice = "开机自启动已在 Windows 启动应用中被禁用".into());
+    rt.frame(0.016);
+    assert!(rt.find("island-notice").is_some());
+    assert!(rt.find("island-conflict").is_none());
 }

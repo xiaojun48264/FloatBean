@@ -202,6 +202,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     islands: islands::Islands,
     island_host: Option<AppHandle<Self>>,
     pub(crate) preferences: crate::preferences::PreferencesUi,
+    applied_font: Option<Option<String>>,
     panel: crate::translation::Panel,
     selection_pending: bool,
     stickers: Board,
@@ -237,6 +238,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         preferences.update = handler.update_status();
         Self {
             preferences,
+            applied_font: None,
             handler,
             panel: Default::default(),
             selection_pending: false,
@@ -342,6 +344,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     pub fn attach_surface_bridge(&mut self, bridge: DesktopSurfaceBridge) {
         self.surface_bridge = Some(bridge);
+    }
+
+    pub(crate) fn sync_interface_font(&mut self, tx: &mut Tx) {
+        let desired = self.preferences.value.general.interface_font.clone();
+        if self.applied_font.as_ref() != Some(&desired) {
+            crate::preferences::apply_interface_font(desired.as_deref(), tx);
+            self.applied_font = Some(desired);
+        }
     }
 
     pub(crate) fn dispatch_update(&mut self, action: fb_core::UpdateAction) {

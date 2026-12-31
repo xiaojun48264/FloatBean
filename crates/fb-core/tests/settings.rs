@@ -378,3 +378,70 @@ fn island_style_defaults_to_docked_notch_on_legacy_json_and_resets_invalid_value
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("bak"));
 }
+
+#[test]
+fn interface_font_and_launch_at_login_round_trip_and_validate() {
+    let path = temp_path("general-font");
+    let store = PreferencesStore::at(&path);
+
+    let mut prefs = Preferences::default();
+    assert!(!prefs.general.launch_at_login);
+    assert_eq!(prefs.general.interface_font, None);
+
+    prefs.general.launch_at_login = true;
+    prefs.general.interface_font = Some("Microsoft YaHei UI".into());
+    store.save(&prefs).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(loaded.reset_fields.is_empty());
+    assert!(loaded.preferences.general.launch_at_login);
+    assert_eq!(
+        loaded.preferences.general.interface_font.as_deref(),
+        Some("Microsoft YaHei UI")
+    );
+
+    // Clearing interface_font back to None persists as null and reloads cleanly.
+    prefs.general.interface_font = None;
+    store.save(&prefs).unwrap();
+    let cleared = store.load().unwrap();
+    assert!(cleared.reset_fields.is_empty());
+    assert_eq!(cleared.preferences.general.interface_font, None);
+
+    // Legacy settings.json without interfaceFont defaults to None with no resets.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"general":{"launchAtLogin":true,"interfaceLanguage":"zh-CN"}}"#,
+    )
+    .unwrap();
+    let legacy = store.load().unwrap();
+    assert!(legacy.reset_fields.is_empty());
+    assert!(legacy.preferences.general.launch_at_login);
+    assert_eq!(legacy.preferences.general.interface_font, None);
+
+    // Invalid interfaceFont resets only that field.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"general":{"launchAtLogin":true,"interfaceFont":""}}"#,
+    )
+    .unwrap();
+    let invalid = store.load().unwrap();
+    assert!(invalid.preferences.general.launch_at_login);
+    assert_eq!(invalid.preferences.general.interface_font, None);
+    assert!(
+        invalid
+            .reset_fields
+            .iter()
+            .any(|f| f == "general.interface_font")
+    );
+
+    // Validation rejects blank, untrimmed, or control-character font names.
+    let mut bad = Preferences::default();
+    bad.general.interface_font = Some("   ".into());
+    assert!(bad.validate().is_err());
+    bad.general.interface_font = Some(" Segoe UI ".into());
+    assert!(bad.validate().is_err());
+    bad.general.interface_font = Some("Segoe\nUI".into());
+    assert!(bad.validate().is_err());
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}

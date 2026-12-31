@@ -129,6 +129,10 @@ mod selection;
 pub use selection::*;
 
 #[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+pub use autostart::{LaunchAtLoginStatus, launch_at_login_status, set_launch_at_login};
+#[cfg(windows)]
 mod island;
 #[cfg(windows)]
 pub use island::*;

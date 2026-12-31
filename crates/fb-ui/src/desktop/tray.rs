@@ -195,6 +195,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     let before_menu = initial.handler.before_tray_menu();
     initial.visible = false;
     let mut app = App::new(spec)
+        .centered()
         .titlebar(rune::Titlebar::new(36.))
         .on_reopen(desktop_on_reopen::<H>)
         .with_state(initial)
@@ -240,7 +241,8 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         )
     })
     .collect::<Vec<_>>();
-    handle.update(move |state, _| {
+    handle.update(move |state, tx| {
+        state.sync_interface_font(tx);
         state.panel.pin = Some(pin);
         state.panel.close_pin = Some(Arc::new(move || close.update(|s, _| s.panel.unpin())));
         state.stickers = Board::new(sticker_handles);

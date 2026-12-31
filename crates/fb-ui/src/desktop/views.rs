@@ -705,6 +705,7 @@ pub(super) fn desktop_poll<H: DesktopCommandHandler>(
         }
     }
     let changed = state.drain_commands();
+    state.sync_interface_font(tx);
     if state.take_quit_requested() {
         tx.quit();
         return true;

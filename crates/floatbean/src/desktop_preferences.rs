@@ -1,7 +1,79 @@
 //! Only the confirmed primary instance opens the settings and registers hotkeys.
 use fb_core::{Preferences, PreferencesStore};
 use fb_ui::{DesktopWake, ShellAction};
-use fb_win::{BindingError, GlobalHotkeys};
+use fb_win::{BindingError, GlobalHotkeys, LaunchAtLoginStatus};
+
+enum AutostartBackend {
+    #[cfg_attr(test, allow(dead_code))]
+    Windows,
+    #[cfg(test)]
+    Memory(MemoryAutostart),
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for AutostartBackend {
+    fn default() -> Self {
+        #[cfg(test)]
+        {
+            Self::Memory(MemoryAutostart::default())
+        }
+        #[cfg(not(test))]
+        {
+            Self::Windows
+        }
+    }
+}
+
+impl AutostartBackend {
+    fn status(&self) -> LaunchAtLoginStatus {
+        match self {
+            Self::Windows => fb_win::launch_at_login_status(),
+            #[cfg(test)]
+            Self::Memory(mem) => mem.status,
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) -> Result<LaunchAtLoginStatus, String> {
+        match self {
+            Self::Windows => fb_win::set_launch_at_login(enabled),
+            #[cfg(test)]
+            Self::Memory(mem) => {
+                if let Some(error) = mem.fail_next.take() {
+                    return Err(error);
+                }
+                mem.calls.push(enabled);
+                mem.status = if !enabled {
+                    LaunchAtLoginStatus::Disabled
+                } else if mem.disabled_by_system {
+                    LaunchAtLoginStatus::DisabledBySystem
+                } else {
+                    LaunchAtLoginStatus::Enabled
+                };
+                Ok(mem.status)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+struct MemoryAutostart {
+    status: LaunchAtLoginStatus,
+    disabled_by_system: bool,
+    fail_next: Option<String>,
+    calls: Vec<bool>,
+}
+
+#[cfg(test)]
+impl Default for MemoryAutostart {
+    fn default() -> Self {
+        Self {
+            status: LaunchAtLoginStatus::Disabled,
+            disabled_by_system: false,
+            fail_next: None,
+            calls: Vec::new(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DesktopPreferences {
@@ -11,6 +83,8 @@ pub(super) struct DesktopPreferences {
     keys: Option<GlobalHotkeys>,
     installed: [Option<String>; 4],
     translation: bool,
+    autostart: AutostartBackend,
+    autostart_disabled_by_system: bool,
 }
 
 fn bindings(p: &Preferences, translation: bool) -> [Option<&str>; 4] {
@@ -69,6 +143,25 @@ impl DesktopPreferences {
         self.keys = GlobalHotkeys::new().ok();
         self.installed = Default::default();
         self.retry_missing();
+        self.autostart_disabled_by_system = false;
+        if self.current.general.launch_at_login {
+            match self.autostart.status() {
+                LaunchAtLoginStatus::DisabledBySystem => {
+                    self.autostart_disabled_by_system = true;
+                }
+                LaunchAtLoginStatus::Enabled | LaunchAtLoginStatus::Disabled => {
+                    match self.autostart.set_enabled(true) {
+                        Ok(LaunchAtLoginStatus::DisabledBySystem) => {
+                            self.autostart_disabled_by_system = true;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            warnings.push("无法同步开机自启动设置".to_owned());
+                        }
+                    }
+                }
+            }
+        }
         let notice = self.warning();
         if !notice.is_empty() {
             warnings.push(notice);
@@ -92,13 +185,16 @@ impl DesktopPreferences {
         }
     }
     pub fn warning(&self) -> String {
-        bindings(&self.current, self.translation)
+        let mut warnings: Vec<String> = bindings(&self.current, self.translation)
             .into_iter()
             .enumerate()
             .filter_map(|(i, chord)| chord.filter(|_| self.installed[i].is_none()))
             .map(|chord| format!("{chord} 不可用，请从托盘操作或改绑"))
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .collect();
+        if self.current.general.launch_at_login && self.autostart_disabled_by_system {
+            warnings.push("开机自启动已在 Windows 启动应用中被禁用".to_owned());
+        }
+        warnings.join(" · ")
     }
     pub fn apply(&mut self, next: &Preferences) -> Result<(), String> {
         next.validate()
@@ -113,25 +209,46 @@ impl DesktopPreferences {
         let old = bindings(&self.current, self.translation);
         let requested = bindings(next, self.translation);
         let installed = self.installed.clone();
-        let result = (|| {
+        let old_autostart = self.current.general.launch_at_login;
+        let autostart_changed = next.general.launch_at_login != old_autostart;
+        let mut autostart_applied = false;
+        let mut next_disabled_by_system = if next.general.launch_at_login {
+            self.autostart_disabled_by_system
+        } else {
+            false
+        };
+        let result: Result<(), String> = (|| {
             for (i, chord) in requested.into_iter().enumerate() {
                 if old[i] == chord {
                     continue;
                 }
                 self.keys
                     .as_mut()
-                    .ok_or("快捷键服务不可用")?
+                    .ok_or_else(|| "快捷键服务不可用".to_owned())?
                     .bind(i, chord)
-                    .map_err(|e| match e {
-                        BindingError::Conflict => "该组合已被占用，请换一个",
-                        BindingError::Invalid => "请输入修饰键与一个字母或数字",
-                        BindingError::Unavailable => "快捷键服务不可用",
+                    .map_err(|e| {
+                        match e {
+                            BindingError::Conflict => "该组合已被占用，请换一个",
+                            BindingError::Invalid => "请输入修饰键与一个字母或数字",
+                            BindingError::Unavailable => "快捷键服务不可用",
+                        }
+                        .to_owned()
                     })?;
                 self.installed[i] = chord.map(str::to_owned);
             }
-            store.save(next).map_err(|_| "保存失败，未更改设置")
+            if autostart_changed {
+                let status = self.autostart.set_enabled(next.general.launch_at_login)?;
+                autostart_applied = true;
+                next_disabled_by_system = status == LaunchAtLoginStatus::DisabledBySystem;
+            }
+            store
+                .save(next)
+                .map_err(|_| "保存失败，未更改设置".to_owned())
         })();
         if let Err(message) = result {
+            if autostart_applied {
+                let _ = self.autostart.set_enabled(old_autostart);
+            }
             for (i, chord) in installed.into_iter().enumerate().rev() {
                 if self.installed[i] != chord {
                     if self
@@ -146,8 +263,9 @@ impl DesktopPreferences {
                     self.installed[i] = chord;
                 }
             }
-            return Err(message.into());
+            return Err(message);
         }
+        self.autostart_disabled_by_system = next_disabled_by_system;
         self.current = next.clone();
         Ok(())
     }
@@ -288,5 +406,66 @@ mod tests {
         assert!(bindings(&next, false)[3].is_none());
         std::fs::remove_file(store.path()).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_at_login_syncs_autostart_rolls_back_on_save_failure_and_reports_system_disable() {
+        let dir = std::env::temp_dir().join(format!(
+            "floatbean-autostart-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = PreferencesStore::at(dir.join("settings.json"));
+        let mut adapter = DesktopPreferences {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+
+        // Turning launch_at_login on updates the autostart backend and saves settings.
+        let mut enabled = Preferences::default();
+        enabled.general.launch_at_login = true;
+        enabled.general.interface_font = Some("Microsoft YaHei UI".into());
+        adapter.apply(&enabled).unwrap();
+        assert_eq!(adapter.autostart.status(), LaunchAtLoginStatus::Enabled);
+        assert_eq!(store.load().unwrap().preferences, enabled);
+
+        // A registry failure leaves current preferences and disk untouched.
+        let mut disabled = enabled.clone();
+        disabled.general.launch_at_login = false;
+        if let AutostartBackend::Memory(mem) = &mut adapter.autostart {
+            mem.fail_next = Some("移除系统启动项失败".into());
+        }
+        assert_eq!(adapter.apply(&disabled).unwrap_err(), "移除系统启动项失败");
+        assert!(adapter.current.general.launch_at_login);
+        assert_eq!(adapter.autostart.status(), LaunchAtLoginStatus::Enabled);
+        assert_eq!(store.load().unwrap().preferences, enabled);
+
+        // A disk save failure rolls back the autostart toggle to its previous state.
+        adapter.store = Some(PreferencesStore::at(store.path().join("invalid.json")));
+        assert_eq!(
+            adapter.apply(&disabled).unwrap_err(),
+            "保存失败，未更改设置"
+        );
+        assert!(adapter.current.general.launch_at_login);
+        assert_eq!(adapter.autostart.status(), LaunchAtLoginStatus::Enabled);
+
+        // Restoring a writable store lets turning off succeed, and system-disabled approval warns.
+        adapter.store = Some(store.clone());
+        adapter.apply(&disabled).unwrap();
+        assert_eq!(adapter.autostart.status(), LaunchAtLoginStatus::Disabled);
+        if let AutostartBackend::Memory(mem) = &mut adapter.autostart {
+            mem.disabled_by_system = true;
+        }
+        adapter.apply(&enabled).unwrap();
+        assert_eq!(
+            adapter.autostart.status(),
+            LaunchAtLoginStatus::DisabledBySystem
+        );
+        assert!(adapter.warning().contains("Windows 启动应用"));
+
+        let _ = std::fs::remove_file(store.path());
+        let _ = std::fs::remove_file(store.path().with_extension("bak"));
+        let _ = std::fs::remove_dir(dir);
     }
 }

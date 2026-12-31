@@ -12,8 +12,10 @@ use rune::{
 
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
+    Style,
     Mode,
     Placement,
+    Font,
 }
 struct Feedback {
     action: ShortcutAction,
@@ -33,6 +35,8 @@ pub(crate) struct PreferencesUi {
     fields: [TextEdit; 4],
     feedback: Option<Feedback>,
     drag_ms: Option<u64>,
+    pub(super) font_query: TextEdit,
+    pub(super) font_catalog: Option<Vec<String>>,
 }
 
 fn binding(keys: &mut HotkeyPreferences, action: ShortcutAction) -> &mut Option<String> {
@@ -58,7 +62,20 @@ impl PreferencesUi {
             fields: Default::default(),
             feedback: None,
             drag_ms: None,
+            font_query: TextEdit::default(),
+            font_catalog: None,
         }
+    }
+
+    pub(super) fn ensure_font_catalog(&mut self) {
+        if self.font_catalog.is_none() {
+            self.font_catalog = Some(general::system_font_catalog());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_font_catalog_for_test(&mut self, fonts: Vec<String>) {
+        self.font_catalog = Some(general::collect_font_catalog(fonts));
     }
 
     fn refresh_field(&mut self, action: ShortcutAction) {
@@ -75,8 +92,15 @@ impl PreferencesUi {
         self.shortcuts = true;
     }
 
+    pub(super) fn close_menu(&mut self) {
+        if self.menu.take() == Some(Menu::Font) {
+            self.font_query = TextEdit::default();
+        }
+    }
+
     pub fn back(&mut self) -> bool {
-        if self.menu.take().is_some() {
+        if self.menu.is_some() {
+            self.close_menu();
             return true;
         }
         if std::mem::take(&mut self.shortcuts) {
@@ -139,7 +163,7 @@ fn commit<H: DesktopCommandHandler>(
 ) {
     let mut next = s.preferences.value.clone();
     change(&mut next);
-    s.preferences.menu = None;
+    s.preferences.close_menu();
     if let Err(error) = s.apply_preferences(next) {
         s.preferences.notice = error;
     }
@@ -269,36 +293,6 @@ fn setting(name: &'static str, value: El) -> El {
         .child(el().w(16.))
 }
 
-fn open_menu<H: DesktopCommandHandler>(
-    key: &'static str,
-    title: &str,
-    width: f32,
-    menu: Menu,
-) -> El {
-    row()
-        .key(key)
-        .size(width, 32.)
-        .hit()
-        .label(title)
-        .role("button")
-        .center_y()
-        .radius(8.)
-        .fill(Color::srgb(0xF0F4F2))
-        .hover_fill(mint())
-        .child(el().w(12.))
-        .child(label(title, 13.))
-        .child(el().grow(1.))
-        .child(label("⌄", 16.).color(muted()))
-        .child(el().w(12.))
-        .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-            tx.instant();
-            s.preferences.menu = (s.preferences.menu != Some(menu)).then_some(menu);
-            if s.preferences.menu.is_some() {
-                tx.scroll_into_view("island-options")
-            }
-        })
-}
-
 pub(super) fn toggle_switch<H: DesktopCommandHandler>(
     key: &'static str,
     title: &'static str,
@@ -380,27 +374,6 @@ fn name<T: PartialEq>(options: &[(T, &'static str)], value: &T) -> &'static str 
         .iter()
         .find(|(id, _)| id == value)
         .map_or("无", |(_, title)| title)
-}
-
-fn choices<H: DesktopCommandHandler, T: Copy + PartialEq + 'static>(
-    key: &str,
-    options: &[(T, &'static str)],
-    current: T,
-    set: fn(&mut Preferences, T),
-) -> El {
-    let mut menu = row().key("island-options").gap(8.).h(42.).center();
-    for (i, &(value, title)) in options.iter().enumerate() {
-        menu = menu.child(button::<H>(
-            format!("{key}-{i}"),
-            title,
-            128.,
-            value == current,
-            move |s, _| {
-                commit(s, |p| set(p, value));
-            },
-        ));
-    }
-    menu
 }
 
 fn metrics<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
@@ -625,45 +598,6 @@ fn segmented_switch<H: DesktopCommandHandler, T: Copy + PartialEq + 'static>(
         .child(buttons)
 }
 
-fn select_style<H: DesktopCommandHandler>(
-    s: &mut DesktopAppState<H>,
-    value: IslandStyle,
-    tx: &mut Tx,
-) {
-    if s.preferences.value.island.style == value {
-        return;
-    }
-    apply_segment_motion(s, tx);
-    commit(s, |p| p.island.style = value);
-}
-
-fn style_switcher<H: DesktopCommandHandler>(current: IslandStyle, reduced: bool) -> El {
-    segmented_switch::<H, IslandStyle>(
-        SegmentedSpec {
-            key: "island-style",
-            indicator_key: "island-style-indicator",
-            spacer_key: "island-style-space",
-            width: Some(158.),
-            height: 32.,
-            padding: 3.,
-            outer_radius: 10.,
-            inner_radius: 7.,
-            track_fill: Color::srgb(0xF0F4F2),
-            pill_fill: mint(),
-            hover_fill: accent().alpha(0.055),
-            font_size: 12.5,
-            bold: false,
-        },
-        [
-            (STYLES[0].0, STYLES[0].1, "island-style-0"),
-            (STYLES[1].0, STYLES[1].1, "island-style-1"),
-        ],
-        current,
-        reduced,
-        select_style::<H>,
-    )
-}
-
 fn preview(ui: &PreferencesUi, reduced: bool) -> El {
     thread_local! {
         static WALLPAPER:rune::Pixels = {
@@ -700,26 +634,27 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
         .child(el().h(10.))
         .child(metrics::<H>(ui))
         .child(el().h(10.));
-    let mut options = card()
-        .child(setting("外观造型", style_switcher::<H>(p.style, reduced)))
+    let options = card()
+        .child(setting(
+            "外观造型",
+            select::select_trigger::<H>(
+                "island-style",
+                "外观造型",
+                name(&STYLES, &p.style),
+                Menu::Style,
+                ui.menu == Some(Menu::Style),
+            ),
+        ))
         .child(setting(
             "展开方式",
-            open_menu::<H>(
+            select::select_trigger::<H>(
                 "island-mode",
+                "展开方式",
                 name(&MODES, &p.interaction_mode),
-                150.,
                 Menu::Mode,
+                ui.menu == Some(Menu::Mode),
             ),
-        ));
-    if ui.menu == Some(Menu::Mode) {
-        options = options.child(choices::<H, _>(
-            "island-mode",
-            &MODES,
-            p.interaction_mode,
-            |p, v| p.island.interaction_mode = v,
-        ));
-    }
-    options = options
+        ))
         .child(slider::<H>(ui.drag_ms.unwrap_or(p.hover_delay_ms)))
         .child(toggle::<H>(
             "island-activity",
@@ -751,28 +686,27 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
         ))
         .child(setting(
             "多屏位置",
-            open_menu::<H>(
+            select::select_trigger::<H>(
                 "island-screen",
+                "多屏位置",
                 name(&SCREENS, &p.placement_mode),
-                150.,
                 Menu::Placement,
+                ui.menu == Some(Menu::Placement),
             ),
         ));
-    if ui.menu == Some(Menu::Placement) {
-        options = options.child(choices::<H, _>(
-            "island-screen",
-            &SCREENS,
-            p.placement_mode,
-            |p, v| p.island.placement_mode = v,
-        ));
-    }
     group
         .child(options)
+        .child(el().h(10.))
+        .child(general_card::<H>(ui, reduced))
         .child(el().h(10.))
         .child(update_card::<H>(ui, reduced))
 }
 
+mod general;
+pub(crate) use general::apply_interface_font;
 mod hotkeys;
+mod select;
+use general::general_card;
 use hotkeys::keyboard;
 mod update;
 use update::update_card;
@@ -895,7 +829,7 @@ pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
                 .grow(1.)
                 .wrap(),
         );
-        if !ui.shortcuts {
+        if !ui.shortcuts && is_hotkey_notice(&ui.notice) {
             warning = warning.child(button::<H>(
                 "island-conflict",
                 "修改快捷键",
@@ -922,13 +856,26 @@ pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
                 island::<H>(ui, s.reduce_island_motion())
             }),
     );
-    col()
+    let mut root = col()
         .key("island-settings")
         .w_full()
         .h_full()
         .fill(Color::srgb(0xF4F7F5))
         .child(caption::<H>())
-        .child(content)
+        .child(content);
+    if !ui.shortcuts
+        && let Some(active) = ui.menu
+    {
+        root = select::attach_popover::<H>(root, ui, active);
+    }
+    root
+}
+
+fn is_hotkey_notice(notice: &str) -> bool {
+    notice.contains("快捷键")
+        || notice.contains("改绑")
+        || notice.contains("组合")
+        || notice.contains("不可用")
 }
 
 #[cfg(test)]
