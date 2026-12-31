@@ -82,5 +82,10 @@ pub use selection::*;
 mod install;
 pub use install::*;
 
+mod json;
+
 mod acceptance;
 pub use acceptance::*;
+
+mod update;
+pub use update::*;

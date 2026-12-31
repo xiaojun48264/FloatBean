@@ -58,6 +58,7 @@ pub(crate) struct RuntimeDesktopHandler {
     pub(crate) preferences: desktop_preferences::DesktopPreferences,
     pub(crate) panel: Arc<Mutex<TranslationInbox>>,
     pub(crate) monitor: monitor::Monitor,
+    pub(crate) update: crate::update::UpdateManager,
     pub(crate) commands: Option<SyncSender<(u64, RuntimeCommand)>>,
     pub(crate) privacy_epoch: Arc<AtomicU64>,
     pub(crate) current_preview: Option<(CaptureId, Revision, Arc<AtomicBool>)>,
@@ -109,6 +110,7 @@ impl RuntimeDesktopHandler {
             wake.clone(),
             privacy_epoch.clone(),
         );
+        let update = crate::update::UpdateManager::new(wake.clone());
         let worker = thread::Builder::new()
             .name("floatbean-runtime".to_owned())
             .spawn(move || {
@@ -130,6 +132,7 @@ impl RuntimeDesktopHandler {
             commands: Some(commands),
             privacy_epoch,
             monitor,
+            update,
             current_preview: None,
             closed_through: CaptureId::default(),
             unsaved: false,
@@ -145,13 +148,16 @@ impl RuntimeDesktopHandler {
 
 impl Drop for RuntimeDesktopHandler {
     fn drop(&mut self) {
+        self.update.shutdown();
         self.privacy_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some((_, _, valid)) = self.current_preview.take() {
             valid.store(false, Ordering::Release);
         }
         self.commands.take();
-        // An outstanding surface request may still require the UI thread.
-        if let Some(worker) = self.worker.take().filter(|w| w.is_finished()) {
+        if let Some(bridge) = self.capture_surface_bridge.as_ref() {
+            bridge.close();
+        }
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -169,11 +175,23 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
     #[cfg(windows)]
     fn start_preferences(&mut self) -> (fb_core::Preferences, String) {
-        self.preferences.start(self.translation_available())
+        let (prefs, notice) = self.preferences.start(self.translation_available());
+        self.update
+            .set_auto_check_enabled(prefs.general.auto_check_updates);
+        #[cfg(not(test))]
+        if prefs.general.auto_check_updates {
+            self.update.schedule_startup_check();
+        }
+        (prefs, notice)
     }
     #[cfg(windows)]
     fn save_preferences(&mut self, value: &fb_core::Preferences) -> Result<(), String> {
-        self.preferences.apply(value)
+        let result = self.preferences.apply(value);
+        if result.is_ok() {
+            self.update
+                .set_auto_check_enabled(value.general.auto_check_updates);
+        }
+        result
     }
     #[cfg(windows)]
     fn poll_shortcut(&mut self) -> Option<ShellAction> {
@@ -253,6 +271,18 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
     fn monitor_action(&mut self, action: fb_ui::MonitorAction) {
         self.monitor.action(action)
+    }
+    fn update_status(&self) -> fb_core::UpdateStatus {
+        self.update.status()
+    }
+    fn take_update_status(&mut self) -> Option<fb_core::UpdateStatus> {
+        self.update.take_status()
+    }
+    fn dispatch_update(&mut self, action: fb_core::UpdateAction) {
+        self.update.dispatch(action);
+    }
+    fn take_update_exit_requested(&mut self) -> bool {
+        self.update.take_exit_requested()
     }
 
     fn export_sticker(&mut self, export: fb_ui::StickerExport) -> bool {

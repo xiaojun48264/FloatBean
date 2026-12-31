@@ -54,8 +54,17 @@ pub struct CaptureFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DesktopConfirm {
-    ExitStickers { count: usize },
-    ReplaceStickerPng { id: u64, path: std::path::PathBuf },
+    ExitStickers {
+        count: usize,
+    },
+    ReplaceStickerPng {
+        id: u64,
+        path: std::path::PathBuf,
+    },
+    InstallUpdate {
+        unsaved_editor: bool,
+        stickers: usize,
+    },
 }
 
 /// Commands emitted by the desktop shell are handled by the product runtime.
@@ -154,6 +163,16 @@ pub trait DesktopCommandHandler: 'static {
     fn capture_surface_bridge(&self) -> Option<DesktopSurfaceBridge> {
         None
     }
+    fn update_status(&self) -> fb_core::UpdateStatus {
+        fb_core::UpdateStatus::Idle
+    }
+    fn take_update_status(&mut self) -> Option<fb_core::UpdateStatus> {
+        None
+    }
+    fn dispatch_update(&mut self, _action: fb_core::UpdateAction) {}
+    fn take_update_exit_requested(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +234,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         let mut preferences = crate::preferences::PreferencesUi::new(prefs);
         preferences.translation_enabled = handler.translation_available();
         preferences.notice = notice;
+        preferences.update = handler.update_status();
         Self {
             preferences,
             handler,
@@ -322,6 +342,42 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     pub fn attach_surface_bridge(&mut self, bridge: DesktopSurfaceBridge) {
         self.surface_bridge = Some(bridge);
+    }
+
+    pub(crate) fn dispatch_update(&mut self, action: fb_core::UpdateAction) {
+        self.handler.dispatch_update(action);
+        self.preferences.update = self.handler.update_status();
+    }
+
+    pub(crate) fn request_update_install(&mut self) {
+        let unsaved_editor = self.editor_visible() && self.editor_needs_discard_confirm();
+        let stickers = self.stickers.count();
+        if unsaved_editor || stickers > 0 {
+            self.open_confirm(DesktopConfirm::InstallUpdate {
+                unsaved_editor,
+                stickers,
+            });
+            return;
+        }
+        self.dispatch_update(fb_core::UpdateAction::Install);
+    }
+
+    pub(crate) fn open_update_check(&mut self, tx: &mut Tx) {
+        if self.locked || !self.hidden.is_empty() || self.confirm.is_some() {
+            return;
+        }
+        self.capture_failure = None;
+        self.open_preferences();
+        while self.preferences.back() {}
+        tx.scroll_into_view("update-card");
+        if matches!(
+            self.preferences.update,
+            fb_core::UpdateStatus::Idle
+                | fb_core::UpdateStatus::UpToDate { .. }
+                | fb_core::UpdateStatus::Failed { release: None, .. }
+        ) {
+            self.dispatch_update(fb_core::UpdateAction::Check { silent: false });
+        }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -520,7 +576,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
             self.stickers.lock();
             if let Some(bridge) = &self.surface_bridge {
-                bridge.stickers.lock().unwrap().clear();
+                bridge.clear_stickers();
             }
             self.handler.session_locked();
         } else {
@@ -533,7 +589,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             return false;
         };
         self.stickers.discard_revoked();
-        let events = std::mem::take(&mut *bridge.stickers.lock().unwrap());
+        let events = bridge.take_sticker_events();
         let changed = !events.is_empty();
         for event in events {
             if self.locked || !self.hidden.is_empty() {
@@ -660,6 +716,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 self.handler.session_locked();
                 tx.quit();
             }
+            DesktopConfirm::InstallUpdate { .. } => {
+                // Keep unsaved edits and stickers intact until the installer has been
+                // verified and spawned (`take_update_exit_requested()`).
+                self.dispatch_update(fb_core::UpdateAction::Install);
+            }
             DesktopConfirm::ReplaceStickerPng { id, path } => {
                 if let Some(export) = self.stickers.export(id, Some(path), true)
                     && !self.handler.export_sticker(export)
@@ -700,6 +761,26 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     pub(crate) fn take_quit_requested(&mut self) -> bool {
         std::mem::take(&mut self.quit_requested)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_locked_for_test(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handler_for_test(&self) -> &H {
+        &self.handler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handler_mut_for_test(&mut self) -> &mut H {
+        &mut self.handler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_commands_for_test(&mut self) -> bool {
+        self.drain_commands()
     }
 
     pub fn show_editor(&mut self) {
@@ -941,6 +1022,22 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     fn drain_commands(&mut self) -> bool {
         let mut changed = self.drain_surface_requests();
+        if let Some(status) = self.handler.take_update_status() {
+            if let fb_core::UpdateStatus::Available { ref release } = status {
+                self.status = format!("发现新版本 v{}，可在设置中更新", release.version);
+            }
+            self.preferences.update = status;
+            changed = true;
+        }
+        if self.handler.take_update_exit_requested() {
+            if self.editor_visible() {
+                self.close_editor_now();
+            }
+            self.stickers.lock();
+            self.handler.session_locked();
+            self.quit_requested = true;
+            return true;
+        }
         if self.locked {
             self.drain_sticker_events();
             self.pending.clear();

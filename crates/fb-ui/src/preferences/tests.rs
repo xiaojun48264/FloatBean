@@ -102,6 +102,150 @@ fn settings_pill_tracks_the_latest_tab_without_moving_buttons() {
 }
 
 #[test]
+fn update_card_exposes_auto_check_toggle_scrolls_into_view_and_guards_install_exit() {
+    let mut rt = runtime(1200.);
+    assert!(rt.state.preferences.value.general.auto_check_updates);
+    assert!(rt.find("update-card").is_some());
+    assert!(rt.find("update-check").is_some());
+    let (tx, ty) = rt.find("update-auto-check").expect("update-auto-check");
+    assert!((0.0..480.).contains(&tx) && (0.0..1200.).contains(&ty));
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.016);
+    assert!(!rt.state.preferences.value.general.auto_check_updates);
+
+    let release = fb_core::UpdateRelease {
+        version: "0.2.0".into(),
+        notes: "- 优化灵动岛弹簧动效".into(),
+        setup_name: "floatbean-0.2.0-windows-x64-setup.exe".into(),
+        setup_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/floatbean-0.2.0-windows-x64-setup.exe".into(),
+        setup_size: 24_500_000,
+        checksums_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/SHA256SUMS.txt".into(),
+    };
+    rt.update(|s, _| {
+        s.preferences.update = fb_core::UpdateStatus::Available {
+            release: release.clone(),
+        };
+    });
+    rt.frame(0.016);
+    assert!(rt.find("update-download").is_some());
+
+    rt.update(|s, _| {
+        s.preferences.update = fb_core::UpdateStatus::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 12_250_000,
+            total_bytes: 24_500_000,
+        };
+    });
+    rt.frame(0.016);
+    assert!(rt.find("update-cancel").is_some());
+
+    rt.update(|s, _| {
+        s.preferences.update = fb_core::UpdateStatus::ReadyToInstall {
+            release: release.clone(),
+            installer_path: std::path::PathBuf::from(
+                "C:\\Temp\\floatbean-0.2.0-windows-x64-setup.exe",
+            ),
+            sha256: "a".repeat(64),
+        };
+    });
+    rt.frame(0.016);
+    assert!(rt.find("update-install").is_some());
+
+    // Tray "检查更新" at default 660 px window height scrolls the update card into view.
+    let mut tray_rt = runtime(660.);
+    tray_rt.update(|s, tx| {
+        s.preferences.open_shortcuts();
+        s.open_update_check(tx);
+        s.preferences.update = fb_core::UpdateStatus::Checking;
+    });
+    for _ in 0..3 {
+        tray_rt.frame(0.016);
+    }
+    let (_, status_y) = tray_rt
+        .find("update-status-checking")
+        .expect("checking status should be visible after tray check-update");
+    assert!(
+        (0.0..660.0).contains(&status_y),
+        "update card status must scroll into default 660px viewport: y={status_y}"
+    );
+}
+
+#[test]
+fn update_install_confirms_unsaved_editor_and_locked_session_still_exits_after_spawn() {
+    use crate::desktop::DesktopConfirm;
+    struct GuardHandler {
+        actions: Vec<fb_core::UpdateAction>,
+        exit_requested: bool,
+    }
+    impl DesktopCommandHandler for GuardHandler {
+        fn dispatch(&mut self, _: ShortcutAction) -> String {
+            String::new()
+        }
+        fn poll(&mut self) -> Option<String> {
+            None
+        }
+        fn dispatch_update(&mut self, action: fb_core::UpdateAction) {
+            self.actions.push(action);
+        }
+        fn take_update_exit_requested(&mut self) -> bool {
+            std::mem::take(&mut self.exit_requested)
+        }
+    }
+
+    let mut state = DesktopAppState::new(GuardHandler {
+        actions: Vec::new(),
+        exit_requested: false,
+    });
+    // Opening update check while locked must not dispatch a network check.
+    let mut tx = Tx::default();
+    state.set_locked_for_test(true);
+    state.open_update_check(&mut tx);
+    assert!(state.handler_for_test().actions.is_empty());
+
+    // Even if the session locks after the installer spawns, drain_commands must still exit.
+    state.handler_mut_for_test().exit_requested = true;
+    assert!(state.drain_commands_for_test());
+    assert!(state.take_quit_requested());
+
+    // Confirming InstallUpdate dispatches UpdateAction::Install only upon acceptance.
+    state.set_locked_for_test(false);
+    state.confirm = Some(DesktopConfirm::InstallUpdate {
+        unsaved_editor: true,
+        stickers: 1,
+    });
+    state.dismiss_confirm();
+    assert!(state.handler_for_test().actions.is_empty());
+
+    state.confirm = Some(DesktopConfirm::InstallUpdate {
+        unsaved_editor: false,
+        stickers: 2,
+    });
+    state.accept_confirm(&mut tx);
+    assert_eq!(
+        state.handler_for_test().actions,
+        vec![fb_core::UpdateAction::Install]
+    );
+
+    // Tray "检查更新" preserves an already-verified ReadyToInstall state instead of re-checking.
+    let before_count = state.handler_for_test().actions.len();
+    state.preferences.update = fb_core::UpdateStatus::ReadyToInstall {
+        release: fb_core::UpdateRelease {
+            version: "0.2.0".into(),
+            notes: String::new(),
+            setup_name: "floatbean-0.2.0-windows-x64-setup.exe".into(),
+            setup_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/floatbean-0.2.0-windows-x64-setup.exe".into(),
+            setup_size: 100,
+            checksums_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/SHA256SUMS.txt".into(),
+        },
+        installer_path: std::path::PathBuf::from("C:\\Temp\\setup.exe"),
+        sha256: "a".repeat(64),
+    };
+    state.open_update_check(&mut tx);
+    assert_eq!(state.handler_for_test().actions.len(), before_count);
+}
+
+#[test]
 fn settings_toggle_thumb_springs_smoothly_and_snaps_under_reduced_motion() {
     let mut rt = runtime(640.);
     let thumb_x = |rt: &rune::Runtime<App>| rt.presented("island-activity-thumb").unwrap().0[0];

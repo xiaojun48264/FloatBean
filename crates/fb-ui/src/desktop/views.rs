@@ -347,6 +347,21 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
                 "保留原文件",
                 "替换文件",
             ),
+            DesktopConfirm::InstallUpdate {
+                unsaved_editor,
+                stickers,
+            } => {
+                let detail = match (*unsaved_editor, *stickers) {
+                    (true, 0) => "安装更新将退出浮豆并丢弃当前未保存的截图编辑。".to_owned(),
+                    (false, count) => {
+                        format!("安装更新将退出浮豆并关闭 {count} 张贴图，且不会在重启后恢复。")
+                    }
+                    (true, count) => {
+                        format!("安装更新将退出浮豆，并丢弃未保存的截图编辑与 {count} 张贴图。")
+                    }
+                };
+                ("退出并安装更新？", detail, "返回", "退出并安装")
+            }
         };
         let button = |key: &'static str, title: &'static str, width: f32, danger: bool| {
             el().key(key)

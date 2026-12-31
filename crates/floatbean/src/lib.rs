@@ -7,6 +7,7 @@ mod desktop_preferences;
 mod editor;
 mod language;
 mod monitor;
+mod update;
 
 use std::sync::{Arc, atomic::AtomicBool};
 

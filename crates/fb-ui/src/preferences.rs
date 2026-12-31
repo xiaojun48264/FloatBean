@@ -2,7 +2,10 @@
 //! are used for the preview. Only the desktop host can register or save a change.
 use crate::island::{logo, preview_capsule};
 use crate::{DesktopAppState, DesktopCommandHandler, MonitorView, Shortcut, ShortcutAction};
-use fb_core::{HotkeyPreferences, IslandMetric, IslandMode, IslandPlacementMode, Preferences};
+use fb_core::{
+    HotkeyPreferences, IslandMetric, IslandMode, IslandPlacementMode, IslandPreferences,
+    Preferences, UpdateStatus,
+};
 use rune::{
     Color, Curve, El, Phase, ScrollSpec, Spring, TextEdit, TextStyle, Tx, col, el, row, text,
 };
@@ -24,6 +27,7 @@ pub(crate) struct PreferencesUi {
     pub notice: String,
     pub monitor: MonitorView,
     pub translation_enabled: bool,
+    pub update: UpdateStatus,
     menu: Option<Menu>,
     shortcuts: bool,
     fields: [TextEdit; 4],
@@ -48,6 +52,7 @@ impl PreferencesUi {
             notice: String::new(),
             monitor: MonitorView::default(),
             translation_enabled: false,
+            update: UpdateStatus::Idle,
             menu: None,
             shortcuts: false,
             fields: Default::default(),
@@ -294,47 +299,57 @@ fn open_menu<H: DesktopCommandHandler>(
         })
 }
 
-fn toggle<H: DesktopCommandHandler>(
+pub(super) fn toggle_switch<H: DesktopCommandHandler>(
     key: &'static str,
     title: &'static str,
     enabled: bool,
     reduced: bool,
-    field: fn(&mut fb_core::IslandPreferences) -> &mut bool,
+    field: impl Fn(&mut Preferences) -> &mut bool + 'static,
 ) -> El {
     let slide = if reduced {
         Curve::Instant
     } else {
         Curve::Spring(Spring::new(0.20, 0.12))
     };
+    el().key(key)
+        .size(44., 24.)
+        .radius(12.)
+        .hit()
+        .label(format!("{title} {}", if enabled { "开" } else { "关" }))
+        .fill(if enabled {
+            green()
+        } else {
+            Color::srgb(0xC2C2C2)
+        })
+        .child(
+            el().key(format!("{key}-thumb"))
+                .absolute(if enabled { 22. } else { 2. }, 2.)
+                .size(20., 20.)
+                .radius(10.)
+                .fill(Color::WHITE)
+                .frame_motion(slide),
+        )
+        .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+            let was_reduced = s.reduce_island_motion();
+            commit(s, |p| *field(p) = !enabled);
+            if was_reduced || s.reduce_island_motion() {
+                tx.instant();
+            } else {
+                tx.color_motion(Spring::from_response(0.14, 1.));
+            }
+        })
+}
+
+fn toggle<H: DesktopCommandHandler>(
+    key: &'static str,
+    title: &'static str,
+    enabled: bool,
+    reduced: bool,
+    field: fn(&mut IslandPreferences) -> &mut bool,
+) -> El {
     setting(
         title,
-        el().key(key)
-            .size(44., 24.)
-            .radius(12.)
-            .hit()
-            .label(format!("{title} {}", if enabled { "开" } else { "关" }))
-            .fill(if enabled {
-                green()
-            } else {
-                Color::srgb(0xC2C2C2)
-            })
-            .child(
-                el().key(format!("{key}-thumb"))
-                    .absolute(if enabled { 22. } else { 2. }, 2.)
-                    .size(20., 20.)
-                    .radius(10.)
-                    .fill(Color::WHITE)
-                    .frame_motion(slide),
-            )
-            .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                let was_reduced = s.reduce_island_motion();
-                commit(s, |p| *field(&mut p.island) = !enabled);
-                if was_reduced || s.reduce_island_motion() {
-                    tx.instant();
-                } else {
-                    tx.color_motion(Spring::from_response(0.14, 1.));
-                }
-            }),
+        toggle_switch::<H>(key, title, enabled, reduced, move |p| field(&mut p.island)),
     )
 }
 
@@ -607,11 +622,16 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
             |p, v| p.island.placement_mode = v,
         ));
     }
-    group.child(options)
+    group
+        .child(options)
+        .child(el().h(10.))
+        .child(update_card::<H>(ui, reduced))
 }
 
 mod hotkeys;
 use hotkeys::keyboard;
+mod update;
+use update::update_card;
 
 fn caption<H: DesktopCommandHandler>() -> El {
     let mut bar = row()

@@ -116,6 +116,11 @@ pub(super) fn tray_spec(id: &'static str, translation: bool) -> TraySpec {
             enabled: true,
         },
         TrayItem::Action {
+            id: "check-update".to_owned(),
+            label: "检查更新".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
             id: "exit".to_owned(),
             label: "退出".to_owned(),
             enabled: true,
@@ -351,6 +356,10 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                     if !state.locked && state.hidden.is_empty() {
                         state.stickers.restore()
                     }
+                }),
+                "check-update" => handle.update(|state, tx| {
+                    state.open_update_check(tx);
+                    tx.request_poll();
                 }),
                 "exit" => handle.update(|state, tx| {
                     state.request_exit(tx);

@@ -40,12 +40,17 @@ impl DesktopSurfaceRequest {
     }
 }
 
+struct SurfaceQueues {
+    closed: bool,
+    requests: std::collections::VecDeque<DesktopSurfaceRequest>,
+    stickers: std::collections::VecDeque<Event>,
+}
+
 /// Thread-safe queue bridging the capture worker to Rune's UI thread. Rune handles are never
 /// touched from the worker. Each request waits for an explicit UI-thread acknowledgement.
 #[derive(Clone)]
 pub struct DesktopSurfaceBridge {
-    pub(super) stickers: Arc<Mutex<std::collections::VecDeque<Event>>>,
-    queue: Arc<Mutex<std::collections::VecDeque<DesktopSurfaceRequest>>>,
+    queues: Arc<Mutex<SurfaceQueues>>,
     wake: Arc<Mutex<Option<DesktopWake>>>,
     pub(super) main_visible: Arc<Mutex<Option<VisibilityProbe>>>,
 }
@@ -56,7 +61,7 @@ impl std::fmt::Debug for DesktopSurfaceBridge {
             .debug_struct("DesktopSurfaceBridge")
             .field(
                 "queued",
-                &self.queue.lock().map(|queue| queue.len()).unwrap_or(0),
+                &self.queues.lock().map(|q| q.requests.len()).unwrap_or(0),
             )
             .finish()
     }
@@ -65,10 +70,30 @@ impl std::fmt::Debug for DesktopSurfaceBridge {
 impl DesktopSurfaceBridge {
     pub fn new() -> Self {
         Self {
-            stickers: Default::default(),
-            queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            queues: Arc::new(Mutex::new(SurfaceQueues {
+                closed: false,
+                requests: std::collections::VecDeque::new(),
+                stickers: std::collections::VecDeque::new(),
+            })),
             wake: Arc::new(Mutex::new(None)),
             main_visible: Default::default(),
+        }
+    }
+
+    /// Marks the bridge closed on shutdown and fails any queued surface or sticker requests
+    /// immediately so the background runtime worker can exit and join without waiting on UI.
+    pub fn close(&self) {
+        let pending = {
+            let mut queues = self
+                .queues
+                .lock()
+                .expect("surface bridge queue lock poisoned");
+            queues.closed = true;
+            queues.stickers.clear();
+            queues.requests.drain(..).collect::<Vec<_>>()
+        };
+        for request in pending {
+            request.respond(Err("应用正在退出".to_owned()));
         }
     }
 
@@ -77,10 +102,35 @@ impl DesktopSurfaceBridge {
     }
 
     pub(crate) fn sticker_event(&self, event: Event) {
-        self.stickers.lock().unwrap().push_back(event);
+        {
+            let mut queues = self
+                .queues
+                .lock()
+                .expect("surface bridge queue lock poisoned");
+            if queues.closed {
+                return;
+            }
+            queues.stickers.push_back(event);
+        }
         if let Some(wake) = self.wake.lock().unwrap().clone() {
             wake()
         }
+    }
+
+    pub(crate) fn take_sticker_events(&self) -> std::collections::VecDeque<Event> {
+        let mut queues = self
+            .queues
+            .lock()
+            .expect("surface bridge queue lock poisoned");
+        std::mem::take(&mut queues.stickers)
+    }
+
+    pub(crate) fn clear_stickers(&self) {
+        self.queues
+            .lock()
+            .expect("surface bridge queue lock poisoned")
+            .stickers
+            .clear();
     }
 
     pub fn present_sticker(
@@ -119,15 +169,21 @@ impl DesktopSurfaceBridge {
     ) -> Result<(), String> {
         let started = std::time::Instant::now();
         let (reply, response) = mpsc::sync_channel(1);
-        self.queue
-            .lock()
-            .expect("surface bridge queue lock poisoned")
-            .push_back(DesktopSurfaceRequest {
+        {
+            let mut queues = self
+                .queues
+                .lock()
+                .expect("surface bridge queue lock poisoned");
+            if queues.closed {
+                return Err("应用正在退出".to_owned());
+            }
+            queues.requests.push_back(DesktopSurfaceRequest {
                 capture,
                 surface,
                 visible,
                 reply,
             });
+        }
         if let Some(waker) = self
             .wake
             .lock()
@@ -151,11 +207,11 @@ impl DesktopSurfaceBridge {
     }
 
     pub fn take_requests(&self) -> Vec<DesktopSurfaceRequest> {
-        let mut queue = self
-            .queue
+        let mut queues = self
+            .queues
             .lock()
             .expect("surface bridge queue lock poisoned");
-        queue.drain(..).collect()
+        queues.requests.drain(..).collect()
     }
 }
 

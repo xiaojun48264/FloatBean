@@ -298,3 +298,46 @@ fn non_adjacent_duplicate_metrics_are_rejected() {
     p.island.primary_metrics.push(IslandMetric::Cpu);
     assert!(p.validate().is_err());
 }
+
+#[test]
+fn auto_check_updates_persists_defaults_true_on_legacy_json_and_resets_invalid_type() {
+    let path = temp_path("auto-check-updates");
+    let store = PreferencesStore::at(&path);
+
+    // Round-trip false and true values on disk.
+    let mut prefs = Preferences::default();
+    assert!(prefs.general.auto_check_updates);
+    prefs.general.auto_check_updates = false;
+    store.save(&prefs).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(!loaded.preferences.general.auto_check_updates);
+    assert!(loaded.reset_fields.is_empty());
+
+    // Legacy settings.json lacking `autoCheckUpdates` defaults to true.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"general":{"launchAtLogin":false,"interfaceLanguage":"zh-CN"}}"#,
+    )
+    .unwrap();
+    let legacy = store.load().unwrap();
+    assert!(legacy.preferences.general.auto_check_updates);
+    assert!(legacy.reset_fields.is_empty());
+
+    // Non-boolean `autoCheckUpdates` resets to default true and records the reset field.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"general":{"autoCheckUpdates":"yes"}}"#,
+    )
+    .unwrap();
+    let invalid = store.load().unwrap();
+    assert!(invalid.preferences.general.auto_check_updates);
+    assert!(
+        invalid
+            .reset_fields
+            .iter()
+            .any(|f| f == "general.auto_check_updates")
+    );
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}

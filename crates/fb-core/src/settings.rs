@@ -173,12 +173,14 @@ impl Default for PrivacyPreferences {
 pub struct GeneralPreferences {
     pub launch_at_login: bool,
     pub interface_language: String,
+    pub auto_check_updates: bool,
 }
 impl Default for GeneralPreferences {
     fn default() -> Self {
         Self {
             launch_at_login: false,
             interface_language: "zh-CN".into(),
+            auto_check_updates: true,
         }
     }
 }
@@ -340,45 +342,30 @@ impl PreferencesStore {
             return self.load_backup_or_default();
         }
         let text = fs::read_to_string(&self.path)?;
-        if !structurally_valid_document(&text) {
-            return self.load_backup_or_default();
+        match parse_settings_document(&text)? {
+            Some((mut preferences, mut reset_fields, migrated)) => {
+                if preferences.validate().is_err() {
+                    // field-level parser already defaults malformed values; this protects cross-field corruption.
+                    preferences = Preferences::default();
+                    reset_fields.push("preferences".into());
+                }
+                Ok(LoadResult {
+                    preferences,
+                    reset_fields,
+                    migrated,
+                })
+            }
+            None => self.load_backup_or_default(),
         }
-        let schema =
-            match json_u32(&text, "schemaVersion").or_else(|| json_u32(&text, "schema_version")) {
-                Some(schema) => schema,
-                None => return self.load_backup_or_default(),
-            };
-        if schema > CURRENT_SETTINGS_SCHEMA {
-            return Err(SettingsError::UnsupportedSchema(schema));
-        }
-        let (mut p, mut reset) = parse_preferences(&text);
-        let migrated = schema < CURRENT_SETTINGS_SCHEMA;
-        p.schema_version = CURRENT_SETTINGS_SCHEMA;
-        if p.validate().is_err() {
-            // field-level parser already defaults malformed values; this protects cross-field corruption.
-            p = Preferences::default();
-            reset.push("preferences".into());
-        }
-        Ok(LoadResult {
-            preferences: p,
-            reset_fields: reset,
-            migrated,
-        })
     }
 
     fn load_backup_or_default(&self) -> Result<LoadResult, SettingsError> {
         let backup = self.path.with_extension("bak");
         if backup.exists() {
             let backup_text = fs::read_to_string(&backup)?;
-            if structurally_valid_document(&backup_text)
-                && let Some(schema) = json_u32(&backup_text, "schemaVersion")
-                    .or_else(|| json_u32(&backup_text, "schema_version"))
+            if let Some((mut preferences, mut reset_fields, migrated)) =
+                parse_settings_document(&backup_text)?
             {
-                if schema > CURRENT_SETTINGS_SCHEMA {
-                    return Err(SettingsError::UnsupportedSchema(schema));
-                }
-                let (mut preferences, mut reset_fields) = parse_preferences(&backup_text);
-                preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
                 if preferences.validate().is_err() {
                     preferences = Preferences::default();
                 }
@@ -386,7 +373,7 @@ impl PreferencesStore {
                 return Ok(LoadResult {
                     preferences,
                     reset_fields,
-                    migrated: schema < CURRENT_SETTINGS_SCHEMA,
+                    migrated,
                 });
             }
         }
@@ -446,10 +433,11 @@ fn serialize_preferences(p: &Preferences) -> String {
             .unwrap_or_else(|| "null".into())
     };
     format!(
-        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\"}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
         p.schema_version,
         p.general.launch_at_login,
         escape(&p.general.interface_language),
+        p.general.auto_check_updates,
         metrics,
         mode_string(p.island.interaction_mode),
         p.island.hover_delay_ms,
@@ -505,190 +493,243 @@ fn resource_string(v: OfflineResourceState) -> &'static str {
     }
 }
 
-fn structurally_valid_document(text: &str) -> bool {
-    let value = text.trim();
-    if !value.starts_with('{') || !value.ends_with('}') {
-        return false;
+fn parse_settings_document(
+    text: &str,
+) -> Result<Option<(Preferences, Vec<String>, bool)>, SettingsError> {
+    let Ok(doc) = crate::json::parse_json(text) else {
+        return Ok(None);
+    };
+    let Some(root) = doc.as_object() else {
+        return Ok(None);
+    };
+    let Some(schema) = schema_version(root) else {
+        return Ok(None);
+    };
+    if schema > CURRENT_SETTINGS_SCHEMA {
+        return Err(SettingsError::UnsupportedSchema(schema));
     }
-    let mut stack = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in value.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_string = true,
-            '{' | '[' => stack.push(c),
-            '}' => {
-                if stack.pop() != Some('{') {
-                    return false;
-                }
-            }
-            ']' => {
-                if stack.pop() != Some('[') {
-                    return false;
-                }
-            }
-            c if c.is_control() && !c.is_ascii_whitespace() => return false,
-            _ => {}
-        }
-    }
-    !in_string && stack.is_empty()
+    let (mut preferences, reset_fields) = parse_preferences(root);
+    preferences.schema_version = CURRENT_SETTINGS_SCHEMA;
+    Ok(Some((
+        preferences,
+        reset_fields,
+        schema < CURRENT_SETTINGS_SCHEMA,
+    )))
 }
 
-// A metric name can also appear as a string element in primaryMetrics.
-// Only the occurrence immediately followed by a colon names a field.
-fn json_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    text.match_indices(&needle).find_map(|(start, _)| {
-        Some(
-            text[start + needle.len()..]
-                .trim_start()
-                .strip_prefix(':')?
-                .trim_start(),
-        )
-    })
+fn schema_version(root: crate::json::JsonObject<'_>) -> Option<u32> {
+    root.get_u64("schemaVersion")
+        .or_else(|| root.get_u64("schema_version"))
+        .and_then(|v| u32::try_from(v).ok())
 }
-fn json_raw(text: &str, key: &str) -> Option<String> {
-    let mut v = json_value(text, key)?;
-    if v.starts_with('"') {
-        v = &v[1..];
-        let mut out = String::new();
-        let mut escaped = false;
-        for c in v.chars() {
-            if escaped {
-                out.push(c);
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                return Some(out);
-            } else {
-                out.push(c);
+
+fn field<'a>(
+    root: crate::json::JsonObject<'a>,
+    section: &str,
+    key: &str,
+) -> Option<&'a crate::json::JsonValue> {
+    root.get_object(section)
+        .and_then(|obj| obj.get(key))
+        .or_else(|| root.get(key))
+}
+
+fn bool_field(
+    root: crate::json::JsonObject<'_>,
+    section: &str,
+    key: &str,
+    default: bool,
+    field_name: &str,
+    reset: &mut Vec<String>,
+) -> bool {
+    match field(root, section, key) {
+        Some(val) => match val.as_bool() {
+            Some(b) => b,
+            None => {
+                reset.push(field_name.to_owned());
+                default
             }
-        }
-        None
-    } else {
-        let end = v
-            .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
-            .unwrap_or(v.len());
-        Some(v[..end].to_string())
+        },
+        None => default,
     }
 }
-fn json_array(text: &str, key: &str) -> Option<String> {
-    let value = json_value(text, key)?;
-    if !value.starts_with('[') {
-        return None;
-    }
-    let end = value.find(']')?;
-    let body = &value[1..end];
-    Some(body.replace('"', "").replace(" ", ""))
-}
-fn json_u32(text: &str, key: &str) -> Option<u32> {
-    json_raw(text, key)?.parse().ok()
-}
-fn json_bool(text: &str, key: &str, default: bool) -> bool {
-    json_raw(text, key)
-        .and_then(|v| match v.as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        })
-        .unwrap_or(default)
-}
-fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
+
+fn parse_preferences(root: crate::json::JsonObject<'_>) -> (Preferences, Vec<String>) {
     let mut p = Preferences::default();
     let mut reset = Vec::new();
-    p.general.launch_at_login = json_bool(text, "launchAtLogin", p.general.launch_at_login);
-    if let Some(v) = json_raw(text, "interfaceLanguage") {
-        if v.trim().is_empty() {
-            reset.push("general.interface_language".into());
-        } else {
-            p.general.interface_language = v;
+    p.general.launch_at_login = bool_field(
+        root,
+        "general",
+        "launchAtLogin",
+        p.general.launch_at_login,
+        "general.launch_at_login",
+        &mut reset,
+    );
+    p.general.auto_check_updates = bool_field(
+        root,
+        "general",
+        "autoCheckUpdates",
+        p.general.auto_check_updates,
+        "general.auto_check_updates",
+        &mut reset,
+    );
+    if let Some(val) = field(root, "general", "interfaceLanguage") {
+        match val.as_str() {
+            Some(v) if !v.trim().is_empty() => p.general.interface_language = v.to_owned(),
+            _ => reset.push("general.interface_language".into()),
         }
     }
-    if let Some(v) = json_array(text, "primaryMetrics") {
-        let metrics = v
-            .split(',')
-            .filter_map(IslandMetric::parse)
-            .collect::<Vec<_>>();
-        if valid_metrics(&metrics) {
+    if let Some(val) = field(root, "island", "primaryMetrics") {
+        let metrics = val
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().and_then(IslandMetric::parse))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if val.as_array().is_some_and(|a| a.len() == metrics.len()) && valid_metrics(&metrics) {
             p.island.primary_metrics = metrics;
         } else {
             reset.push("island.primary_metrics".into());
         }
     }
-    if let Some(v) = json_raw(text, "placementMode") {
-        match IslandPlacementMode::parse(&v) {
-            Ok(m) => p.island.placement_mode = m,
-            Err(_) => reset.push("island.placement_mode".into()),
+    if let Some(val) = field(root, "island", "placementMode") {
+        match val.as_str().map(IslandPlacementMode::parse) {
+            Some(Ok(m)) => p.island.placement_mode = m,
+            _ => reset.push("island.placement_mode".into()),
         }
     }
-    if let Some(v) = json_raw(text, "interactionMode") {
-        match v.as_str() {
-            "hover" => p.island.interaction_mode = IslandMode::Hover,
-            "long-press" => p.island.interaction_mode = IslandMode::LongPress,
-            "hover-and-long-press" => p.island.interaction_mode = IslandMode::HoverAndLongPress,
+    if let Some(val) = field(root, "island", "interactionMode") {
+        match val.as_str() {
+            Some("hover") => p.island.interaction_mode = IslandMode::Hover,
+            Some("long-press") => p.island.interaction_mode = IslandMode::LongPress,
+            Some("hover-and-long-press") => {
+                p.island.interaction_mode = IslandMode::HoverAndLongPress
+            }
             _ => reset.push("island.interaction_mode".into()),
         }
     }
-    if let Some(v) = json_raw(text, "hoverDelayMs") {
-        match v.parse() {
-            Ok(n) if (100..=2000).contains(&n) => p.island.hover_delay_ms = n,
+    if let Some(val) = field(root, "island", "hoverDelayMs") {
+        match val.as_u64() {
+            Some(n) if (100..=2000).contains(&n) => p.island.hover_delay_ms = n,
             _ => reset.push("island.hover_delay_ms".into()),
         }
     }
-    p.island.show_activity = json_bool(text, "showActivity", p.island.show_activity);
-    p.island.hide_in_fullscreen = json_bool(text, "hideInFullscreen", p.island.hide_in_fullscreen);
-    p.island.hide_during_capture =
-        json_bool(text, "hideDuringCapture", p.island.hide_during_capture);
-    p.island.reduced_motion = json_bool(text, "reducedMotion", p.island.reduced_motion);
-    if let Some(v) = json_raw(text, "sampleIntervalMs") {
-        match v.parse() {
-            Ok(n) if (250..=60000).contains(&n) => p.monitor.sample_interval_ms = n,
+    p.island.show_activity = bool_field(
+        root,
+        "island",
+        "showActivity",
+        p.island.show_activity,
+        "island.show_activity",
+        &mut reset,
+    );
+    p.island.hide_in_fullscreen = bool_field(
+        root,
+        "island",
+        "hideInFullscreen",
+        p.island.hide_in_fullscreen,
+        "island.hide_in_fullscreen",
+        &mut reset,
+    );
+    p.island.hide_during_capture = bool_field(
+        root,
+        "island",
+        "hideDuringCapture",
+        p.island.hide_during_capture,
+        "island.hide_during_capture",
+        &mut reset,
+    );
+    p.island.reduced_motion = bool_field(
+        root,
+        "island",
+        "reducedMotion",
+        p.island.reduced_motion,
+        "island.reduced_motion",
+        &mut reset,
+    );
+    if let Some(val) = field(root, "monitor", "sampleIntervalMs") {
+        match val.as_u64() {
+            Some(n) if (250..=60000).contains(&n) => p.monitor.sample_interval_ms = n,
             _ => reset.push("monitor.sample_interval_ms".into()),
         }
     }
-    p.monitor.cpu = json_bool(text, "cpu", p.monitor.cpu);
-    p.monitor.gpu = json_bool(text, "gpu", p.monitor.gpu);
-    p.monitor.memory = json_bool(text, "memory", p.monitor.memory);
-    p.monitor.disk = json_bool(text, "disk", p.monitor.disk);
-    p.monitor.network = json_bool(text, "network", p.monitor.network);
-    p.capture.remember_directory =
-        json_bool(text, "rememberDirectory", p.capture.remember_directory);
-    p.capture.hide_windows_during_capture = json_bool(
-        text,
+    p.monitor.cpu = bool_field(
+        root,
+        "monitor",
+        "cpu",
+        p.monitor.cpu,
+        "monitor.cpu",
+        &mut reset,
+    );
+    p.monitor.gpu = bool_field(
+        root,
+        "monitor",
+        "gpu",
+        p.monitor.gpu,
+        "monitor.gpu",
+        &mut reset,
+    );
+    p.monitor.memory = bool_field(
+        root,
+        "monitor",
+        "memory",
+        p.monitor.memory,
+        "monitor.memory",
+        &mut reset,
+    );
+    p.monitor.disk = bool_field(
+        root,
+        "monitor",
+        "disk",
+        p.monitor.disk,
+        "monitor.disk",
+        &mut reset,
+    );
+    p.monitor.network = bool_field(
+        root,
+        "monitor",
+        "network",
+        p.monitor.network,
+        "monitor.network",
+        &mut reset,
+    );
+    p.capture.remember_directory = bool_field(
+        root,
+        "capture",
+        "rememberDirectory",
+        p.capture.remember_directory,
+        "capture.remember_directory",
+        &mut reset,
+    );
+    p.capture.hide_windows_during_capture = bool_field(
+        root,
+        "capture",
         "hideWindowsDuringCapture",
         p.capture.hide_windows_during_capture,
+        "capture.hide_windows_during_capture",
+        &mut reset,
     );
-    if let Some(v) = json_raw(text, "source") {
-        p.language.source = parse_language(&v).unwrap_or_else(|| {
+    if let Some(val) = field(root, "language", "source") {
+        p.language.source = val.as_str().and_then(parse_language).unwrap_or_else(|| {
             reset.push("language.source".into());
             p.language.source
         });
     }
-    if let Some(v) = json_raw(text, "target") {
-        p.language.target = parse_language(&v).unwrap_or_else(|| {
+    if let Some(val) = field(root, "language", "target") {
+        p.language.target = val.as_str().and_then(parse_language).unwrap_or_else(|| {
             reset.push("language.target".into());
             p.language.target
         });
     }
-    if let Some(v) = json_raw(text, "offlineResource") {
-        p.language.offline_resource = parse_resource(&v).unwrap_or_else(|| {
+    if let Some(val) = field(root, "language", "offlineResource") {
+        p.language.offline_resource = val.as_str().and_then(parse_resource).unwrap_or_else(|| {
             reset.push("language.offline_resource".into());
             p.language.offline_resource
         });
     }
     let mut assigned = Vec::new();
-    for (key, slot, field) in [
+    for (key, slot, field_name) in [
         (
             "toggleIsland",
             &mut p.hotkeys.toggle_island,
@@ -710,23 +751,43 @@ fn parse_preferences(text: &str) -> (Preferences, Vec<String>) {
             "hotkeys.translate_selection",
         ),
     ] {
-        if let Some(value) = json_raw(text, key) {
-            *slot = (value != "null").then_some(value);
+        if let Some(val) = field(root, "hotkeys", key) {
+            if val.is_null() {
+                *slot = None;
+            } else if let Some(s) = val.as_str() {
+                *slot = Some(s.to_owned());
+            } else {
+                *slot = None;
+                reset.push(field_name.into());
+                continue;
+            }
         }
         if let Some(value) = slot.as_deref() {
             match shortcut_identity(value) {
                 Some(chord) if !assigned.contains(&chord) => assigned.push(chord),
                 _ => {
                     *slot = None;
-                    reset.push(field.into());
+                    reset.push(field_name.into());
                 }
             }
         }
     }
-    p.privacy.clear_session_on_exit =
-        json_bool(text, "clearSessionOnExit", p.privacy.clear_session_on_exit);
-    p.privacy.diagnostics_enabled =
-        json_bool(text, "diagnosticsEnabled", p.privacy.diagnostics_enabled);
+    p.privacy.clear_session_on_exit = bool_field(
+        root,
+        "privacy",
+        "clearSessionOnExit",
+        p.privacy.clear_session_on_exit,
+        "privacy.clear_session_on_exit",
+        &mut reset,
+    );
+    p.privacy.diagnostics_enabled = bool_field(
+        root,
+        "privacy",
+        "diagnosticsEnabled",
+        p.privacy.diagnostics_enabled,
+        "privacy.diagnostics_enabled",
+        &mut reset,
+    );
     (p, reset)
 }
 fn parse_language(v: &str) -> Option<Language> {

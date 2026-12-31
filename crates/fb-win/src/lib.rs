@@ -154,10 +154,12 @@ pub use capture::*;
 mod clipboard;
 #[cfg(windows)]
 pub use clipboard::WindowsClipboard;
-
-/// Same-directory publication without a check-then-overwrite race on new files.
 #[cfg(windows)]
-pub fn publish_png(
+pub mod update;
+
+/// Same-directory atomic file publication without a check-then-overwrite race.
+#[cfg(windows)]
+pub fn publish_file(
     temp: &std::path::Path,
     destination: &std::path::Path,
     replace: bool,
@@ -172,6 +174,16 @@ pub fn publish_png(
     }
     unsafe { MoveFileExW(&HSTRING::from(temp), &HSTRING::from(destination), flags) }
         .map_err(std::io::Error::other)
+}
+
+/// Same-directory PNG publication without a check-then-overwrite race on new files.
+#[cfg(windows)]
+pub fn publish_png(
+    temp: &std::path::Path,
+    destination: &std::path::Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    publish_file(temp, destination, replace)
 }
 
 /// A disconnected, locked, or unqueryable session cannot display private data.

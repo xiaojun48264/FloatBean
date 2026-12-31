@@ -22,6 +22,6 @@
 "L04","引擎 · R2、R3","无文字、资源损坏、取消任务","保留普通截图。不静默联网，不弹迟到结果。","票据撤销与队列容量","consent_is_version_bound_and_single_use / one_running_two_queued / stale_response_does_not_erase_new_result","未执行","","",""
 "S01","快照 · R0、R2","T 前 3 秒与后 2 秒各有峰值，延迟 20 秒导出","只含 T 前峰值。换设备、改文和重试不刷新快照。","时间边界与设备代次","snapshot_is_open_left_closed_right / zero_gap_and_new_device_are_distinct","未执行","","",""
 "S02","快照 · R0、R2","仅采 18 秒，取消附加，暂停至无历史","标明覆盖区间。取消后只输出选区。空历史禁用附加。","非完整历史与空集","snapshot_is_open_left_closed_right / zero_gap_and_new_device_are_distinct","未执行","","",""
-"P01","隐私 · R0、R4","遮挡并导出，取消云翻译、锁屏后解锁并重启","零发送，日志无正文，解锁不弹原文，重启不恢复，用户文件仍在。","一次授权、遮挡与锁屏状态","consent_is_version_bound_and_single_use / covered_pixels_cannot_be_recovered_from_copy / temporary_reveal_does_not_override_lock_or_capture","未执行","","",""
+"P01","隐私 · R0、R4","遮挡并导出，断开网络，锁屏后解锁并重启","用户数据零发送（关闭自动更新时全流程零出站，开启时仅允许向 xiaojun48264/FloatBean GitHub Releases 发起不含用户数据的只读更新查询），日志无正文，解锁不弹原文，重启不恢复，用户文件仍在。","一次授权、遮挡与锁屏状态","consent_is_version_bound_and_single_use / covered_pixels_cannot_be_recovered_from_copy / temporary_reveal_does_not_override_lock_or_capture","未执行","","",""
 "A01","辅助 · R1、R3","键盘、高对比、减少动效与 200% 缩放","焦点可预期、单位可读、无逐秒播报或回弹。","无对应验证","","未执行","","",""
 "Q01","性能 · R4","执行第 17 章基准和 8 小时测试","提交全进程样本、失败数与超预算复测结论。","无对应验证","","未执行","","",""
