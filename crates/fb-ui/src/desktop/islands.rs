@@ -604,6 +604,39 @@ mod tests {
         assert_eq!(visible(&s).len(), 2);
     }
     #[test]
+    fn switching_island_style_updates_active_surface_in_place_without_recreating_window() {
+        let mut s = desktop();
+        assert_eq!(visible(&s), [11]);
+        assert_eq!(
+            s.islands.windows[0].style(),
+            fb_core::IslandStyle::DockedNotch
+        );
+        // Seed per-instance state and expand the live surface; retiring and recreating
+        // the window on style change would wipe these readings and collapse motion state.
+        s.islands.windows[0].update_readings("CPU", "42%", "GPU", "17%");
+        let t = Instant::now();
+        let mut tx = Tx::default();
+        s.monitor_event(11, MonitorAction::Hover(true), t, &mut tx);
+        s.tick_islands(t + Duration::from_millis(fb_core::HOVER_DELAY_MS), &mut tx);
+        assert!(s.islands.windows[0].motion.expanded());
+
+        let mut prefs = s.preferences.value.clone();
+        for expected in [
+            fb_core::IslandStyle::FloatingPill,
+            fb_core::IslandStyle::DockedNotch,
+        ] {
+            prefs.island.style = expected;
+            s.apply_preferences(prefs.clone()).unwrap();
+            assert_eq!(visible(&s), [11]);
+            let surface = &s.islands.windows[0];
+            assert_eq!(surface.style(), expected);
+            assert_eq!(surface.latest_reading("CPU"), Some("42%"));
+            assert_eq!(surface.latest_reading("GPU"), Some("17%"));
+            assert!(surface.motion.expanded());
+            assert_eq!(surface.animation_starts(), 0);
+        }
+    }
+    #[test]
     fn pointer_display_waits_for_dismiss_but_unplug_retires_the_open_island_now() {
         let mut s = desktop();
         let mut prefs = s.preferences.value.clone();
@@ -613,25 +646,25 @@ mod tests {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         s.monitor_event(22, MonitorAction::Hover(true), t, &mut tx);
-        s.tick_islands(at(300), &mut tx);
-        s.tick_islands(at(600), &mut tx);
+        s.tick_islands(at(100), &mut tx);
+        s.tick_islands(at(400), &mut tx);
         let mut moved = topology();
         moved.pointer = Some(11);
-        s.monitor_event(22, MonitorAction::Hover(false), at(610), &mut tx);
+        s.monitor_event(22, MonitorAction::Hover(false), at(410), &mut tx);
         s.environment_changed(Some(moved.clone()));
         assert_eq!(visible(&s), [22]);
         s.environment_changed(Some(topology()));
-        s.monitor_event(22, MonitorAction::Hover(true), at(810), &mut tx);
-        s.tick_islands(at(1070), &mut tx);
+        s.monitor_event(22, MonitorAction::Hover(true), at(490), &mut tx);
+        s.tick_islands(at(620), &mut tx);
         assert!(s.islands.windows[0].motion.expanded());
-        s.monitor_event(22, MonitorAction::Hover(false), at(1100), &mut tx);
+        s.monitor_event(22, MonitorAction::Hover(false), at(700), &mut tx);
         s.environment_changed(Some(moved));
-        s.tick_islands(at(1550), &mut tx);
+        s.tick_islands(at(850), &mut tx);
         assert_eq!(visible(&s), [22]);
-        s.tick_islands(at(1790), &mut tx);
+        s.tick_islands(at(1090), &mut tx);
         assert_eq!(visible(&s), [11]);
         s.activate_island();
-        s.tick_islands(at(1800), &mut tx);
+        s.tick_islands(at(1100), &mut tx);
         let mut remaining = topology();
         remaining.displays.remove(0);
         remaining.displays[0].primary = true;
@@ -668,10 +701,10 @@ mod tests {
         s.activate_island();
         s.monitor_event(11, MonitorAction::Hover(true), t, &mut tx);
         s.monitor_event(11, MonitorAction::Hover(false), t, &mut tx);
-        s.tick_islands(t + Duration::from_millis(449), &mut tx);
+        s.tick_islands(t + Duration::from_millis(149), &mut tx);
         assert_eq!(s.handler.focus.last(), Some(&OverlayFocus::Remember));
+        s.tick_islands(t + Duration::from_millis(150), &mut tx);
         s.tick_islands(t + Duration::from_millis(450), &mut tx);
-        s.tick_islands(t + Duration::from_millis(750), &mut tx);
         assert_eq!(
             s.handler
                 .focus
@@ -690,7 +723,7 @@ mod tests {
         let t = Instant::now();
         let mut tx = Tx::default();
         s.monitor_event(11, MonitorAction::Hover(true), t, &mut tx);
-        s.tick_islands(t + Duration::from_millis(300), &mut tx);
+        s.tick_islands(t + Duration::from_millis(100), &mut tx);
         s.monitor_event(11, MonitorAction::Escape, t, &mut tx);
         let m = &s.islands.windows[0].motion;
         assert!(m.expanded() && !m.active);

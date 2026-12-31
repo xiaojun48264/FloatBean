@@ -105,7 +105,32 @@ fn transparent_corners_and_ring_gap_have_no_native_hit_region() {
             .any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
     };
     assert!(hit(50., 18.) && hit(250., 18.));
-    assert!(!hit(1., 1.) && !hit(233., 18.) && !hit(272., 1.));
+    // Docked flat-top notch fills top corners; only bottom corners and ring margins pass through.
+    assert!(hit(1., 1.) && hit(229., 1.));
+    assert!(!hit(1., 36.) && !hit(229., 36.) && !hit(233., 18.) && !hit(272., 1.));
+
+    // Floating pill rounds all four corners, so top corners also pass through.
+    let mut pill = IslandOverlayState {
+        activity: "翻译中".into(),
+        ..Default::default()
+    };
+    pill.prefs.style = IslandStyle::FloatingPill;
+    let (pill_rt, _) = render(pill);
+    let pill_hit = |x: f32, y: f32| {
+        pill_rt
+            .hit_regions()
+            .iter()
+            .any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+    };
+    assert!(pill_hit(50., 18.) && pill_hit(250., 18.));
+    assert!(
+        !pill_hit(1., 1.)
+            && !pill_hit(229., 1.)
+            && !pill_hit(1., 36.)
+            && !pill_hit(229., 36.)
+            && !pill_hit(233., 18.)
+            && !pill_hit(272., 1.)
+    );
 }
 #[test]
 fn burst_scale_keeps_quiet_traffic_visible_without_lifting_zero() {

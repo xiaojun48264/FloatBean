@@ -4,7 +4,7 @@ use crate::island_motion::{
     SPRING_ACTIVITY_ENTER, SPRING_ACTIVITY_EXIT, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
     extra_width,
 };
-use fb_core::{IslandMetric, IslandMode, IslandPreferences};
+use fb_core::{IslandMetric, IslandMode, IslandPreferences, IslandStyle};
 use rune::{
     Anim, AnimExt, Curve, Easing, FillRule, LineCap, LoopSpec, Path, Shape, ShapeGradient, Spring,
     TextStyle, Transition, Tx, canvas,
@@ -164,7 +164,9 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
     body
 }
 pub(crate) fn preview_capsule(prefs: &IslandPreferences, monitor: &MonitorView) -> El {
-    capsule(prefs, monitor).fill(Color::BLACK).radius(18.5)
+    capsule(prefs, monitor)
+        .fill(Color::BLACK)
+        .corners(SurfaceCorners::from(prefs.style).radii(18.5))
 }
 fn action(key: &str, width: f32, height: f32, action: MonitorAction) -> El {
     el().key(key.to_owned())
@@ -220,7 +222,7 @@ fn progress(s: &IslandOverlayState, diameter: f32, animate_ring: bool) -> El {
     if animate_ring && s.progress.is_none() {
         ring = ring.looping(LoopSpec::rotation(1.1));
     }
-    rounded_surface(diameter, diameter, diameter / 2.)
+    styled_surface(diameter, diameter, diameter / 2., SurfaceCorners::All)
         .key("island-activity")
         .child(ring)
         .child(
@@ -273,32 +275,66 @@ fn completion(message: &str) -> El {
 // the transparent corners and the gap before the progress ring stay pass-through.
 // `instant_changes` keeps the invisible hit bands from allocating 21 spring tracks
 // while the parent `island-body` springs its rounded clip.
-fn hit_bands(w: f32, h: f32, r: f32) -> El {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceCorners {
+    All,
+    BottomOnly,
+}
+
+impl From<IslandStyle> for SurfaceCorners {
+    fn from(style: IslandStyle) -> Self {
+        match style {
+            IslandStyle::DockedNotch => Self::BottomOnly,
+            IslandStyle::FloatingPill => Self::All,
+        }
+    }
+}
+
+impl SurfaceCorners {
+    const fn radii(self, r: f32) -> [f32; 4] {
+        match self {
+            Self::All => [r, r, r, r],
+            Self::BottomOnly => [0., 0., r, r],
+        }
+    }
+}
+
+fn hit_bands(w: f32, h: f32, r: f32, corners: SurfaceCorners) -> El {
     let mut layer = el().size(w, h).instant_changes();
-    let bands = 10;
-    for i in 0..bands {
-        let y = r * i as f32 / bands as f32;
-        let inset = r - (r * r - (r - y).powi(2)).max(0.).sqrt();
-        for offset in [y, h - y - r / bands as f32] {
+    let round_top = corners == SurfaceCorners::All;
+    let r = r.min(h / 2.).min(w / 2.).max(0.);
+    if r > 0. {
+        let bands = 10;
+        let band_h = r / bands as f32;
+        for i in 0..bands {
+            let y = r * i as f32 / bands as f32;
+            let inset = r - (r * r - (r - y).powi(2)).max(0.).sqrt();
+            let width = (w - 2. * inset).max(1.);
+            if round_top {
+                layer = layer.child(el().absolute(inset, y).size(width, band_h).hit());
+            }
             layer = layer.child(
-                el().absolute(inset, offset)
-                    .size((w - 2. * inset).max(1.), r / bands as f32)
+                el().absolute(inset, h - y - band_h)
+                    .size(width, band_h)
                     .hit(),
             );
         }
     }
-    if h > 2. * r {
-        layer = layer.child(el().absolute(0., r).size(w, h - 2. * r).hit());
+    let top_y = if round_top { r } else { 0. };
+    let flat_h = h - r - top_y;
+    if flat_h > 0. {
+        layer = layer.child(el().absolute(0., top_y).size(w, flat_h).hit());
     }
     layer
 }
 
-fn rounded_surface(w: f32, h: f32, r: f32) -> El {
+fn styled_surface(w: f32, h: f32, r: f32, corners: SurfaceCorners) -> El {
+    let radii = corners.radii(r);
     el().size(w, h)
-        .radius(r)
-        .clip_rounded(r)
+        .corners(radii)
+        .clip_corners(radii)
         .fill(Color::BLACK)
-        .child(hit_bands(w, h, r).absolute(0., 0.))
+        .child(hit_bands(w, h, r, corners).absolute(0., 0.))
 }
 
 pub(crate) fn island_window_view(s: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
@@ -481,7 +517,7 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
         .frame_motion(frame_anim)
         .child(face_content);
 
-    let body = rounded_surface(body_w, h, radius)
+    let body = styled_surface(body_w, h, radius, s.prefs.style.into())
         .key("island-body")
         .motion(surface_spring)
         .frame_motion(frame_anim)
@@ -583,13 +619,15 @@ fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (
     };
     let fit = (body_w / content_w).min(h / content_h);
     let zoom = if s.expanded { fit } else { fit.min(1.) };
-    let body = rounded_surface(body_w, h, radius).key("island-body").child(
-        content
-            .absolute((body_w - content_w) / 2., 0.)
-            .origin(0.5, 0.)
-            .scale(zoom)
-            .opacity(if fade || sliding { 1. } else { s.opacity }),
-    );
+    let body = styled_surface(body_w, h, radius, s.prefs.style.into())
+        .key("island-body")
+        .child(
+            content
+                .absolute((body_w - content_w) / 2., 0.)
+                .origin(0.5, 0.)
+                .scale(zoom)
+                .opacity(if fade || sliding { 1. } else { s.opacity }),
+        );
     let mut root = el()
         .key("island-surface")
         .size(w, h)

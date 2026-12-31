@@ -111,7 +111,7 @@ pub(crate) fn status_error_bg() -> Color {
 // ---------------------------------------------------------------------------
 // Safe Area constants for Pinned Translation CompactOverlay
 // ---------------------------------------------------------------------------
-/// Top clearance (`14` island margin + `37` capsule height + `25` gap = `76px`).
+/// Top clearance (`76px`) safely below both Docked Notch (`y in [0, 37]`) and Floating Pill (`y in [10, 47]`).
 pub(crate) const PIN_SAFE_TOP_MARGIN: f32 = 76.0;
 pub(crate) const PIN_SAFE_RIGHT_INSET: f32 = 20.0;
 pub(crate) const PIN_WINDOW_SIZE: (f32, f32) = (380.0, 210.0);
@@ -213,7 +213,7 @@ mod tests {
                 inset: 20.0,
             }
         );
-        // Compact island occupies y in [13, 50]; pinned card starts at y >= 76 and aligns right.
+        // Compact island occupies y in [0, 37] (DockedNotch) or [10, 47] (FloatingPill); pinned card starts at y >= 76 and aligns right.
         const { assert!(PIN_SAFE_TOP_MARGIN >= 76.0) };
     }
 }

@@ -5,12 +5,19 @@ use fb_core::{
 use std::sync::Arc;
 
 #[test]
-fn hover_expands_after_300ms_and_cancelled_hover_never_late_expands() {
+fn hover_expands_after_100ms_and_cancelled_hover_never_late_expands() {
     let clock = Arc::new(TestClock::new(10));
     let mut island = IslandStateMachine::new(clock.clone());
     island.pointer_enter();
     assert_eq!(island.state(), IslandState::Compact);
-    clock.advance(299);
+    clock.advance(50);
+    island.pointer_leave();
+    clock.advance(100);
+    island.tick();
+    assert_eq!(island.state(), IslandState::Compact);
+
+    island.pointer_enter();
+    clock.advance(99);
     island.tick();
     assert_eq!(island.state(), IslandState::Compact);
     clock.advance(1);
@@ -18,9 +25,9 @@ fn hover_expands_after_300ms_and_cancelled_hover_never_late_expands() {
     assert_eq!(island.state(), IslandState::Expanded);
 
     island.pointer_leave();
-    clock.advance(200);
+    clock.advance(80);
     island.pointer_enter();
-    clock.advance(300);
+    clock.advance(100);
     island.tick();
     assert_eq!(island.state(), IslandState::Expanded);
 }
@@ -46,21 +53,21 @@ fn long_press_requires_400ms_and_release_cancels_early_press() {
 }
 
 #[test]
-fn expanded_dismisses_after_450ms_and_reentry_cancels_old_deadline() {
+fn expanded_dismisses_after_150ms_and_reentry_cancels_old_deadline() {
     let clock = Arc::new(TestClock::new(0));
     let mut island = IslandStateMachine::new(clock.clone());
     island.pointer_enter();
-    clock.advance(300);
+    clock.advance(100);
     island.tick();
     assert_eq!(island.state(), IslandState::Expanded);
     island.pointer_leave();
-    clock.advance(200);
+    clock.advance(80);
     island.pointer_enter();
-    clock.advance(250);
+    clock.advance(100);
     island.tick();
     assert_eq!(island.state(), IslandState::Expanded);
     island.pointer_leave();
-    clock.advance(449);
+    clock.advance(149);
     island.tick();
     assert_eq!(island.state(), IslandState::Expanded);
     clock.advance(1);
@@ -150,6 +157,6 @@ fn placement_mode_persists_with_stable_contract() {
 fn event_api_accepts_explicit_monotonic_time() {
     let mut island = IslandStateMachine::from_clock(TestClock::new(0));
     island.handle(IslandEvent::PointerEnter, MonoTime::from_millis(0));
-    island.handle(IslandEvent::Tick, MonoTime::from_millis(300));
+    island.handle(IslandEvent::Tick, MonoTime::from_millis(100));
     assert_eq!(island.state(), IslandState::Expanded);
 }

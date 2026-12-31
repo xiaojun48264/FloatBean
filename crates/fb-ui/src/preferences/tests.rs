@@ -270,6 +270,64 @@ fn settings_toggle_thumb_springs_smoothly_and_snaps_under_reduced_motion() {
 }
 
 #[test]
+fn style_switcher_pill_slides_smoothly_and_snaps_under_reduced_motion() {
+    let mut rt = runtime(640.);
+    let pill = |rt: &rune::Runtime<App>| rt.presented("island-style-indicator").unwrap().0;
+    let preview_offset = |rt: &rune::Runtime<App>| {
+        rt.presented("island-preview-capsule").unwrap().0[1]
+            - rt.presented("island-preview").unwrap().0[1]
+    };
+    let left = rt.presented("island-style-0").unwrap().0;
+    let right = rt.presented("island-style-1").unwrap().0;
+    assert_eq!(pill(&rt), left);
+    assert_eq!(right[2], left[2]);
+    assert!((preview_offset(&rt) - crate::island_top_margin(IslandStyle::DockedNotch)).abs() < 0.1);
+
+    click(&mut rt, "island-style-1");
+    assert_eq!(
+        rt.state.preferences.value.island.style,
+        IslandStyle::FloatingPill
+    );
+    rt.frame(0.04);
+    let mid_x = pill(&rt)[0];
+    assert!(
+        mid_x > left[0] && mid_x < right[0],
+        "expected mid-flight style indicator slide, got left={left:?}, mid_x={mid_x}, right={right:?}"
+    );
+    assert_eq!(rt.presented("island-style-0").unwrap().0, left);
+    assert_eq!(rt.presented("island-style-1").unwrap().0, right);
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!((pill(&rt)[0] - right[0]).abs() < 0.1);
+    assert!(
+        (preview_offset(&rt) - crate::island_top_margin(IslandStyle::FloatingPill)).abs() < 0.1
+    );
+
+    click(&mut rt, "island-style-0");
+    assert_eq!(
+        rt.state.preferences.value.island.style,
+        IslandStyle::DockedNotch
+    );
+    rt.frame(0.04);
+    let back_x = pill(&rt)[0];
+    assert!(back_x > left[0] && back_x < right[0]);
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    assert!((pill(&rt)[0] - left[0]).abs() < 0.1);
+    assert!((preview_offset(&rt) - crate::island_top_margin(IslandStyle::DockedNotch)).abs() < 0.1);
+
+    rt.update(|s, _| s.preferences.value.island.reduced_motion = true);
+    rt.frame(0.016);
+    click(&mut rt, "island-style-1");
+    assert!((pill(&rt)[0] - right[0]).abs() < 0.1);
+    assert!(
+        (preview_offset(&rt) - crate::island_top_margin(IslandStyle::FloatingPill)).abs() < 0.1
+    );
+}
+
+#[test]
 fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     let mut rt = runtime(640.);
     for key in [
@@ -303,6 +361,7 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     let memory = rt.find("island-memory").unwrap();
     assert!(disk.0 < memory.0);
     for key in [
+        "island-style-1",
         "island-mode",
         "island-mode-2",
         "island-activity",
@@ -323,10 +382,16 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
         p.primary_metrics,
         [IslandMetric::Disk, IslandMetric::Memory]
     );
+    assert_eq!(p.style, IslandStyle::FloatingPill);
     assert_eq!(p.interaction_mode, IslandMode::LongPress);
     assert_eq!(p.placement_mode, IslandPlacementMode::EveryDisplay);
     assert!(p.reduced_motion && !p.hide_in_fullscreen && p.hide_during_capture && !p.show_activity);
     assert_eq!(p.hover_delay_ms, 450);
+    click(&mut rt, "island-style-0");
+    assert_eq!(
+        rt.state.preferences.value.island.style,
+        IslandStyle::DockedNotch
+    );
     click(&mut rt, "island-metric-2");
     click(&mut rt, "island-metric-3");
     assert_eq!(

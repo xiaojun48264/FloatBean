@@ -413,54 +413,54 @@ mod tests {
         i.hover(true, t);
         let first_wake = i.tick(t, Face::Compact);
         assert_eq!(i.face, Face::Hovered);
-        // Schedules only the discrete hover deadline (300 ms), never 16 ms polling.
-        assert_eq!(first_wake, Some(Duration::from_millis(300)));
+        // Schedules only the discrete hover deadline (100 ms), never 16 ms polling.
+        assert_eq!(first_wake, Some(Duration::from_millis(100)));
 
         assert_eq!(
-            i.tick(at(250), Face::Compact),
-            Some(Duration::from_millis(50))
+            i.tick(at(70), Face::Compact),
+            Some(Duration::from_millis(30))
         );
         assert_eq!(i.face, Face::Hovered);
 
         // Aborted hover cancels cleanly with no further wakeups.
-        i.hover(false, at(250));
-        assert_eq!(i.tick(at(250), Face::Compact), None);
+        i.hover(false, at(70));
+        assert_eq!(i.tick(at(70), Face::Compact), None);
         assert_eq!(i.face, Face::Compact);
         assert!(!i.expanded());
 
         // Full hover dwell expands to Overview.
-        i.hover(true, at(400));
+        i.hover(true, at(200));
         assert_eq!(
-            i.tick(at(400), Face::Compact),
-            Some(Duration::from_millis(300))
+            i.tick(at(200), Face::Compact),
+            Some(Duration::from_millis(100))
         );
-        i.tick(at(699), Face::Compact);
+        i.tick(at(299), Face::Compact);
         assert!(!i.expanded());
-        assert_eq!(i.tick(at(700), Face::Compact), None);
+        assert_eq!(i.tick(at(300), Face::Compact), None);
         assert!(i.expanded() && !i.active);
         assert_eq!(i.face, Face::Overview);
 
-        // Pointer leave schedules the 450 ms dismiss deadline; re-entry cancels it.
-        i.hover(false, at(1010));
-        i.hover(true, at(1210));
-        assert_eq!(i.tick(at(1510), Face::Compact), None);
+        // Pointer leave schedules the 150 ms dismiss deadline; re-entry cancels it.
+        i.hover(false, at(500));
+        i.hover(true, at(580));
+        assert_eq!(i.tick(at(700), Face::Compact), None);
         assert!(i.expanded());
 
         // Full leave collapses and holds showing_overview() until the collapse handoff window.
-        i.hover(false, at(1600));
+        i.hover(false, at(800));
         assert_eq!(
-            i.tick(at(2049), Face::Compact),
+            i.tick(at(949), Face::Compact),
             Some(Duration::from_millis(1))
         );
         assert!(i.expanded());
         assert_eq!(
-            i.tick(at(2050), Face::Compact),
+            i.tick(at(950), Face::Compact),
             Some(Duration::from_millis(COLLAPSE_HANDOFF_MS))
         );
         assert!(!i.expanded());
         assert!(i.showing_overview());
         assert_eq!(i.face, Face::Compact);
-        assert_eq!(i.tick(at(2050 + COLLAPSE_HANDOFF_MS), Face::Compact), None);
+        assert_eq!(i.tick(at(950 + COLLAPSE_HANDOFF_MS), Face::Compact), None);
         assert!(!i.showing_overview());
     }
 

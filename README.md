@@ -42,7 +42,7 @@ cargo build --workspace --locked
 ./target/debug/floatbean.exe
 ```
 
-首次启动在主屏顶部显示 CPU / GPU 灵动岛胶囊，悬停 300 ms、长按 400 ms 或按 `Alt+Shift+I` 打开性能总览；设置保存在 `%LOCALAPPDATA%\FloatBean\settings.json`。OCR 使用 Windows 内置识别能力，离线翻译按同目录下 `language/hy-mt3/` 固定清单就绪状态自动启用；缺少语言能力时仍可正常截图、标注与手动输入。
+首次启动在主屏顶部显示 CPU / GPU 灵动岛胶囊，悬停 100 ms、长按 400 ms 或按 `Alt+Shift+I` 打开性能总览；设置保存在 `%LOCALAPPDATA%\FloatBean\settings.json`。OCR 使用 Windows 内置识别能力，离线翻译按同目录下 `language/hy-mt3/` 固定清单就绪状态自动启用；缺少语言能力时仍可正常截图、标注与手动输入。
 
 ## 质量检查与发布 CI
 

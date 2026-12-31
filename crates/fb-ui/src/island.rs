@@ -172,6 +172,14 @@ mod visual;
 use crate::island_motion::{Face, Interaction};
 pub use visual::island_overlay_view;
 pub(crate) use visual::{island_key, island_window_view, logo, preview_capsule};
+/// Top screen-edge margin in points for each island style.
+pub const fn island_top_margin(style: fb_core::IslandStyle) -> f32 {
+    match style {
+        fb_core::IslandStyle::DockedNotch => 0.,
+        fb_core::IslandStyle::FloatingPill => 10.,
+    }
+}
+
 /// Rune-backed implementation of the `IslandSurface` contract.
 ///
 /// The handle is created once by the desktop shell. All subsequent state and placement changes
@@ -181,6 +189,7 @@ pub struct RuneIslandSurface {
     pub(crate) on_presented: Option<fn()>,
     pub(crate) motion: Interaction,
     keys: bool,
+    style: fb_core::IslandStyle,
     last_face: Face,
     last_reduced: bool,
     handle: OverlayHandle<IslandOverlayState>,
@@ -206,10 +215,15 @@ impl RuneIslandSurface {
         shortcut_warning: bool,
     ) {
         self.motion.configure(prefs, reduced);
+        if self.style != prefs.style {
+            self.style = prefs.style;
+            self.handle
+                .place(ScreenEdge::Top, island_top_margin(self.style));
+        }
         let prefs = prefs.clone();
         let animation = self.motion.animation();
         self.handle.update(move |s, tx| {
-            if s.prefs.primary_metrics != prefs.primary_metrics {
+            if s.prefs.primary_metrics != prefs.primary_metrics || s.prefs.style != prefs.style {
                 tx.instant();
                 s.frame = None;
                 s.opacity = 1.;
@@ -310,6 +324,7 @@ impl RuneIslandSurface {
             on_presented: None,
             motion: Default::default(),
             keys: false,
+            style: fb_core::IslandStyle::default(),
             last_face: Face::Compact,
             last_reduced: false,
             placement,
@@ -326,6 +341,11 @@ impl RuneIslandSurface {
         self.visible
     }
 
+    #[cfg(test)]
+    pub(crate) fn style(&self) -> fb_core::IslandStyle {
+        self.style
+    }
+
     pub fn toggle(&mut self) {
         if self.visible {
             self.hide();
@@ -339,7 +359,8 @@ impl RuneIslandSurface {
             .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
                 placement.display_id() as isize,
             )));
-        self.handle.place(ScreenEdge::Top, 13.);
+        self.handle
+            .place(ScreenEdge::Top, island_top_margin(self.style));
         let rect = placement.rect();
         self.handle.update(move |state, _| {
             state.origin_x = rect.x;
@@ -564,6 +585,12 @@ impl IslandSurface for MemoryIslandSurface {
 mod tests {
     use super::*;
     use fb_core::RectPx;
+
+    #[test]
+    fn island_top_margin_matches_style_contract() {
+        assert_eq!(island_top_margin(fb_core::IslandStyle::DockedNotch), 0.);
+        assert_eq!(island_top_margin(fb_core::IslandStyle::FloatingPill), 10.);
+    }
 
     #[test]
     fn hidden_surface_applies_deferred_placement_on_show() {

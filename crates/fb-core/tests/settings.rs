@@ -1,7 +1,7 @@
 use fb_core::{
     DiagnosticLog, DiagnosticRecord, DurationBucket, IslandMetric, IslandPlacementMode,
-    IslandPreferences, LanguagePreference, OfflineResourceState, Preferences, PreferencesStore,
-    SettingsError,
+    IslandPreferences, IslandStyle, LanguagePreference, OfflineResourceState, Preferences,
+    PreferencesStore, SettingsError,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,9 @@ fn defaults_cover_product_settings_and_validate_ranges() {
         p.island.primary_metrics,
         vec![IslandMetric::Cpu, IslandMetric::Gpu]
     );
+    assert_eq!(p.island.style, IslandStyle::DockedNotch);
+    assert_eq!(p.island.hover_delay_ms, fb_core::HOVER_DELAY_MS);
+    assert_eq!(p.island.hover_delay_ms, 100);
     assert_eq!(p.language, LanguagePreference::default());
     assert!(!p.island.hide_during_capture);
     assert!(p.validate().is_ok());
@@ -39,6 +42,7 @@ fn island_settings_and_disabled_hotkeys_survive_a_restart() {
                 IslandMetric::Network,
                 IslandMetric::Cpu,
             ],
+            style: IslandStyle::FloatingPill,
             interaction_mode: fb_core::IslandMode::LongPress,
             hover_delay_ms: 650,
             show_activity: false,
@@ -337,6 +341,39 @@ fn auto_check_updates_persists_defaults_true_on_legacy_json_and_resets_invalid_t
             .iter()
             .any(|f| f == "general.auto_check_updates")
     );
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}
+
+#[test]
+fn island_style_defaults_to_docked_notch_on_legacy_json_and_resets_invalid_value() {
+    let path = temp_path("island-style");
+    let store = PreferencesStore::at(&path);
+
+    // Legacy settings.json lacking `style` defaults to DockedNotch with no resets.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"island":{"placementMode":"primary-display"}}"#,
+    )
+    .unwrap();
+    let legacy = store.load().unwrap();
+    assert_eq!(legacy.preferences.island.style, IslandStyle::DockedNotch);
+    assert!(legacy.reset_fields.is_empty());
+
+    // Invalid `style` resets only `island.style`.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"island":{"style":"unknown","placementMode":"every-display"}}"#,
+    )
+    .unwrap();
+    let invalid = store.load().unwrap();
+    assert_eq!(invalid.preferences.island.style, IslandStyle::DockedNotch);
+    assert_eq!(
+        invalid.preferences.island.placement_mode,
+        IslandPlacementMode::EveryDisplay
+    );
+    assert!(invalid.reset_fields.iter().any(|f| f == "island.style"));
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("bak"));

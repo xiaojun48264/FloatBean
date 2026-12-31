@@ -70,16 +70,16 @@ fn monitor_hover_obeys_both_deadlines_and_reentry_cancels_dismissal() {
     let t = std::time::Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     s.monitor_event(1, Hover(true), t, &mut tx);
-    for (ms, expanded) in [(299, false), (300, true)] {
+    for (ms, expanded) in [(99, false), (100, true)] {
         s.tick_islands(at(ms), &mut tx);
         assert_eq!(s.islands.windows[0].motion.expanded(), expanded);
     }
-    s.monitor_event(1, Hover(false), at(320), &mut tx);
-    s.monitor_event(1, Hover(true), at(769), &mut tx);
-    s.tick_islands(at(770), &mut tx);
+    s.monitor_event(1, Hover(false), at(120), &mut tx);
+    s.monitor_event(1, Hover(true), at(269), &mut tx);
+    s.tick_islands(at(270), &mut tx);
     assert!(s.islands.windows[0].motion.expanded());
-    s.monitor_event(1, Hover(false), at(800), &mut tx);
-    for (ms, expanded) in [(1249, true), (1250, false)] {
+    s.monitor_event(1, Hover(false), at(300), &mut tx);
+    for (ms, expanded) in [(449, true), (450, false)] {
         s.tick_islands(at(ms), &mut tx);
         assert_eq!(s.islands.windows[0].motion.expanded(), expanded);
     }

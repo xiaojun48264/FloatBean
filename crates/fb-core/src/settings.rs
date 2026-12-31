@@ -4,7 +4,7 @@
 //! settings can be inspected and migrated without bringing serialization dependencies into the
 //! core crate.
 
-use crate::{IslandMode, IslandPlacementMode, Language};
+use crate::{IslandMode, IslandPlacementMode, IslandStyle, Language};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,7 @@ impl IslandMetric {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IslandPreferences {
     pub primary_metrics: Vec<IslandMetric>,
+    pub style: IslandStyle,
     pub interaction_mode: IslandMode,
     pub hover_delay_ms: u64,
     pub show_activity: bool,
@@ -57,8 +58,9 @@ impl Default for IslandPreferences {
     fn default() -> Self {
         Self {
             primary_metrics: vec![IslandMetric::Cpu, IslandMetric::Gpu],
+            style: IslandStyle::DockedNotch,
             interaction_mode: IslandMode::HoverAndLongPress,
-            hover_delay_ms: 300,
+            hover_delay_ms: crate::HOVER_DELAY_MS,
             show_activity: true,
             hide_in_fullscreen: true,
             hide_during_capture: false,
@@ -433,12 +435,13 @@ fn serialize_preferences(p: &Preferences) -> String {
             .unwrap_or_else(|| "null".into())
     };
     format!(
-        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"style\":\"{}\",\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
         p.schema_version,
         p.general.launch_at_login,
         escape(&p.general.interface_language),
         p.general.auto_check_updates,
         metrics,
+        p.island.style,
         mode_string(p.island.interaction_mode),
         p.island.hover_delay_ms,
         p.island.show_activity,
@@ -598,6 +601,12 @@ fn parse_preferences(root: crate::json::JsonObject<'_>) -> (Preferences, Vec<Str
         match val.as_str().map(IslandPlacementMode::parse) {
             Some(Ok(m)) => p.island.placement_mode = m,
             _ => reset.push("island.placement_mode".into()),
+        }
+    }
+    if let Some(val) = field(root, "island", "style") {
+        match val.as_str().and_then(IslandStyle::parse) {
+            Some(style) => p.island.style = style,
+            None => reset.push("island.style".into()),
         }
     }
     if let Some(val) = field(root, "island", "interactionMode") {

@@ -7,9 +7,9 @@ use crate::{MonoTime, MonotonicClock, RectPx};
 use std::fmt;
 use std::sync::Arc;
 
-pub const HOVER_DELAY_MS: u64 = 300;
+pub const HOVER_DELAY_MS: u64 = 100;
 pub const LONG_PRESS_DELAY_MS: u64 = 400;
-pub const DISMISS_DELAY_MS: u64 = 450;
+pub const DISMISS_DELAY_MS: u64 = 150;
 pub const COMPLETION_DELAY_MS: u64 = 2_000;
 pub const DEFAULT_ISLAND_WIDTH: u32 = 460;
 pub const DEFAULT_ISLAND_HEIGHT: u32 = 92;
@@ -22,6 +22,38 @@ pub enum IslandState {
     Active,
     Completed,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IslandStyle {
+    /// Flush against the top screen edge with a flat top and rounded bottom corners.
+    #[default]
+    DockedNotch,
+    /// Suspended below the top screen edge with fully rounded pill corners.
+    FloatingPill,
+}
+
+impl IslandStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DockedNotch => "docked-notch",
+            Self::FloatingPill => "floating-pill",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "docked-notch" | "docked" | "notch" => Some(Self::DockedNotch),
+            "floating-pill" | "floating" | "pill" => Some(Self::FloatingPill),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for IslandStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IslandMode {
     /// The user can hover over the compact island to expand it.
@@ -573,9 +605,9 @@ mod tests {
         let clock = TestClock::new(0);
         let mut island = IslandStateMachine::from_clock(clock);
         island.handle(IslandEvent::PointerEnter, MonoTime::from_millis(1));
-        island.handle(IslandEvent::Tick, MonoTime::from_millis(300));
+        island.handle(IslandEvent::Tick, MonoTime::from_millis(HOVER_DELAY_MS));
         assert_eq!(island.state(), IslandState::Compact);
-        island.handle(IslandEvent::Tick, MonoTime::from_millis(301));
+        island.handle(IslandEvent::Tick, MonoTime::from_millis(HOVER_DELAY_MS + 1));
         assert_eq!(island.state(), IslandState::Expanded);
     }
 }

@@ -1,10 +1,10 @@
 //! Island preferences. The same capsule renderer and the latest monitor sample
 //! are used for the preview. Only the desktop host can register or save a change.
-use crate::island::{logo, preview_capsule};
+use crate::island::{island_top_margin, logo, preview_capsule};
 use crate::{DesktopAppState, DesktopCommandHandler, MonitorView, Shortcut, ShortcutAction};
 use fb_core::{
     HotkeyPreferences, IslandMetric, IslandMode, IslandPlacementMode, IslandPreferences,
-    Preferences, UpdateStatus,
+    IslandStyle, Preferences, UpdateStatus,
 };
 use rune::{
     Color, Curve, El, Phase, ScrollSpec, Spring, TextEdit, TextStyle, Tx, col, el, row, text,
@@ -360,6 +360,10 @@ const METRICS: [(IslandMetric, &str); 5] = [
     (IslandMetric::Disk, "磁盘"),
     (IslandMetric::Network, "网络"),
 ];
+const STYLES: [(IslandStyle, &str); 2] = [
+    (IslandStyle::DockedNotch, "贴顶刘海"),
+    (IslandStyle::FloatingPill, "悬浮药丸"),
+];
 const MODES: [(IslandMode, &str); 3] = [
     (IslandMode::HoverAndLongPress, "悬停或长按"),
     (IslandMode::Hover, "仅悬停"),
@@ -525,26 +529,164 @@ fn slider<H: DesktopCommandHandler>(ms: u64) -> El {
     )
 }
 
-fn preview(ui: &PreferencesUi) -> El {
+fn slide_curve(reduced: bool) -> Curve {
+    if reduced {
+        Curve::Instant
+    } else {
+        Curve::Spring(Spring::from_response(0.26, 0.88))
+    }
+}
+
+fn apply_segment_motion<H: DesktopCommandHandler>(s: &DesktopAppState<H>, tx: &mut Tx) {
+    if s.reduce_island_motion() {
+        tx.instant();
+    } else {
+        tx.color_motion(Spring::from_response(0.12, 1.));
+    }
+}
+
+struct SegmentedSpec {
+    key: &'static str,
+    indicator_key: &'static str,
+    spacer_key: &'static str,
+    width: Option<f32>,
+    height: f32,
+    padding: f32,
+    outer_radius: f32,
+    inner_radius: f32,
+    track_fill: Color,
+    pill_fill: Color,
+    hover_fill: Color,
+    font_size: f32,
+    bold: bool,
+}
+
+fn segmented_switch<H: DesktopCommandHandler, T: Copy + PartialEq + 'static>(
+    spec: SegmentedSpec,
+    items: [(T, &'static str, &'static str); 2],
+    current: T,
+    reduced: bool,
+    on_select: fn(&mut DesktopAppState<H>, T, &mut Tx),
+) -> El {
+    let slide = slide_curve(reduced);
+    let inner_h = spec.height - spec.padding * 2.;
+    let track = || row().w_full().h(spec.height).padding(spec.padding).gap(4.);
+    let slot = || el().w(0.).grow(1.).h(inner_h).radius(spec.inner_radius);
+    let indicator = slot()
+        .key(spec.indicator_key)
+        .fill(spec.pill_fill)
+        .frame_motion(slide);
+    let spacer = slot().key(spec.spacer_key);
+    let (left, right) = if current == items[1].0 {
+        (spacer, indicator)
+    } else {
+        (indicator, spacer)
+    };
+    let mut buttons = track().absolute(0., 0.);
+    for (value, name, key) in items {
+        let selected = value == current;
+        let caption = if spec.bold {
+            title(name, spec.font_size)
+        } else {
+            label(name, spec.font_size)
+        };
+        buttons = buttons.child(
+            slot()
+                .key(key)
+                .role("button")
+                .label(if selected {
+                    format!("{name}，已选中")
+                } else {
+                    name.to_owned()
+                })
+                .hit()
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if selected {
+                    Color::TRANSPARENT
+                } else {
+                    spec.hover_fill
+                })
+                .child(caption.color(if selected { accent() } else { muted() }))
+                .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
+                    on_select(s, value, tx);
+                }),
+        );
+    }
+    let container = el().key(spec.key).h(spec.height);
+    let container = match spec.width {
+        Some(width) => container.w(width),
+        None => container.w_full(),
+    };
+    container
+        .radius(spec.outer_radius)
+        .fill(spec.track_fill)
+        .child(track().child(left).child(right))
+        .child(buttons)
+}
+
+fn select_style<H: DesktopCommandHandler>(
+    s: &mut DesktopAppState<H>,
+    value: IslandStyle,
+    tx: &mut Tx,
+) {
+    if s.preferences.value.island.style == value {
+        return;
+    }
+    apply_segment_motion(s, tx);
+    commit(s, |p| p.island.style = value);
+}
+
+fn style_switcher<H: DesktopCommandHandler>(current: IslandStyle, reduced: bool) -> El {
+    segmented_switch::<H, IslandStyle>(
+        SegmentedSpec {
+            key: "island-style",
+            indicator_key: "island-style-indicator",
+            spacer_key: "island-style-space",
+            width: Some(158.),
+            height: 32.,
+            padding: 3.,
+            outer_radius: 10.,
+            inner_radius: 7.,
+            track_fill: Color::srgb(0xF0F4F2),
+            pill_fill: mint(),
+            hover_fill: accent().alpha(0.055),
+            font_size: 12.5,
+            bold: false,
+        },
+        [
+            (STYLES[0].0, STYLES[0].1, "island-style-0"),
+            (STYLES[1].0, STYLES[1].1, "island-style-1"),
+        ],
+        current,
+        reduced,
+        select_style::<H>,
+    )
+}
+
+fn preview(ui: &PreferencesUi, reduced: bool) -> El {
     thread_local! {
         static WALLPAPER:rune::Pixels = {
             let png=rune::TrayIcon::from_png(include_bytes!("../../../assets/brand/IslandPreview.png")).expect("embedded preview");
             rune::Pixels::from_rgba(png.width,png.height,png.rgba)
         };
     }
+    let slide = slide_curve(reduced);
+    let top = island_top_margin(ui.value.island.style);
     WALLPAPER.with(|pixels| {
-        col()
-            .key("island-preview")
+        el().key("island-preview")
             .w_full()
-            .h(88.)
+            .h(80.)
             .pixels(pixels)
             .clip_rounded(14.)
-            .child(el().h(20.))
             .child(
                 row()
+                    .key("island-preview-capsule")
                     .w_full()
-                    .h(46.)
+                    .h(37.)
                     .center()
+                    .absolute(0., top)
+                    .frame_motion(slide)
                     .child(preview_capsule(&ui.value.island, &ui.monitor)),
             )
     })
@@ -554,19 +696,21 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
     let p = &ui.value.island;
     let group = col()
         .w_full()
-        .child(preview(ui))
+        .child(preview(ui, reduced))
         .child(el().h(10.))
         .child(metrics::<H>(ui))
         .child(el().h(10.));
-    let mut options = card().child(setting(
-        "展开方式",
-        open_menu::<H>(
-            "island-mode",
-            name(&MODES, &p.interaction_mode),
-            150.,
-            Menu::Mode,
-        ),
-    ));
+    let mut options = card()
+        .child(setting("外观造型", style_switcher::<H>(p.style, reduced)))
+        .child(setting(
+            "展开方式",
+            open_menu::<H>(
+                "island-mode",
+                name(&MODES, &p.interaction_mode),
+                150.,
+                Menu::Mode,
+            ),
+        ));
     if ui.menu == Some(Menu::Mode) {
         options = options.child(choices::<H, _>(
             "island-mode",
@@ -703,11 +847,7 @@ fn select_tab<H: DesktopCommandHandler>(s: &mut DesktopAppState<H>, shortcuts: b
     if shortcuts == s.preferences.shortcuts {
         return;
     }
-    if s.reduce_island_motion() {
-        tx.instant();
-    } else {
-        tx.color_motion(Spring::from_response(0.12, 1.));
-    }
+    apply_segment_motion(s, tx);
     tx.blur();
     if shortcuts {
         s.preferences.open_shortcuts();
@@ -717,62 +857,30 @@ fn select_tab<H: DesktopCommandHandler>(s: &mut DesktopAppState<H>, shortcuts: b
 }
 
 fn settings_tabs<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
-    let shortcuts = s.preferences.shortcuts;
-    let reduced = s.reduce_island_motion();
-    let slide = if reduced {
-        Curve::Instant
-    } else {
-        Curve::Spring(Spring::from_response(0.26, 0.88))
-    };
-    // Both layers use the same two equal slots. Only the white pill moves.
-    let track = || row().w_full().h(40.).padding(4.).gap(4.);
-    let slot = || el().w(0.).grow(1.).h(32.).radius(9.);
-    let indicator = slot()
-        .key("settings-tab-indicator")
-        .fill(Color::WHITE)
-        .frame_motion(slide);
-    let spacer = slot().key("settings-tab-space");
-    let (left, right) = if shortcuts {
-        (spacer, indicator)
-    } else {
-        (indicator, spacer)
-    };
-    let mut buttons = track().absolute(0., 0.);
-    for (keys, name, key) in [
-        (false, "灵动岛", "island-back"),
-        (true, "全局快捷键", "island-hotkeys"),
-    ] {
-        let selected = keys == shortcuts;
-        buttons = buttons.child(
-            slot()
-                .key(key)
-                .role("button")
-                .label(if selected {
-                    format!("{name}，已选中")
-                } else {
-                    name.to_owned()
-                })
-                .hit()
-                .center()
-                .fill(Color::TRANSPARENT)
-                .hover_fill(if selected {
-                    Color::TRANSPARENT
-                } else {
-                    accent().alpha(0.045)
-                })
-                .child(title(name, 14.).color(if selected { accent() } else { muted() }))
-                .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                    select_tab(s, keys, tx);
-                }),
-        );
-    }
-    el().key("settings-tabs")
-        .w_full()
-        .h(40.)
-        .radius(12.)
-        .fill(Color::srgb(0xE3EBE7))
-        .child(track().child(left).child(right))
-        .child(buttons)
+    segmented_switch::<H, bool>(
+        SegmentedSpec {
+            key: "settings-tabs",
+            indicator_key: "settings-tab-indicator",
+            spacer_key: "settings-tab-space",
+            width: None,
+            height: 40.,
+            padding: 4.,
+            outer_radius: 12.,
+            inner_radius: 9.,
+            track_fill: Color::srgb(0xE3EBE7),
+            pill_fill: Color::WHITE,
+            hover_fill: accent().alpha(0.045),
+            font_size: 14.,
+            bold: true,
+        },
+        [
+            (false, "灵动岛", "island-back"),
+            (true, "全局快捷键", "island-hotkeys"),
+        ],
+        s.preferences.shortcuts,
+        s.reduce_island_motion(),
+        select_tab::<H>,
+    )
 }
 
 pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {

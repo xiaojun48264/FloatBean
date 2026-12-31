@@ -61,9 +61,10 @@ fn view(state: &IslandOverlayState, cx: &mut Cx<IslandOverlayState>) -> El {
     } else {
         230.
     };
+    let top = fb_ui::island_top_margin(state.prefs.style);
     el().size(550., 340.)
         .fill(Color::srgb(0x56747a))
-        .child(island_overlay_view(state, cx).absolute((550. - width) / 2., 13.))
+        .child(island_overlay_view(state, cx).absolute((550. - width) / 2., top))
 }
 
 fn main() {
@@ -75,6 +76,13 @@ fn main() {
         scenes: &[
             ("compact", |_| {}),
             ("overview", |s| s.expanded = true),
+            ("pill-compact", |s| {
+                s.prefs.style = fb_core::IslandStyle::FloatingPill;
+            }),
+            ("pill-overview", |s| {
+                s.prefs.style = fb_core::IslandStyle::FloatingPill;
+                s.expanded = true;
+            }),
             // Visual fixture matching the design with both action buttons.
             ("reference", |s| {
                 s.expanded = true;
