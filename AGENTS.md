@@ -25,4 +25,17 @@
 
 ## Domain Docs
 
-- Single domain context: consult `docs/FloatBean.md` (product & acceptance spec) and `docs/architecture/FloatBean-Architecture.md` (architecture spec), plus `GLOSSARY.md` / `docs/adr/` if present.
+- Use the [product and acceptance spec](docs/FloatBean.md) and the [architecture spec](docs/architecture/FloatBean-Architecture.md) as the shared domain context. Consult `GLOSSARY.md` if present.
+
+### Architecture decision records
+
+Read the relevant decisions before changing these areas. Each record links to the implementation and regression tests.
+
+| Area | Decisions |
+| --- | --- |
+| Rune and the island | [0001 · Rendering and motion](docs/adr/0001-rune-motion.md) · [0002 · Edge dragging and per-monitor DPI](docs/adr/0002-island-docking.md) |
+| Screenshots | [0003 · Fullscreen editor and first stroke](docs/adr/0003-editor-surface.md) · [0004 · Windows capture, static desktops and HDR](docs/adr/0004-windows-capture.md) |
+| Settings | [0005 · Per-user startup and preference rollback](docs/adr/0005-desktop-preferences.md) |
+| Privacy | [0006 · Redaction, export and buffer ownership](docs/adr/0006-redaction.md) |
+| Updates | [0007 · Release downloads and installer verification](docs/adr/0007-update-download.md) · [0008 · Inno Setup and UAC handoff](docs/adr/0008-installer-handshake.md) |
+| Verification | [0009 · CI, review and release evidence](docs/adr/0009-verification.md) · [Windows retest checklist](docs/adr/windows-retests.md) |
