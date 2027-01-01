@@ -342,6 +342,9 @@ pub struct CaptureRuntime {
     pub(crate) original: Option<(Revision, String)>,
     pub(crate) original_target: SelectionLanguage,
     pub(crate) attach_language: bool,
+    pub(crate) annotation_style: fb_core::AnnotationStyle,
+    pub(crate) redaction_mode: fb_core::RedactionMode,
+    pub(crate) redactions_committed: bool,
 }
 
 /// OCR is a runtime port.  Production Windows builds can inject a local engine while tests use
@@ -414,6 +417,9 @@ impl Default for CaptureRuntime {
             original: None,
             original_target: SelectionLanguage::Chinese,
             attach_language: false,
+            annotation_style: fb_core::AnnotationStyle::default(),
+            redaction_mode: fb_core::RedactionMode::default(),
+            redactions_committed: false,
         }
     }
 }
@@ -451,12 +457,11 @@ impl CaptureRuntime {
     #[cfg(windows)]
     pub fn with_windows_capture() -> Result<Self, fb_win::CaptureInitError> {
         let native = fb_win::WindowsCapture::new()?;
-        Ok(Self {
-            topology: native.topology(1),
-            frames: RuntimeCaptureFrames::Windows(native),
-            backend_status: CaptureBackendStatus::WindowsDxgi,
-            ..Self::default()
-        })
+        let mut runtime = Self::default();
+        runtime.topology = native.topology(1);
+        runtime.frames = RuntimeCaptureFrames::Windows(native);
+        runtime.backend_status = CaptureBackendStatus::WindowsDxgi;
+        Ok(runtime)
     }
 
     /// Build a single-output adapter runtime without replacing an active editor.
@@ -465,12 +470,11 @@ impl CaptureRuntime {
         frames: impl FrameSource + Send + 'static,
         output: DisplayOutput,
     ) -> Self {
-        Self {
-            topology: DisplayTopology::new(1, vec![output]),
-            frames: RuntimeCaptureFrames::Injected(InjectedFrames(Box::new(frames))),
-            backend_status: CaptureBackendStatus::Injected,
-            ..Self::default().with_overlay_controller(overlays)
-        }
+        let mut runtime = Self::default().with_overlay_controller(overlays);
+        runtime.topology = DisplayTopology::new(1, vec![output]);
+        runtime.frames = RuntimeCaptureFrames::Injected(InjectedFrames(Box::new(frames)));
+        runtime.backend_status = CaptureBackendStatus::Injected;
+        runtime
     }
 
     pub fn last_receipt(&self) -> Option<&RuntimeCaptureReceipt> {
@@ -521,31 +525,54 @@ impl CaptureRuntime {
         self.complete_editor();
     }
 
+    pub(crate) fn purge_language_caches(&mut self) {
+        if let Some((_, mut text)) = self.original.take() {
+            fb_image::zeroize_string(&mut text);
+        }
+        for block in &mut self.overlay_blocks {
+            fb_image::zeroize_string(&mut block.source);
+            if let Some(mut translated) = block.translation.take() {
+                fb_image::zeroize_string(&mut translated);
+            }
+        }
+        self.overlay_blocks.clear();
+        self.pending_block_translations.clear();
+        self.active_block_index = None;
+        self.attach_language = false;
+    }
+
+    fn zeroize_all_buffers(&mut self) {
+        self.purge_language_caches();
+        if let Some(mut frame) = self.frozen_frame.take() {
+            frame.zeroize();
+        }
+        if let Some(mut editor) = self.last_editor.take() {
+            editor.cancel(fb_image::InvalidationReason::UserCancelled);
+        }
+        if let Some(mut composite) = self.last_composite.take() {
+            composite.zeroize();
+        }
+        fb_image::zeroize_string(&mut self.text_input);
+    }
+
     pub fn complete_editor(&mut self) {
         self.restore_capture_surfaces();
         self.active_capture = None;
         self.last_receipt = None;
-        self.original = None;
-        self.attach_language = false;
         self.last_snapshot = None;
         self.last_target = None;
-        self.frozen_frame = None;
         self.capture_intent = fb_ui::CaptureIntent::Screenshot;
         self.display_id = None;
         self.display_extent = (0, 0);
         self.display_scale_percent = 100;
         self.crop_origin = (0, 0);
-        self.overlay_blocks.clear();
         self.show_translation_overlay = true;
-        self.pending_block_translations.clear();
-        self.active_block_index = None;
         self.translate_after_selection = None;
-        self.last_editor = None;
-        self.last_composite = None;
         self.saved_revision = None;
         self.submit = None;
         self.stale_translation_revision = None;
-        self.text_input.clear();
+        self.redactions_committed = false;
+        self.zeroize_all_buffers();
     }
 
     pub(crate) fn restore_capture_surfaces(&mut self) {
@@ -560,32 +587,39 @@ impl CaptureRuntime {
         &mut self,
         revision: Revision,
     ) -> Result<(), fb_image::EditError> {
-        let editor = self
-            .last_editor
-            .as_ref()
-            .ok_or(fb_image::EditError::Cancelled)?;
-        if editor.revision() != revision {
-            return Err(fb_image::EditError::StaleRevision {
-                expected: editor.revision(),
-                actual: revision,
-            });
-        }
-        let crop = editor
-            .masked_crop()
-            .map_err(|_| fb_image::EditError::Cancelled)?;
-        let mut request = CompositeRequest::new(crop, revision)
-            .map_err(|_| fb_image::EditError::Cancelled)?
-            .with_annotation_scale(self.display_scale_percent);
+        let (crop, language_revision, mut language_text) = {
+            let editor = self
+                .last_editor
+                .as_ref()
+                .ok_or(fb_image::EditError::Cancelled)?;
+            if editor.revision() != revision {
+                return Err(fb_image::EditError::StaleRevision {
+                    expected: editor.revision(),
+                    actual: revision,
+                });
+            }
+            let crop = editor
+                .masked_crop()
+                .map_err(|_| fb_image::EditError::Cancelled)?;
+            let language_revision = editor.language_revision();
+            let language_text = editor.language_result().map(|r| r.text().to_owned());
+            (crop, language_revision, language_text)
+        };
+        let mut request = match CompositeRequest::new(crop, revision) {
+            Ok(req) => req.with_annotation_scale(self.display_scale_percent),
+            Err(_) => {
+                if let Some(mut owned) = language_text.take() {
+                    fb_image::zeroize_string(&mut owned);
+                }
+                return Err(fb_image::EditError::Cancelled);
+            }
+        };
         if self
             .original
             .as_ref()
-            .is_some_and(|(r, _)| *r != editor.language_revision())
+            .is_some_and(|(r, _)| *r != language_revision)
         {
-            self.original = None;
-            self.attach_language = false;
-            self.overlay_blocks.clear();
-            self.pending_block_translations.clear();
-            self.active_block_index = None;
+            self.purge_language_caches();
         }
         if self.show_translation_overlay
             && self.overlay_blocks.iter().any(|b| b.translation.is_some())
@@ -593,17 +627,21 @@ impl CaptureRuntime {
             request = request.with_overlay_blocks(self.overlay_blocks.clone());
         }
         if self.attach_language {
-            let text = editor
-                .language_result()
-                .map(|r| r.text())
+            let text = language_text
+                .as_deref()
                 .or_else(|| self.original.as_ref().map(|(_, s)| s.as_str()));
             if let Some(text) = text {
-                request = request
-                    .with_translation(text)
-                    .map_err(|_| fb_image::EditError::Cancelled)?;
+                let attached = request.with_translation(text);
+                if let Some(mut owned) = language_text.take() {
+                    fb_image::zeroize_string(&mut owned);
+                }
+                request = attached.map_err(|_| fb_image::EditError::Cancelled)?;
             } else {
                 self.attach_language = false;
             }
+        }
+        if let Some(mut owned) = language_text.take() {
+            fb_image::zeroize_string(&mut owned);
         }
         let composite = request
             .render()
@@ -612,11 +650,10 @@ impl CaptureRuntime {
         Ok(())
     }
 
-    pub fn add_occlusion(
+    fn apply_occlusion_edit(
         &mut self,
         revision: Revision,
-        rect: RectPx,
-        color: fb_image::MaskColor,
+        apply: impl FnOnce(&mut EditorSession) -> Result<(), fb_image::EditError>,
     ) -> Result<(), fb_image::EditError> {
         let editor = self
             .last_editor
@@ -628,11 +665,30 @@ impl CaptureRuntime {
                 actual: revision,
             });
         }
-        editor.add_occlusion(rect, color)?;
+        apply(editor)?;
         let next_revision = editor.revision();
+        self.purge_language_caches();
         self.rebuild_composite(next_revision)?;
         self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
         Ok(())
+    }
+
+    pub fn add_occlusion(
+        &mut self,
+        revision: Revision,
+        rect: RectPx,
+        color: fb_image::MaskColor,
+    ) -> Result<(), fb_image::EditError> {
+        self.apply_occlusion_edit(revision, |editor| editor.add_occlusion(rect, color))
+    }
+
+    pub fn add_redaction(
+        &mut self,
+        revision: Revision,
+        rect: RectPx,
+        mode: fb_core::RedactionMode,
+    ) -> Result<(), fb_image::EditError> {
+        self.apply_occlusion_edit(revision, |editor| editor.add_redaction(rect, mode))
     }
 
     pub(crate) fn current_revision(&self) -> Option<Revision> {
@@ -673,15 +729,14 @@ impl CaptureRuntime {
             {
                 return Err(fb_image::EditError::OutOfBounds);
             }
-            let frame = self.frozen_frame.take().unwrap();
+            let mut frame = self.frozen_frame.take().unwrap();
+            let rgba8 = std::mem::take(&mut frame.rgba8);
             self.crop_origin = (rect.x, rect.y);
-            self.overlay_blocks.clear();
-            self.pending_block_translations.clear();
-            self.active_block_index = None;
+            self.purge_language_caches();
             self.show_translation_overlay = true;
             self.last_editor = Some(EditorSession::new(
                 PixelExtent::new(frame.width, frame.height),
-                frame.rgba8,
+                rgba8,
                 rect,
                 revision.next(),
             )?);
@@ -701,14 +756,12 @@ impl CaptureRuntime {
             });
         }
         editor.select_crop(rect)?;
+        let next_revision = editor.revision();
         self.crop_origin = (
             self.crop_origin.0.saturating_add(rect.x),
             self.crop_origin.1.saturating_add(rect.y),
         );
-        self.overlay_blocks.clear();
-        self.pending_block_translations.clear();
-        self.active_block_index = None;
-        let next_revision = editor.revision();
+        self.purge_language_caches();
         self.rebuild_composite(next_revision)?;
         self.submit = Some(fb_image::SubmissionProtocol::new(next_revision));
         Ok(())
@@ -796,7 +849,24 @@ impl CaptureRuntime {
             .get_or_insert_with(|| fb_image::SubmissionProtocol::new(revision));
         protocol.set_current_revision(revision);
         let token = protocol.begin(&crop)?;
-        protocol.encode(&crop, token)
+        let png = protocol.encode(&crop, token)?;
+        self.finalize_exported_redactions(revision);
+        Ok(png)
+    }
+
+    fn finalize_exported_redactions(&mut self, revision: Revision) {
+        let committed = self
+            .last_editor
+            .as_mut()
+            .is_some_and(EditorSession::commit_redactions_destructively);
+        if let Some(mut frame) = self.frozen_frame.take() {
+            frame.zeroize();
+        }
+        if committed {
+            self.redactions_committed = true;
+            self.purge_language_caches();
+            let _ = self.rebuild_composite(revision);
+        }
     }
 
     pub fn export_file(
@@ -820,6 +890,9 @@ impl CaptureRuntime {
         protocol.set_current_revision(revision);
         let saved = save_selected(protocol, &crop, requested.as_ref(), allow_replace)?;
         self.saved_revision = Some(revision);
+        // Once exported, destructively bake redactions into the backing pixels and wipe
+        // undo history / frozen buffers / stale language caches so erased content cannot be recovered.
+        self.finalize_exported_redactions(revision);
         Ok(saved)
     }
 
@@ -839,6 +912,9 @@ impl CaptureRuntime {
                 authorization: protocol.clone(),
             };
             protocol.copy_to_clipboard(&crop, &mut sink)?;
+            if let Some(editor) = self.last_editor.as_mut() {
+                editor.commit_redactions_destructively();
+            }
             self.complete_editor();
             Ok(())
         }
@@ -864,6 +940,9 @@ impl CaptureRuntime {
         let id = bridge
             .present_sticker(Arc::new(StickerCopy(crop)), valid)
             .ok_or(fb_image::SubmitError::Cancelled)?;
+        if let Some(editor) = self.last_editor.as_mut() {
+            editor.commit_redactions_destructively();
+        }
         self.complete_editor();
         Ok(id)
     }
@@ -966,7 +1045,7 @@ impl CaptureRuntime {
         let hidden = secure.hidden().to_vec();
         let target = secure.target();
         let snapshot = secure.snapshot().clone();
-        let frame = secure.into_frame();
+        let mut frame = secure.into_frame();
         let extent = PixelExtent::new(frame.width, frame.height);
         let receipt = RuntimeCaptureReceipt {
             capture_id,
@@ -983,6 +1062,7 @@ impl CaptureRuntime {
             self.display_scale_percent = 100;
         }
         self.crop_origin = (0, 0);
+        self.redactions_committed = false;
         if require_selection || self.backend_status != CaptureBackendStatus::OfflineMemory {
             self.frozen_frame = Some(frame);
             self.active_capture = Some(capture_id);
@@ -994,8 +1074,9 @@ impl CaptureRuntime {
         }
         // Offline adapter callers may supply an already-selected fixture.
         let crop_rect = RectPx::new(0, 0, frame.width, frame.height);
+        let rgba8 = std::mem::take(&mut frame.rgba8);
         let prepared = (|| {
-            let editor = EditorSession::new(extent, frame.rgba8, crop_rect, revision)
+            let editor = EditorSession::new(extent, rgba8, crop_rect, revision)
                 .map_err(|_| CaptureError::CaptureUnavailable)?;
             let crop = editor
                 .masked_crop()
@@ -1030,5 +1111,11 @@ impl CaptureRuntime {
         self.submit = Some(fb_image::SubmissionProtocol::new(revision));
         self.stale_translation_revision = None;
         Ok(receipt)
+    }
+}
+
+impl Drop for CaptureRuntime {
+    fn drop(&mut self) {
+        self.zeroize_all_buffers();
     }
 }

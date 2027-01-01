@@ -726,3 +726,41 @@ fn non_hotkey_notice_does_not_show_shortcut_conflict_button() {
     assert!(rt.find("island-notice").is_some());
     assert!(rt.find("island-conflict").is_none());
 }
+
+#[test]
+fn edge_selector_switches_between_top_left_right_and_updates_preview_layout() {
+    let mut rt = runtime(1000.);
+    let press = |rt: &mut rune::Runtime<App>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!((0.0..480.).contains(&x) && (0.0..1000.).contains(&y));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    };
+    rt.update(|s, _| s.preferences.value.island.edge_offset_per_mille = Some(250));
+    rt.frame(0.016);
+
+    // Default Top preview has CPU left of GPU.
+    assert!(rt.find("island-cpu").unwrap().0 < rt.find("island-gpu").unwrap().0);
+
+    // Switch to Left edge: offset resets and preview switches to vertical stack (CPU above GPU).
+    press(&mut rt, "island-edge");
+    press(&mut rt, "island-edge-1");
+    assert_eq!(rt.state.preferences.value.island.edge, IslandEdge::Left);
+    assert_eq!(
+        rt.state.preferences.value.island.edge_offset_per_mille,
+        None
+    );
+    assert!(rt.find("island-cpu").unwrap().1 < rt.find("island-gpu").unwrap().1);
+
+    // Switch to Right edge: preview stays vertical and aligns to the right side of the preview box.
+    press(&mut rt, "island-edge");
+    press(&mut rt, "island-edge-2");
+    assert_eq!(rt.state.preferences.value.island.edge, IslandEdge::Right);
+    let preview_box = rt.presented("island-preview").unwrap().0;
+    let cpu_x = rt.find("island-cpu").unwrap().0;
+    assert!(
+        cpu_x > preview_box[0] + preview_box[2] * 0.5,
+        "right-edge preview must align to right side: cpu_x={cpu_x}, preview={preview_box:?}"
+    );
+}

@@ -373,14 +373,44 @@ fn dashed_box_outline(key: String, w: f32, h: f32) -> El {
     canvas(outline).key(key).absolute(0.0, 0.0).size(bw, bh)
 }
 
-fn annotation_display_metrics(scale_percent: u32) -> (f32, f32, f32, f32, f32) {
-    let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-    let rect_border_px = (2.5 * dpi).round().max(2.0);
-    let stroke_px = (3.0 * dpi).round().max(3.0);
-    let head_min_px = 15.0 * dpi;
-    let head_max_px = 36.0 * dpi;
-    let font_px = (20.0 * dpi).round().clamp(16.0, 72.0);
-    (rect_border_px, stroke_px, head_min_px, head_max_px, font_px)
+fn preview_exterior_rgb(state: &EditorSnapshot, rect: RectPx) -> [u8; 3] {
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let (src_w, src_h) = state.extent();
+    let inset_px = (state.preview_extent().0.saturating_sub(src_w) / 2) as i32;
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x.saturating_add(rect.width as i32);
+    let y1 = rect.y.saturating_add(rect.height as i32);
+    let mut push = |sx: i32, sy: i32| {
+        if sx < 0 || sy < 0 || sx as u32 >= src_w || sy as u32 >= src_h {
+            return;
+        }
+        if let Some([r, g, b]) = state.sample_rgb(sx.saturating_add(inset_px), sy) {
+            rs.push(r);
+            gs.push(g);
+            bs.push(b);
+        }
+    };
+    for ring in 1..=2 {
+        for sx in (x0 - ring)..=(x1 - 1 + ring) {
+            push(sx, y0 - ring);
+            push(sx, y1 - 1 + ring);
+        }
+        for sy in y0..y1 {
+            push(x0 - ring, sy);
+            push(x1 - 1 + ring, sy);
+        }
+    }
+    if rs.is_empty() {
+        return [18, 20, 24];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
 }
 
 fn tapered_arrow_polygon(
@@ -439,12 +469,11 @@ fn render_live_annotation(
     grid_h: f32,
     key: String,
 ) -> El {
-    let (rect_border_px, stroke_px, head_min_px, head_max_px, font_px) =
-        annotation_display_metrics(display_scale_percent);
     let dpi = (display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-    let red = Color::srgb(0xFF4741);
+    let color_of = |c: fb_core::AnnotationColor| Color::srgba_u8(c.red, c.green, c.blue, 255);
     match mark {
-        LiveAnnotation::Rectangle(r) => {
+        LiveAnnotation::Rectangle { rect: r, style } => {
+            let m = style.thickness.metrics(display_scale_percent);
             let x = inset_x + r.x as f32 * scale;
             let y = r.y as f32 * scale;
             let w = (r.width as f32 * scale).max(2.0);
@@ -452,24 +481,62 @@ fn render_live_annotation(
             el().key(key)
                 .absolute(x, y)
                 .size(w, h)
-                .border((rect_border_px * scale).max(1.5), red)
+                .border((m.rect_border_px * scale).max(1.5), color_of(style.color))
         }
-        LiveAnnotation::Occlusion(r) => {
+        LiveAnnotation::Occlusion {
+            rect: r,
+            mode,
+            preview_rgb,
+        } => {
             let x = inset_x + r.x as f32 * scale;
             let y = r.y as f32 * scale;
             let w = (r.width as f32 * scale).max(2.0);
             let h = (r.height as f32 * scale).max(2.0);
-            el().key(key).absolute(x, y).size(w, h).fill(Color::BLACK)
+            match mode {
+                fb_core::RedactionMode::BackgroundFill => {
+                    let [cr, cg, cb] = *preview_rgb;
+                    el().key(key)
+                        .absolute(x, y)
+                        .size(w, h)
+                        .fill(Color::srgba_u8(cr, cg, cb, 255))
+                        .border(1.0, Color::WHITE.alpha(0.28))
+                }
+                fb_core::RedactionMode::RandomNoise => {
+                    // Render an opaque deterministic noise preview pattern while dragging.
+                    let cols = ((w / 6.0).ceil() as usize).clamp(1, 32);
+                    let rows = ((h / 6.0).ceil() as usize).clamp(1, 32);
+                    let mut buf = vec![0u8; cols * rows * 4];
+                    for ry in 0..rows {
+                        for rx in 0..cols {
+                            let mut z = (rx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (ry as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                                ^ 0xA076_1D64_78BD_642F;
+                            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                            z ^= z >> 27;
+                            let shade = 40u8.wrapping_add(((z & 0xFF) as u16 * 170 / 255) as u8);
+                            let idx = (ry * cols + rx) * 4;
+                            buf[idx..idx + 4].copy_from_slice(&[shade, shade, shade, 255]);
+                        }
+                    }
+                    let pixels = rune::Pixels::from_rgba(cols as u32, rows as u32, buf);
+                    el().key(key)
+                        .absolute(x, y)
+                        .size(w, h)
+                        .pixels(&pixels)
+                        .border(1.0, Color::WHITE.alpha(0.24))
+                }
+            }
         }
-        LiveAnnotation::Arrow { start, end } => {
+        LiveAnnotation::Arrow { start, end, style } => {
+            let m = style.thickness.metrics(display_scale_percent);
             let Some(poly) = tapered_arrow_polygon(
                 start.0 as f32,
                 start.1 as f32,
                 end.0 as f32,
                 end.1 as f32,
-                dpi,
-                head_min_px,
-                head_max_px,
+                dpi * m.arrow_scale,
+                m.head_min_px,
+                m.head_max_px,
             ) else {
                 return el();
             };
@@ -477,23 +544,25 @@ fn render_live_annotation(
                 .into_iter()
                 .map(|[px, py]| [inset_x + px * scale, py * scale])
                 .collect();
-            let shape = Shape::new().fill(pts, red);
+            let shape = Shape::new().fill(pts, color_of(style.color));
             canvas(shape.view_box(grid_w.max(1.0), grid_h.max(1.0)))
                 .key(key)
                 .absolute(0.0, 0.0)
                 .size(grid_w, grid_h)
         }
-        LiveAnnotation::Brush(points) => {
+        LiveAnnotation::Brush { points, style } => {
             if points.is_empty() {
                 return el();
             }
-            let stroke_vp = (stroke_px * scale).max(1.5);
+            let m = style.thickness.metrics(display_scale_percent);
+            let stroke_vp = (m.stroke_px * scale).max(1.5);
+            let ink = color_of(style.color);
             let shape = if points.len() == 1 {
                 let p = [
                     inset_x + points[0].0 as f32 * scale,
                     points[0].1 as f32 * scale,
                 ];
-                Shape::new().line(p, [p[0] + 0.1, p[1]], stroke_vp, LineCap::Round, red)
+                Shape::new().line(p, [p[0] + 0.1, p[1]], stroke_vp, LineCap::Round, ink)
             } else {
                 let mut path = Path::new().move_to([
                     inset_x + points[0].0 as f32 * scale,
@@ -502,19 +571,24 @@ fn render_live_annotation(
                 for pt in &points[1..] {
                     path = path.line_to([inset_x + pt.0 as f32 * scale, pt.1 as f32 * scale]);
                 }
-                Shape::new().stroke_path(&path, stroke_vp, LineCap::Round, red)
+                Shape::new().stroke_path(&path, stroke_vp, LineCap::Round, ink)
             };
             canvas(shape.view_box(grid_w.max(1.0), grid_h.max(1.0)))
                 .key(key)
                 .absolute(0.0, 0.0)
                 .size(grid_w, grid_h)
         }
-        LiveAnnotation::Text { rect, text: value } => {
+        LiveAnnotation::Text {
+            rect,
+            text: value,
+            style,
+        } => {
+            let m = style.thickness.metrics(display_scale_percent);
             let x = inset_x + rect.x as f32 * scale;
             let y = rect.y as f32 * scale;
             let w = (rect.width as f32 * scale).max(24.0);
             let h = (rect.height as f32 * scale).max(20.0);
-            let font_vp = (font_px * scale).clamp(11.0, 56.0);
+            let font_vp = (m.font_px * scale).clamp(11.0, 72.0);
             el().key(key)
                 .absolute(x, y)
                 .size(w, h)
@@ -522,7 +596,7 @@ fn render_live_annotation(
                 .child(
                     text(value)
                         .font(TextStyle::new(font_vp, 500.))
-                        .color(red)
+                        .color(color_of(style.color))
                         .wrap()
                         .w_full(),
                 )
@@ -552,7 +626,7 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
             RectPx::new(lx, ly, lw, lh)
         };
         let next = match draft {
-            LiveAnnotation::Rectangle(r) => {
+            LiveAnnotation::Rectangle { rect: r, .. } => {
                 let lr = to_local_rect(r);
                 if lr.width == 0 || lr.height == 0 {
                     return;
@@ -562,7 +636,7 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
                     rect: lr,
                 }
             }
-            LiveAnnotation::Occlusion(r) => {
+            LiveAnnotation::Occlusion { rect: r, .. } => {
                 let lr = to_local_rect(r);
                 if lr.width == 0 || lr.height == 0 {
                     return;
@@ -572,18 +646,18 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
                     rect: lr,
                 }
             }
-            LiveAnnotation::Arrow { start, end } => PostSelectAction::ApplyDirectedArrow {
+            LiveAnnotation::Arrow { start, end, .. } => PostSelectAction::ApplyDirectedArrow {
                 start: to_local_pt(start),
                 end: to_local_pt(end),
             },
-            LiveAnnotation::Brush(points) => {
+            LiveAnnotation::Brush { points, .. } => {
                 let local_pts: Vec<_> = points.into_iter().map(to_local_pt).collect();
                 if local_pts.is_empty() {
                     return;
                 }
                 PostSelectAction::ApplyBrushStroke { points: local_pts }
             }
-            LiveAnnotation::Text { rect, text } => PostSelectAction::AddText {
+            LiveAnnotation::Text { rect, text, .. } => PostSelectAction::AddText {
                 rect: to_local_rect(rect),
                 text,
             },
@@ -593,7 +667,7 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
     }
 
     match draft {
-        LiveAnnotation::Rectangle(rect) => {
+        LiveAnnotation::Rectangle { rect, .. } => {
             if rect.width > 0 && rect.height > 0 {
                 s.queue(EditorCommand::ApplyAnnotation {
                     tool: EditorTool::Rectangle,
@@ -601,7 +675,7 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
                 });
             }
         }
-        LiveAnnotation::Occlusion(rect) => {
+        LiveAnnotation::Occlusion { rect, .. } => {
             if rect.width > 0 && rect.height > 0 {
                 s.queue(EditorCommand::ApplyAnnotation {
                     tool: EditorTool::Occlusion,
@@ -609,15 +683,15 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
                 });
             }
         }
-        LiveAnnotation::Arrow { start, end } => {
+        LiveAnnotation::Arrow { start, end, .. } => {
             s.queue(EditorCommand::ApplyDirectedArrow { start, end });
         }
-        LiveAnnotation::Brush(points) => {
+        LiveAnnotation::Brush { points, .. } => {
             if !points.is_empty() {
                 s.queue(EditorCommand::ApplyBrushStroke { points });
             }
         }
-        LiveAnnotation::Text { rect, text } => {
+        LiveAnnotation::Text { rect, text, .. } => {
             s.queue(EditorCommand::AddText { rect, text });
         }
     }
@@ -825,15 +899,36 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             }
                             s.drawing_annotation = true;
                             let p = clamp_point(start_pt, r);
+                            let style = s.annotation_style();
+                            let mode = s.redaction_mode();
+                            let initial_rect = RectPx::new(p.0, p.1, 1, 1);
                             s.live_draft = Some(match s.tool() {
-                                EditorTool::Rectangle => {
-                                    LiveAnnotation::Rectangle(RectPx::new(p.0, p.1, 1, 1))
-                                }
+                                EditorTool::Rectangle => LiveAnnotation::Rectangle {
+                                    rect: initial_rect,
+                                    style,
+                                },
                                 EditorTool::Occlusion => {
-                                    LiveAnnotation::Occlusion(RectPx::new(p.0, p.1, 1, 1))
+                                    let preview_rgb =
+                                        if mode == fb_core::RedactionMode::BackgroundFill {
+                                            preview_exterior_rgb(s, initial_rect)
+                                        } else {
+                                            [18, 20, 24]
+                                        };
+                                    LiveAnnotation::Occlusion {
+                                        rect: initial_rect,
+                                        mode,
+                                        preview_rgb,
+                                    }
                                 }
-                                EditorTool::Arrow => LiveAnnotation::Arrow { start: p, end: p },
-                                EditorTool::Brush => LiveAnnotation::Brush(vec![p]),
+                                EditorTool::Arrow => LiveAnnotation::Arrow {
+                                    start: p,
+                                    end: p,
+                                    style,
+                                },
+                                EditorTool::Brush => LiveAnnotation::Brush {
+                                    points: vec![p],
+                                    style,
+                                },
                                 EditorTool::Select | EditorTool::Text => unreachable!(),
                             });
                             return;
@@ -854,9 +949,17 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     if let Some(mark) = s
                         .preview_annotations
                         .iter()
+                        .copied()
                         .find(|m| Some(m.id) == s.selected_mark)
                     {
                         s.selection = mark.rect;
+                        s.pending_style_edit = None;
+                        if s.annotation_style() != mark.style() {
+                            s.set_annotation_style(mark.style());
+                            s.queue(EditorCommand::SetAnnotationStyle(mark.style()));
+                        }
+                    } else {
+                        s.pending_style_edit = None;
                     }
                     return;
                 }
@@ -872,18 +975,35 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     return;
                 }
                 s.drawing_annotation = true;
+                let style = s.annotation_style();
+                let mode = s.redaction_mode();
+                let initial_rect = RectPx::new(start_pt.0, start_pt.1, 1, 1);
                 s.live_draft = Some(match s.tool() {
-                    EditorTool::Rectangle => {
-                        LiveAnnotation::Rectangle(RectPx::new(start_pt.0, start_pt.1, 1, 1))
-                    }
+                    EditorTool::Rectangle => LiveAnnotation::Rectangle {
+                        rect: initial_rect,
+                        style,
+                    },
                     EditorTool::Occlusion => {
-                        LiveAnnotation::Occlusion(RectPx::new(start_pt.0, start_pt.1, 1, 1))
+                        let preview_rgb = if mode == fb_core::RedactionMode::BackgroundFill {
+                            preview_exterior_rgb(s, initial_rect)
+                        } else {
+                            [18, 20, 24]
+                        };
+                        LiveAnnotation::Occlusion {
+                            rect: initial_rect,
+                            mode,
+                            preview_rgb,
+                        }
                     }
                     EditorTool::Arrow => LiveAnnotation::Arrow {
                         start: start_pt,
                         end: start_pt,
+                        style,
                     },
-                    EditorTool::Brush => LiveAnnotation::Brush(vec![start_pt]),
+                    EditorTool::Brush => LiveAnnotation::Brush {
+                        points: vec![start_pt],
+                        style,
+                    },
                     EditorTool::Select | EditorTool::Text => unreachable!(),
                 });
                 return;
@@ -918,18 +1038,37 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     u32::try_from(right.saturating_sub(left)).unwrap_or(0),
                     u32::try_from(bottom.saturating_sub(top)).unwrap_or(0),
                 );
+                let next_rect = if clamped_rect.width > 0 && clamped_rect.height > 0 {
+                    clamped_rect
+                } else {
+                    rect_from_points(clamp_point(start_pt, bounds), clamped_cur)
+                };
+                let next_occlusion_rgb = matches!(
+                    s.live_draft.as_ref(),
+                    Some(LiveAnnotation::Occlusion {
+                        mode: fb_core::RedactionMode::BackgroundFill,
+                        ..
+                    })
+                )
+                .then(|| preview_exterior_rgb(s, next_rect));
                 match s.live_draft.as_mut() {
-                    Some(LiveAnnotation::Rectangle(r)) | Some(LiveAnnotation::Occlusion(r)) => {
-                        *r = if clamped_rect.width > 0 && clamped_rect.height > 0 {
-                            clamped_rect
-                        } else {
-                            rect_from_points(clamp_point(start_pt, bounds), clamped_cur)
-                        };
+                    Some(LiveAnnotation::Rectangle { rect: r, .. }) => {
+                        *r = next_rect;
+                    }
+                    Some(LiveAnnotation::Occlusion {
+                        rect: r,
+                        preview_rgb,
+                        ..
+                    }) => {
+                        *r = next_rect;
+                        if let Some(rgb) = next_occlusion_rgb {
+                            *preview_rgb = rgb;
+                        }
                     }
                     Some(LiveAnnotation::Arrow { end, .. }) => {
                         *end = clamped_cur;
                     }
-                    Some(LiveAnnotation::Brush(points))
+                    Some(LiveAnnotation::Brush { points, .. })
                         if points.last().is_none_or(|last| {
                             (last.0 - clamped_cur.0).abs() + (last.1 - clamped_cur.1).abs() >= 2
                         }) && points.len() < 1024 =>
@@ -942,11 +1081,12 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     s.drawing_annotation = false;
                     if let Some(draft) = s.live_draft.take() {
                         let meaningful = match &draft {
-                            LiveAnnotation::Rectangle(r) | LiveAnnotation::Occlusion(r) => {
+                            LiveAnnotation::Rectangle { rect: r, .. }
+                            | LiveAnnotation::Occlusion { rect: r, .. } => {
                                 r.width > 0 && r.height > 0
                             }
-                            LiveAnnotation::Arrow { start, end } => start != end,
-                            LiveAnnotation::Brush(pts) => !pts.is_empty(),
+                            LiveAnnotation::Arrow { start, end, .. } => start != end,
+                            LiveAnnotation::Brush { points: pts, .. } => !pts.is_empty(),
                             LiveAnnotation::Text { text, .. } => !text.trim().is_empty(),
                         };
                         if meaningful {
@@ -1187,9 +1327,12 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
 
     // Inline on-canvas transparent dashed text editor with 4 circular corner resize handles.
     if let Some(rect) = state.draft_rect {
-        let (_, _, _, _, font_px) = annotation_display_metrics(state.display_scale_percent);
+        let style = state.annotation_style();
+        let m = style.thickness.metrics(state.display_scale_percent);
         let dpi = (state.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-        let font_vp = (font_px * scale).clamp(11.0, 56.0);
+        let font_vp = (m.font_px * scale).clamp(11.0, 72.0);
+        let draft_color =
+            Color::srgba_u8(style.color.red, style.color.green, style.color.blue, 255);
         let box_w = (rect.width as f32 * scale).clamp(24.0, (layout.grid_w - 8.0).max(24.0));
         let box_h = (rect.height as f32 * scale).clamp(20.0, (layout.grid_h - 8.0).max(20.0));
         let bx = (inset_x + rect.x as f32 * scale).clamp(0.0, (layout.grid_w - box_w).max(0.0));
@@ -1221,7 +1364,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                         .w_full()
                         .h_full()
                         .padding(pad_vp)
-                        .color(Color::srgb(0xFF4741))
+                        .color(draft_color)
                         .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
                         .on_submit(|s: &mut EditorSnapshot, tx: &mut Tx| {
                             tx.instant();

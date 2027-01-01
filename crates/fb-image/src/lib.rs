@@ -1,6 +1,7 @@
 //! Pixel, crop, and PNG encoding value objects used by the image adapter.
 
 use fb_core::api_version;
+pub use fb_core::{zeroize_bytes, zeroize_string, zeroize_vec};
 
 mod capture;
 pub use capture::*;

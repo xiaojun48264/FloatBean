@@ -353,6 +353,15 @@ impl Composite {
     pub fn as_masked_crop(&self) -> MaskedCrop {
         MaskedCrop::from_parts(self.extent, self.rgba8.clone(), self.revision)
     }
+    pub fn zeroize(&mut self) {
+        crate::zeroize_vec(&mut self.rgba8);
+    }
+}
+
+impl Drop for Composite {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
@@ -478,6 +487,7 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         let dst = y * out_row + inset;
         out[dst..dst + base_row].copy_from_slice(line);
     }
+    crate::zeroize_vec(&mut base);
     if append {
         let panel_start = usize::try_from(base_extent.height)
             .map_err(|_| ComposeError::InvalidBase)?

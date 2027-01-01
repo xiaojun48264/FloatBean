@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::theme;
-use fb_core::{RectPx, Revision, TextBlock};
+use fb_core::{AnnotationStyle, RectPx, RedactionMode, Revision, TextBlock};
 use rune::{Color, Cursor, Cx, El, TextStyle, Tx, col, el, row, text};
 use rune::{Key, KeyEvent};
 
@@ -74,11 +74,29 @@ pub enum PostSelectAction {
 /// the worker composite to finish rasterizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveAnnotation {
-    Rectangle(RectPx),
-    Arrow { start: (i32, i32), end: (i32, i32) },
-    Brush(Vec<(i32, i32)>),
-    Occlusion(RectPx),
-    Text { rect: RectPx, text: String },
+    Rectangle {
+        rect: RectPx,
+        style: AnnotationStyle,
+    },
+    Arrow {
+        start: (i32, i32),
+        end: (i32, i32),
+        style: AnnotationStyle,
+    },
+    Brush {
+        points: Vec<(i32, i32)>,
+        style: AnnotationStyle,
+    },
+    Occlusion {
+        rect: RectPx,
+        mode: RedactionMode,
+        preview_rgb: [u8; 3],
+    },
+    Text {
+        rect: RectPx,
+        text: String,
+        style: AnnotationStyle,
+    },
 }
 
 /// In-editor self-drawn confirmation modal shown before discarding unsaved edits.
@@ -113,8 +131,14 @@ pub enum EditorCommand {
     ToggleLanguage(String),
     MoveAnnotation(u64, i32, i32),
     ResizeAnnotation(u64, RectPx),
+    UpdateAnnotationStyle {
+        id: u64,
+        style: AnnotationStyle,
+    },
     DeleteAnnotation(u64),
     SetTool(EditorTool),
+    SetAnnotationStyle(AnnotationStyle),
+    SetRedactionMode(RedactionMode),
     SetText(String),
     AddText {
         rect: RectPx,
@@ -156,6 +180,7 @@ pub struct PreviewAnnotation {
     id: u64,
     rect: RectPx,
     is_text: bool,
+    style: AnnotationStyle,
 }
 
 impl PreviewAnnotation {
@@ -164,6 +189,10 @@ impl PreviewAnnotation {
             id,
             rect,
             is_text: false,
+            style: AnnotationStyle::new(
+                fb_core::AnnotationColor::RED,
+                fb_core::AnnotationThickness::Medium,
+            ),
         }
     }
 
@@ -172,7 +201,16 @@ impl PreviewAnnotation {
             id,
             rect,
             is_text: true,
+            style: AnnotationStyle::new(
+                fb_core::AnnotationColor::RED,
+                fb_core::AnnotationThickness::Medium,
+            ),
         }
+    }
+
+    pub const fn with_style(mut self, style: AnnotationStyle) -> Self {
+        self.style = style;
+        self
     }
 
     pub const fn id(self) -> u64 {
@@ -185,6 +223,10 @@ impl PreviewAnnotation {
 
     pub const fn is_text(self) -> bool {
         self.is_text
+    }
+
+    pub const fn style(self) -> AnnotationStyle {
+        self.style
     }
 }
 
@@ -199,6 +241,37 @@ impl std::fmt::Debug for CommandWake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CommandWake")
     }
+}
+
+fn mask_backdrop_crop(
+    extent: (u32, u32),
+    src: &[u8],
+    crop_origin: (i32, i32),
+    crop_extent: (u32, u32),
+) -> Arc<[u8]> {
+    let mut buf = src.to_vec();
+    let (w, h) = extent;
+    let x0 = crop_origin.0.clamp(0, w as i32) as u32;
+    let y0 = crop_origin.1.clamp(0, h as i32) as u32;
+    let x1 = crop_origin
+        .0
+        .saturating_add(crop_extent.0 as i32)
+        .clamp(0, w as i32) as u32;
+    let y1 = crop_origin
+        .1
+        .saturating_add(crop_extent.1 as i32)
+        .clamp(0, h as i32) as u32;
+    let row_bytes = w as usize * 4;
+    if buf.len() >= row_bytes * h as usize {
+        for y in y0..y1 {
+            let row = y as usize * row_bytes;
+            for x in x0..x1 {
+                let idx = row + x as usize * 4;
+                buf[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    Arc::from(buf)
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +306,7 @@ pub struct EditorSnapshot {
     crop: Option<RectPx>,
     grab: Option<(RectPx, i32, i32)>,
     selected_mark: Option<u64>,
+    pending_style_edit: Option<(u64, AnnotationStyle)>,
     drafting: Arc<AtomicBool>,
     cursor: (i32, i32),
     anchor: Option<(i32, i32)>,
@@ -245,6 +319,7 @@ pub struct EditorSnapshot {
     pub(crate) replace_prompt: Option<(std::path::PathBuf, Option<RectPx>)>,
     pub selecting: bool,
     pub unsaved: bool,
+    pub redactions_committed: bool,
     wake: CommandWake,
     pub capture_id: fb_core::CaptureId,
     extent_width: u32,
@@ -254,10 +329,13 @@ pub struct EditorSnapshot {
     revision: Revision,
     selection: RectPx,
     tool: EditorTool,
+    annotation_style: AnnotationStyle,
+    redaction_mode: RedactionMode,
     text_input: String,
     preview_pixel: Option<[u8; 4]>,
     preview_pixels: Arc<[u8]>,
     preview_image: rune::Pixels,
+    frozen_backdrop_pixels: Arc<[u8]>,
     frozen_backdrop: Option<((u32, u32), rune::Pixels)>,
     preview_annotations: Vec<PreviewAnnotation>,
     screenshot_available: bool,
@@ -273,6 +351,7 @@ impl EditorSnapshot {
             crop: None,
             grab: None,
             selected_mark: None,
+            pending_style_edit: None,
             drafting: Default::default(),
             original: None,
             correction: Default::default(),
@@ -312,6 +391,7 @@ impl EditorSnapshot {
             replace_prompt: None,
             selecting: false,
             unsaved: false,
+            redactions_committed: false,
             wake: CommandWake::default(),
             capture_id: fb_core::CaptureId::default(),
             extent_width: width,
@@ -321,10 +401,13 @@ impl EditorSnapshot {
             revision,
             selection: RectPx::new(0, 0, width, height),
             tool: EditorTool::Select,
+            annotation_style: AnnotationStyle::default(),
+            redaction_mode: RedactionMode::default(),
             text_input: String::new(),
             preview_pixel: None,
             preview_pixels: Arc::default(),
             preview_image: rune::Pixels::new(),
+            frozen_backdrop_pixels: Arc::default(),
             frozen_backdrop: None,
             preview_annotations: Vec::new(),
             screenshot_available: false,
@@ -355,6 +438,44 @@ impl EditorSnapshot {
         self.tool
     }
 
+    pub const fn annotation_style(&self) -> AnnotationStyle {
+        self.annotation_style
+    }
+
+    pub const fn redaction_mode(&self) -> RedactionMode {
+        self.redaction_mode
+    }
+
+    pub fn set_annotation_style(&mut self, style: AnnotationStyle) {
+        self.annotation_style = style;
+    }
+
+    pub fn set_redaction_mode(&mut self, mode: RedactionMode) {
+        self.redaction_mode = mode;
+    }
+
+    pub(crate) fn apply_style_selection(&mut self, style: AnnotationStyle) {
+        self.annotation_style = style;
+        if !self.selecting
+            && self.tool() == EditorTool::Select
+            && let Some(id) = self.selected_mark
+        {
+            if let Some(mark) = self.preview_annotations.iter_mut().find(|m| m.id == id) {
+                mark.style = style;
+            }
+            self.pending_style_edit = Some((id, style));
+            self.queue(EditorCommand::UpdateAnnotationStyle { id, style });
+        } else {
+            self.pending_style_edit = None;
+            self.queue(EditorCommand::SetAnnotationStyle(style));
+        }
+    }
+
+    pub(crate) fn apply_redaction_mode(&mut self, mode: RedactionMode) {
+        self.redaction_mode = mode;
+        self.queue(EditorCommand::SetRedactionMode(mode));
+    }
+
     pub fn text_input(&self) -> &str {
         &self.text_input
     }
@@ -375,11 +496,83 @@ impl EditorSnapshot {
             .map(|(extent, pixels)| (*extent, pixels))
     }
 
+    /// Volatile-zeroes all OCR, translation, and annotation text fields held by the UI snapshot.
+    fn scrub_text_fields(&mut self) {
+        if let Some((_, mut text)) = self.original.take() {
+            fb_core::zeroize_string(&mut text);
+        }
+        fb_core::zeroize_string(&mut self.correction.text);
+        fb_core::zeroize_string(&mut self.draft.text);
+        if let Some(mut text) = self.translation.take() {
+            fb_core::zeroize_string(&mut text);
+        }
+        if let Some(mut hex) = self.loupe_copied_hex.take() {
+            fb_core::zeroize_string(&mut hex);
+        }
+        if let Some(LiveAnnotation::Text { mut text, .. }) = self.live_draft.take() {
+            fb_core::zeroize_string(&mut text);
+        }
+        for (_, mark) in &mut self.pending_live_marks {
+            if let LiveAnnotation::Text { text, .. } = mark {
+                fb_core::zeroize_string(text);
+            }
+        }
+        self.pending_live_marks.clear();
+        for block in &mut self.overlay_blocks {
+            fb_core::zeroize_string(&mut block.source);
+            if let Some(mut text) = block.translation.take() {
+                fb_core::zeroize_string(&mut text);
+            }
+        }
+        self.overlay_blocks.clear();
+        fb_core::zeroize_string(&mut self.text_input);
+    }
+
+    pub(crate) fn scrub_pixels(&mut self) {
+        self.preview_image = rune::Pixels::new();
+        self.frozen_backdrop = None;
+        if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
+            fb_core::zeroize_bytes(buf);
+        }
+        self.preview_pixels = Arc::default();
+        if let Some(buf) = Arc::get_mut(&mut self.frozen_backdrop_pixels) {
+            fb_core::zeroize_bytes(buf);
+        }
+        self.frozen_backdrop_pixels = Arc::default();
+        self.scrub_text_fields();
+    }
+
+    /// Exclusively clears the shared `rune::Pixels` frames (dropping references held by Rune's
+    /// previous-frame retained tree) before volatile-zeroizing the backing RGBA buffers in place.
+    pub(crate) fn scrub_pixels_exclusive(&mut self) {
+        self.preview_image.set_shared(0, 0, Arc::default());
+        if let Some((_, pixels)) = self.frozen_backdrop.take() {
+            pixels.set_shared(0, 0, Arc::default());
+        }
+        self.scrub_pixels();
+    }
+
+    /// Mirror kept on `RuneEditorSurface` for host queries (`snapshot()`, `preview_pixels()`).
+    /// Drops `rune::Pixels` GPU handles so the live overlay exclusively owns them, while
+    /// replacing `self.snapshot` before `handle.update` ensures previous-frame `preview_pixels`
+    /// `Arc` strong counts drop to 1 for in-place volatile zeroization.
+    pub(crate) fn host_mirror(&self) -> Self {
+        let mut mirror = self.clone();
+        mirror.preview_image = rune::Pixels::new();
+        mirror.frozen_backdrop = None;
+        mirror.frozen_backdrop_pixels = Arc::default();
+        mirror
+    }
+
     /// Apply a worker-published snapshot onto the live Rune overlay state without animating
     /// selection-to-edit canvas bounds or dropping the frozen fullscreen backdrop.
     pub fn apply_worker_snapshot(&mut self, mut snapshot: EditorSnapshot, tx: &mut Tx) {
         let tool = self.tool();
+        let style = self.annotation_style();
+        let worker_style = snapshot.annotation_style();
+        let redaction = self.redaction_mode();
         let mark = self.selected_mark;
+        let pending_style = self.pending_style_edit;
         let same = self.capture_id == snapshot.capture_id && snapshot.screenshot_available();
         let geometry_jumped = !same
             || self.selecting != snapshot.selecting
@@ -389,6 +582,7 @@ impl EditorSnapshot {
             tx.settle();
         }
         let reuse_image = same
+            && self.selecting == snapshot.selecting
             && self.preview_extent() == snapshot.preview_extent()
             && self.preview_pixels() == snapshot.preview_pixels();
         let update_in_place = same
@@ -397,6 +591,13 @@ impl EditorSnapshot {
             && self.preview_extent() == snapshot.preview_extent()
             && !snapshot.preview_pixels().is_empty();
         let prev_image = if reuse_image {
+            // Keep `preview_image` and `preview_pixels` pointing to the exact same `Arc`
+            // allocation so no unredacted buffer is ever orphaned inside `rune::Pixels`.
+            snapshot.preview_image = rune::Pixels::new();
+            if let Some(buf) = Arc::get_mut(&mut snapshot.preview_pixels) {
+                fb_core::zeroize_bytes(buf);
+            }
+            snapshot.preview_pixels = self.preview_pixels.clone();
             Some(self.preview_image.clone())
         } else if update_in_place {
             let image = self.preview_image.clone();
@@ -406,25 +607,53 @@ impl EditorSnapshot {
         } else {
             None
         };
-        let frozen_backdrop = if same {
-            if self.selecting && !self.preview_pixels().is_empty() {
-                Some((self.preview_extent(), self.preview_image.clone()))
-            } else {
-                self.frozen_backdrop.clone()
+        let (frozen_backdrop, frozen_backdrop_pixels) = if !same || snapshot.redactions_committed {
+            if let Some((_, pixels)) = self.frozen_backdrop.take() {
+                pixels.set_shared(0, 0, Arc::default());
             }
+            if let Some(buf) = Arc::get_mut(&mut self.frozen_backdrop_pixels) {
+                fb_core::zeroize_bytes(buf);
+            }
+            self.frozen_backdrop_pixels = Arc::default();
+            (None, Arc::default())
+        } else if self.selecting && !snapshot.selecting && !self.preview_pixels().is_empty() {
+            // Blank out the selected crop area inside the dimmed fullscreen backdrop so
+            // pre-redaction crop pixels are never retained outside the active composite,
+            // then release & zeroize the full unredacted selecting buffer immediately.
+            let extent = self.preview_extent();
+            let masked = mask_backdrop_crop(
+                extent,
+                self.preview_pixels(),
+                snapshot.crop_origin,
+                snapshot.extent(),
+            );
+            self.preview_image.set_shared(0, 0, Arc::default());
+            self.preview_image = rune::Pixels::new();
+            if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
+                fb_core::zeroize_bytes(buf);
+            }
+            self.preview_pixels = Arc::default();
+            let pixels = rune::Pixels::from_shared(extent.0, extent.1, masked.clone());
+            (Some((extent, pixels)), masked)
         } else {
-            None
+            (
+                self.frozen_backdrop.clone(),
+                self.frozen_backdrop_pixels.clone(),
+            )
         };
         if same && snapshot.original.is_some() && snapshot.original == self.original {
             snapshot.correction = std::mem::take(&mut self.correction);
             snapshot.ocr_scroll = self.ocr_scroll;
             snapshot.translation_scroll = self.translation_scroll;
+        } else {
+            fb_core::zeroize_string(&mut self.correction.text);
         }
         if same {
             snapshot.show_text_drawer = self.show_text_drawer;
             snapshot.pointer_px = self.pointer_px;
             snapshot.loupe_copied_hex = self.loupe_copied_hex.clone();
             snapshot.frozen_backdrop = frozen_backdrop;
+            snapshot.frozen_backdrop_pixels = frozen_backdrop_pixels;
             snapshot.discard_prompt = self.discard_prompt;
             snapshot.replace_prompt = self.replace_prompt.clone();
             if self.selecting == snapshot.selecting {
@@ -452,21 +681,64 @@ impl EditorSnapshot {
             snapshot.anchor = self.anchor;
             snapshot.cursor = self.cursor;
         }
+        if !reuse_image && !update_in_place {
+            self.preview_image.set_shared(0, 0, Arc::default());
+            self.preview_image = rune::Pixels::new();
+            if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
+                fb_core::zeroize_bytes(buf);
+            }
+            self.preview_pixels = Arc::default();
+        }
         *self = snapshot;
         if let Some(image) = prev_image {
             self.preview_image = image;
         }
         if same {
-            self.selected_mark =
-                mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id));
-            if let Some(mark) = self
-                .preview_annotations
-                .iter()
-                .find(|m| Some(m.id) == self.selected_mark)
-            {
-                self.selection = mark.rect;
-            }
             self.set_tool(tool);
+            self.selected_mark = if tool == EditorTool::Select {
+                mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id))
+            } else {
+                None
+            };
+            if tool == EditorTool::Select
+                && let Some(selected) = self
+                    .preview_annotations
+                    .iter()
+                    .copied()
+                    .find(|m| Some(m.id) == self.selected_mark)
+            {
+                self.selection = selected.rect;
+                if let Some((pending_id, desired)) = pending_style
+                    && pending_id == selected.id
+                {
+                    if selected.style() == desired {
+                        self.pending_style_edit = None;
+                        self.annotation_style = selected.style();
+                    } else {
+                        // Worker snapshot is from an earlier in-flight edit; keep the newer
+                        // local selection until the latest `UpdateAnnotationStyle` lands.
+                        self.pending_style_edit = Some((pending_id, desired));
+                        self.annotation_style = desired;
+                        if let Some(m) = self
+                            .preview_annotations
+                            .iter_mut()
+                            .find(|m| m.id == pending_id)
+                        {
+                            m.style = desired;
+                        }
+                    }
+                } else {
+                    self.pending_style_edit = None;
+                    self.annotation_style = selected.style();
+                    if selected.style() != worker_style {
+                        self.queue(EditorCommand::SetAnnotationStyle(selected.style()));
+                    }
+                }
+            } else {
+                self.pending_style_edit = None;
+                self.annotation_style = style;
+            }
+            self.redaction_mode = redaction;
         }
     }
 
@@ -496,6 +768,10 @@ impl EditorSnapshot {
 
     pub fn set_tool(&mut self, tool: EditorTool) {
         self.tool = tool;
+        if tool != EditorTool::Select {
+            self.selected_mark = None;
+            self.pending_style_edit = None;
+        }
     }
 
     pub(crate) fn has_draft(&self) -> bool {
@@ -574,6 +850,7 @@ impl EditorSnapshot {
                     LiveAnnotation::Text {
                         rect,
                         text: text.clone(),
+                        style: self.annotation_style,
                     },
                 ));
                 if let Some(crop) = draft_crop {
@@ -603,6 +880,8 @@ impl EditorSnapshot {
                 } else {
                     self.queue(EditorCommand::AddText { rect, text });
                 }
+            } else {
+                fb_core::zeroize_string(&mut draft.text);
             }
         }
     }
@@ -823,6 +1102,12 @@ impl EditorSnapshot {
     }
 }
 
+impl Drop for EditorSnapshot {
+    fn drop(&mut self) {
+        self.scrub_pixels();
+    }
+}
+
 /// A physical-pixel selection produced by a drag in the screenshot canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalSelection {
@@ -903,7 +1188,7 @@ impl RuneEditorSurface {
     pub fn new(handle: rune::OverlayHandle<EditorOverlayState>, snapshot: EditorSnapshot) -> Self {
         Self {
             handle,
-            snapshot,
+            snapshot: snapshot.host_mirror(),
             visible: false,
             hidden: Arc::new(AtomicBool::new(true)),
             configured_display: None,
@@ -974,11 +1259,17 @@ impl RuneEditorSurface {
     pub fn clear(&mut self) {
         self.hide();
         self.configured_display = None;
-        self.update_snapshot(EditorSnapshot::new(0, 0, Revision::new(0)));
+        self.snapshot.scrub_pixels();
+        let empty = EditorSnapshot::new(0, 0, Revision::new(0));
+        self.snapshot = empty.host_mirror();
+        self.handle.update(move |state, tx| {
+            state.scrub_pixels_exclusive();
+            state.apply_worker_snapshot(empty, tx);
+        });
     }
 
     pub fn update_snapshot(&mut self, snapshot: EditorSnapshot) {
-        self.snapshot = snapshot.clone();
+        self.snapshot = snapshot.host_mirror();
         self.sync_display(snapshot.display_id);
         self.handle.update(move |state, tx| {
             state.apply_worker_snapshot(snapshot, tx);
@@ -1035,6 +1326,9 @@ pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &m
             _ => {}
         }
         return;
+    }
+    if matches!(command, EditorCommand::Undo | EditorCommand::Redo) {
+        state.pending_style_edit = None;
     }
     if command == EditorCommand::SubmitPng {
         open_save_dialog(state, None, tx);

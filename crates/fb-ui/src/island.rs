@@ -39,6 +39,9 @@ pub enum MonitorAction {
     Cycle(usize),
     Pause,
     Toggle,
+    DragStart,
+    DragMove(f32, f32),
+    DragEnd(bool),
 }
 #[derive(Clone, Default)]
 struct MonitorControl(Option<std::sync::Arc<dyn Fn(MonitorAction) + Send + Sync>>);
@@ -106,6 +109,7 @@ pub struct IslandOverlayState {
     pub gpu_value: String,
     pub origin_x: i32,
     pub origin_y: i32,
+    pub dragging: bool,
     pub activity: String,
     pub progress: Option<u8>,
     pub completion: Option<String>,
@@ -136,6 +140,7 @@ impl Default for IslandOverlayState {
             gpu_value: "--".to_owned(),
             origin_x: 0,
             origin_y: 0,
+            dragging: false,
             activity: String::new(),
             progress: None,
             completion: None,
@@ -172,11 +177,19 @@ mod visual;
 use crate::island_motion::{Face, Interaction};
 pub use visual::island_overlay_view;
 pub(crate) use visual::{island_key, island_window_view, logo, preview_capsule};
-/// Top screen-edge margin in points for each island style.
+/// Screen-edge margin in points for each island style.
 pub const fn island_top_margin(style: fb_core::IslandStyle) -> f32 {
     match style {
         fb_core::IslandStyle::DockedNotch => 0.,
         fb_core::IslandStyle::FloatingPill => 10.,
+    }
+}
+
+pub(crate) const fn screen_edge(edge: fb_core::IslandEdge) -> ScreenEdge {
+    match edge {
+        fb_core::IslandEdge::Top => ScreenEdge::Top,
+        fb_core::IslandEdge::Left => ScreenEdge::Left,
+        fb_core::IslandEdge::Right => ScreenEdge::Right,
     }
 }
 
@@ -190,11 +203,13 @@ pub struct RuneIslandSurface {
     pub(crate) motion: Interaction,
     keys: bool,
     style: fb_core::IslandStyle,
+    edge: fb_core::IslandEdge,
     last_face: Face,
     last_reduced: bool,
     handle: OverlayHandle<IslandOverlayState>,
     placement: IslandPlacement,
     pending_placement: Option<IslandPlacement>,
+    custom_rect: Option<(u64, f32, f32)>,
     visible: bool,
     hidden: std::sync::Arc<std::sync::atomic::AtomicBool>,
     window_creations: u32,
@@ -215,15 +230,21 @@ impl RuneIslandSurface {
         shortcut_warning: bool,
     ) {
         self.motion.configure(prefs, reduced);
-        if self.style != prefs.style {
+        if self.style != prefs.style || self.edge != prefs.edge {
             self.style = prefs.style;
-            self.handle
-                .place(ScreenEdge::Top, island_top_margin(self.style));
+            self.edge = prefs.edge;
+            if self.custom_rect.is_none() {
+                self.handle
+                    .place(screen_edge(self.edge), island_top_margin(self.style));
+            }
         }
         let prefs = prefs.clone();
         let animation = self.motion.animation();
         self.handle.update(move |s, tx| {
-            if s.prefs.primary_metrics != prefs.primary_metrics || s.prefs.style != prefs.style {
+            if s.prefs.primary_metrics != prefs.primary_metrics
+                || s.prefs.style != prefs.style
+                || s.prefs.edge != prefs.edge
+            {
                 tx.instant();
                 s.frame = None;
                 s.opacity = 1.;
@@ -325,10 +346,12 @@ impl RuneIslandSurface {
             motion: Default::default(),
             keys: false,
             style: fb_core::IslandStyle::default(),
+            edge: fb_core::IslandEdge::default(),
             last_face: Face::Compact,
             last_reduced: false,
             placement,
             pending_placement: None,
+            custom_rect: None,
             visible: false,
             hidden: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             window_creations: 1,
@@ -346,6 +369,38 @@ impl RuneIslandSurface {
         self.style
     }
 
+    #[cfg(test)]
+    pub(crate) fn edge(&self) -> fb_core::IslandEdge {
+        self.edge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_rect(&self) -> Option<(u64, f32, f32)> {
+        self.custom_rect
+    }
+
+    pub(crate) fn set_edge_placement(&mut self, placement: IslandPlacement, x_pt: f32, y_pt: f32) {
+        let next_rect = Some((placement.display_id(), x_pt, y_pt));
+        let changed = self.placement != placement || self.custom_rect != next_rect;
+        self.placement = placement;
+        self.custom_rect = next_rect;
+        if !changed {
+            return;
+        }
+        self.apply_placement(placement);
+    }
+
+    pub(crate) fn clear_edge_placement(&mut self, placement: IslandPlacement) {
+        let was_custom = self.custom_rect.is_some();
+        let display_changed = self.placement != placement;
+        self.placement = placement;
+        self.custom_rect = None;
+        if !was_custom && !display_changed {
+            return;
+        }
+        self.apply_placement(placement);
+    }
+
     pub fn toggle(&mut self) {
         if self.visible {
             self.hide();
@@ -355,12 +410,32 @@ impl RuneIslandSurface {
     }
 
     fn apply_placement(&self, placement: IslandPlacement) {
+        if let Some((display_id, x_pt, y_pt)) = self.custom_rect {
+            self.handle
+                .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
+                    display_id as isize,
+                )));
+            self.handle
+                .set_placement(Some(rune::OverlayPlacement::Rect {
+                    x: x_pt,
+                    y: y_pt,
+                    width: ISLAND_CANVAS.0,
+                    height: ISLAND_CANVAS.1,
+                }));
+            let rect = placement.rect();
+            self.handle.update(move |state, _| {
+                state.origin_x = rect.x;
+                state.origin_y = rect.y;
+            });
+            return;
+        }
         self.handle
             .set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
                 placement.display_id() as isize,
             )));
+        self.handle.set_placement(None);
         self.handle
-            .place(ScreenEdge::Top, island_top_margin(self.style));
+            .place(screen_edge(self.edge), island_top_margin(self.style));
         let rect = placement.rect();
         self.handle.update(move |state, _| {
             state.origin_x = rect.x;
@@ -392,6 +467,7 @@ impl IslandSurface for RuneIslandSurface {
             state.detail = None;
             state.device_menu = false;
             state.active = false;
+            state.dragging = false;
             state.activity.clear();
             state.progress = None;
             state.completion = None;
@@ -435,6 +511,7 @@ impl IslandSurface for RuneIslandSurface {
             state.detail = None;
             state.device_menu = false;
             state.active = false;
+            state.dragging = false;
             state.activity.clear();
             state.progress = None;
             state.completion = None;

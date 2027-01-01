@@ -95,6 +95,9 @@ pub trait DesktopCommandHandler: 'static {
     fn island_pointer_hit(_display: u64) -> bool {
         true
     }
+    fn cursor_position() -> Option<(i32, i32)> {
+        None
+    }
     fn island_presented() {}
     fn take_selection_fallback(&mut self) -> Option<&'static str> {
         None

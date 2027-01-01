@@ -235,12 +235,9 @@ fn cancelled_capture_cannot_accept_a_late_translation_or_retain_pixels() {
 #[test]
 #[cfg(windows)]
 fn unavailable_windows_capture_does_not_generate_a_test_frame() {
-    let mut runtime = CaptureRuntime {
-        backend_status: CaptureBackendStatus::WindowsFallback(
-            fb_win::CaptureInitError::DeviceUnavailable,
-        ),
-        ..CaptureRuntime::default()
-    };
+    let mut runtime = CaptureRuntime::default();
+    runtime.backend_status =
+        CaptureBackendStatus::WindowsFallback(fb_win::CaptureInitError::DeviceUnavailable);
     assert!(runtime.capture(Revision::new(1)).is_err());
     assert!(runtime.editor().is_none());
 }
@@ -873,15 +870,20 @@ fn commit_selection_translate_overlays_blocks_in_place_and_preserves_crop_origin
         overlaid_pixels.as_slice()
     );
 
-    // Adding an occlusion invalidates all overlaid blocks for privacy
-    handle_editor_command(
+    // Adding an occlusion invalidates all overlaid blocks for privacy and succeeds cleanly
+    let status = handle_editor_command(
         &mut runtime,
         EditorCommand::ApplyAnnotation {
             tool: EditorTool::Occlusion,
             rect: RectPx::new(0, 0, 6, 6),
         },
     );
+    assert_eq!(status, "标注已添加");
     assert!(runtime.capture.overlay_blocks.is_empty());
+    assert!(runtime.capture.original.is_none());
+    assert!(!runtime.capture.attach_language);
+    assert!(runtime.capture.editor().unwrap().has_edits());
+    assert!(runtime.capture.editor().unwrap().language_revision() > Revision::new(2));
 }
 
 #[test]

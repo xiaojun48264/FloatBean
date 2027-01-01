@@ -5,7 +5,7 @@ use super::{
     SIZED_GLYPHS, SnapshotCoverage,
 };
 use crate::{Annotation, AnnotationKind, PixelExtent};
-use fb_core::{MonoTime, TextBlock};
+use fb_core::{AnnotationThickness, MonoTime, TextBlock};
 
 pub(super) fn draw_series(
     out: &mut [u8],
@@ -648,14 +648,16 @@ fn blend_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, 
     }
 }
 
+#[cfg(test)]
 fn annotation_metrics(scale_percent: u32) -> (i32, f32, f32, f32, u32) {
-    let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-    let rect_border_px = (2.5 * dpi).round().max(2.0) as i32;
-    let stroke_px = (3.0 * dpi).round().max(3.0);
-    let head_min_px = 15.0 * dpi;
-    let head_max_px = 36.0 * dpi;
-    let font_px = (20.0 * dpi).round().clamp(16.0, 72.0) as u32;
-    (rect_border_px, stroke_px, head_min_px, head_max_px, font_px)
+    let m = AnnotationThickness::Medium.metrics(scale_percent);
+    (
+        m.rect_border_px as i32,
+        m.stroke_px,
+        m.head_min_px,
+        m.head_max_px,
+        m.font_px as u32,
+    )
 }
 
 pub(super) fn draw_annotations(
@@ -665,18 +667,17 @@ pub(super) fn draw_annotations(
     annotations: &[Annotation],
     scale_percent: u32,
 ) -> usize {
-    let (rect_border_px, stroke_px, head_min_px, head_max_px, font_px) =
-        annotation_metrics(scale_percent);
     let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let mut count = 0;
     for annotation in annotations {
-        let color = match annotation.kind {
-            AnnotationKind::Rectangle => [255, 71, 65, 255],
-            AnnotationKind::Ellipse => [255, 190, 80, 255],
-            AnnotationKind::Arrow | AnnotationKind::DirectedArrow { .. } => [255, 71, 65, 255],
-            AnnotationKind::Brush | AnnotationKind::Freehand(_) => [255, 71, 65, 255],
-            AnnotationKind::Text(_) => [255, 71, 65, 255],
-        };
+        let color = annotation.style.color.rgba();
+        let m = annotation.style.thickness.metrics(scale_percent);
+        let rect_border_px = m.rect_border_px as i32;
+        let stroke_px = m.stroke_px;
+        let head_min_px = m.head_min_px;
+        let head_max_px = m.head_max_px;
+        let arrow_scale = m.arrow_scale;
+        let font_px = m.font_px as u32;
         let rect = annotation.rect;
         match &annotation.kind {
             AnnotationKind::Rectangle => {
@@ -706,6 +707,11 @@ pub(super) fn draw_annotations(
                 let cy = rect.y as f64 + f64::from(rect.height) / 2.0;
                 let rx = (f64::from(rect.width) / 2.0).max(0.5);
                 let ry = (f64::from(rect.height) / 2.0).max(0.5);
+                let band = match annotation.style.thickness {
+                    AnnotationThickness::Small => 0.22,
+                    AnnotationThickness::Medium => 0.35,
+                    AnnotationThickness::Large => 0.52,
+                };
                 for y in rect.y
                     ..rect
                         .y
@@ -718,7 +724,7 @@ pub(super) fn draw_annotations(
                     {
                         let dx = (f64::from(x) + 0.5 - cx) / rx;
                         let dy = (f64::from(y) + 0.5 - cy) / ry;
-                        if (dx * dx + dy * dy - 1.0).abs() < 0.35 {
+                        if (dx * dx + dy * dy - 1.0).abs() < band {
                             set_pixel(out, row, extent, x, y, color);
                         }
                     }
@@ -733,7 +739,7 @@ pub(super) fn draw_annotations(
                     start.1,
                     end.0,
                     end.1,
-                    dpi,
+                    dpi * arrow_scale,
                     head_min_px,
                     head_max_px,
                     color,
@@ -786,7 +792,7 @@ pub(super) fn draw_annotations(
                         y0,
                         x1,
                         y1,
-                        dpi,
+                        dpi * arrow_scale,
                         head_min_px,
                         head_max_px,
                         color,
@@ -1316,6 +1322,7 @@ mod tests {
                 id: 1,
                 kind: AnnotationKind::Rectangle,
                 rect: fb_core::RectPx::new(4, 4, 24, 24),
+                style: fb_core::AnnotationStyle::default(),
             },
             Annotation {
                 id: 2,
@@ -1324,6 +1331,7 @@ mod tests {
                     end: (146, 64),
                 },
                 rect: fb_core::RectPx::new(10, 44, 137, 41),
+                style: fb_core::AnnotationStyle::default(),
             },
         ];
         assert_eq!(

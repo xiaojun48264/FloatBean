@@ -197,19 +197,18 @@ impl Runtime {
     }
     pub(crate) fn close_language(&mut self) {
         self.cancel_pending_capture();
-        self.capture.original = None;
         let had_overlay = !self.capture.overlay_blocks.is_empty();
-        self.capture.overlay_blocks.clear();
-        self.capture.pending_block_translations.clear();
-        self.capture.active_block_index = None;
+        let attached = self.capture.attach_language;
+        self.capture.purge_language_caches();
         self.capture.show_translation_overlay = true;
-        let attached = std::mem::take(&mut self.capture.attach_language);
         if let Some(editor) = self.capture.editor_mut() {
             editor.clear_language_result();
             if attached || had_overlay {
                 editor.output_options_changed();
                 let revision = editor.revision();
-                self.capture.last_composite = None;
+                if let Some(mut composite) = self.capture.last_composite.take() {
+                    composite.zeroize();
+                }
                 let _ = self.capture.rebuild_composite(revision);
                 self.capture.submit = Some(fb_image::SubmissionProtocol::new(revision));
             }
@@ -700,20 +699,19 @@ pub fn startup() -> Runtime {
         {
             match CaptureRuntime::with_windows_capture() {
                 Ok(runtime) => runtime,
-                Err(error) => CaptureRuntime {
-                    backend_status: CaptureBackendStatus::WindowsFallback(error),
-                    ..CaptureRuntime::default()
-                },
+                Err(error) => {
+                    let mut runtime = CaptureRuntime::default();
+                    runtime.backend_status = CaptureBackendStatus::WindowsFallback(error);
+                    runtime
+                }
             }
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(test)))]
         {
-            CaptureRuntime {
-                backend_status: CaptureBackendStatus::Native(
-                    fb_win::unix_capture::Backend::current(),
-                ),
-                ..CaptureRuntime::default()
-            }
+            let mut runtime = CaptureRuntime::default();
+            runtime.backend_status =
+                CaptureBackendStatus::Native(fb_win::unix_capture::Backend::current());
+            runtime
         }
         #[cfg(any(not(any(windows, target_os = "linux", target_os = "macos")), test))]
         {

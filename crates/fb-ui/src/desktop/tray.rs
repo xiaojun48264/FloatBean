@@ -91,6 +91,11 @@ pub(super) fn tray_spec(id: &'static str, translation: bool) -> TraySpec {
             enabled: true,
         },
         TrayItem::Action {
+            id: "reset-island-position".to_owned(),
+            label: "重置灵动岛位置".to_owned(),
+            enabled: true,
+        },
+        TrayItem::Action {
             id: "capture-region".to_owned(),
             label: "取景截图".to_owned(),
             enabled: true,
@@ -346,6 +351,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                     handle.update(|state, _| state.view_result())
                 }
                 "toggle-island" => enqueue_tray_action(&handle, ShellAction::ToggleIsland),
+                "reset-island-position" => handle.update(|state, _| state.reset_island_position()),
                 "translate-selection" => {
                     enqueue_tray_action(&handle, ShellAction::TranslateSelection)
                 }

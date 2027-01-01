@@ -32,11 +32,41 @@ pub(crate) enum Face {
     Overview,
 }
 
+pub(crate) const VERTICAL_COMPACT_W: f32 = 64.;
+pub(crate) const VERTICAL_HOVERED_W: f32 = 66.;
+
 pub(crate) fn extra_width(prefs: &IslandPreferences) -> f32 {
     prefs.primary_metrics.len().min(5).saturating_sub(2) as f32 * 69.
 }
 
+pub(crate) const fn vertical_cell_height(count: usize) -> f32 {
+    match count {
+        0..=3 => 42.,
+        4 => 40.,
+        _ => 38.,
+    }
+}
+
+pub(crate) fn vertical_compact_height(prefs: &IslandPreferences) -> f32 {
+    let count = prefs.primary_metrics.len().clamp(1, 5);
+    36. + count as f32 * vertical_cell_height(count) + 10.
+}
+
 impl Face {
+    pub fn sized_for(self, prefs: &IslandPreferences) -> (f32, f32) {
+        if !prefs.edge.is_vertical() {
+            return self.sized(extra_width(prefs));
+        }
+        let compact_h = vertical_compact_height(prefs);
+        match self {
+            Self::Compact => (VERTICAL_COMPACT_W, compact_h),
+            Self::Hovered => (VERTICAL_HOVERED_W, compact_h + 8.),
+            Self::Progress => (VERTICAL_COMPACT_W, compact_h + 43.),
+            Self::Completed => (265., 46.),
+            Self::Overview => (492., 297.),
+        }
+    }
+
     pub fn sized(self, extra: f32) -> (f32, f32) {
         let (w, h) = self.size();
         match self {
@@ -139,6 +169,28 @@ impl Interaction {
     pub fn collapse(&mut self) {
         self.machine.escape();
         self.active = false;
+    }
+
+    /// Cancel any pending hover or long-press expansion while the user is pressing/dragging.
+    pub fn cancel_hover_for_drag(&mut self, now: Instant) {
+        if !self.expanded() {
+            self.machine
+                .handle(IslandEvent::PointerLeave, self.time(now));
+            if self.face == Face::Hovered {
+                self.prev_face = Face::Hovered;
+                self.face = Face::Compact;
+            }
+        }
+    }
+
+    /// Collapse an expanded island immediately when the user begins dragging it.
+    pub fn collapse_for_drag(&mut self) {
+        self.machine.pointer_leave();
+        self.machine.dismiss();
+        self.active = false;
+        self.prev_face = self.face;
+        self.face = Face::Compact;
+        self.closing_until = None;
     }
 
     pub fn reset(&mut self) {

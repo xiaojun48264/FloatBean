@@ -91,11 +91,30 @@ pub fn island_pointer_hit(display: u64) -> bool {
     }
 }
 
+/// Read the physical desktop cursor position under Per-Monitor DPI Awareness v2.
+pub fn island_cursor_position() -> Option<(i32, i32)> {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if previous.0.is_null() {
+        return None;
+    }
+    let mut point = POINT::default();
+    let result = unsafe { GetCursorPos(&mut point) }
+        .ok()
+        .map(|_| (point.x, point.y));
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(previous);
+    }
+    result
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IslandEnvironment {
     /// Work areas in physical pixels. The IDs match WindowsCapture for this topology;
     /// never persist them across topology changes.
     pub displays: Vec<DisplayInfo>,
+    /// Physical offset `(work_left - monitor_left, work_top - monitor_top)` per display id.
+    pub work_offsets: Vec<(u64, i32, i32)>,
     pub pointer: Option<u64>,
     pub foreground: Option<u64>,
     pub fullscreen: Option<u64>,
@@ -306,8 +325,19 @@ fn snapshot() -> Option<IslandEnvironment> {
     if monitors != topology()? {
         return None;
     }
+    let work_offsets = monitors
+        .iter()
+        .map(|m| {
+            (
+                m.display.id,
+                m.display.bounds.x - m.full.left,
+                m.display.bounds.y - m.full.top,
+            )
+        })
+        .collect();
     Some(IslandEnvironment {
         displays: monitors.into_iter().map(|m| m.display).collect(),
+        work_offsets,
         pointer,
         foreground,
         fullscreen,

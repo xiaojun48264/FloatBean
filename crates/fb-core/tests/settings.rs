@@ -1,5 +1,5 @@
 use fb_core::{
-    DiagnosticLog, DiagnosticRecord, DurationBucket, IslandMetric, IslandPlacementMode,
+    DiagnosticLog, DiagnosticRecord, DurationBucket, IslandEdge, IslandMetric, IslandPlacementMode,
     IslandPreferences, IslandStyle, LanguagePreference, OfflineResourceState, Preferences,
     PreferencesStore, SettingsError,
 };
@@ -23,6 +23,8 @@ fn defaults_cover_product_settings_and_validate_ranges() {
         vec![IslandMetric::Cpu, IslandMetric::Gpu]
     );
     assert_eq!(p.island.style, IslandStyle::DockedNotch);
+    assert_eq!(p.island.edge, IslandEdge::Top);
+    assert_eq!(p.island.edge_offset_per_mille, None);
     assert_eq!(p.island.hover_delay_ms, fb_core::HOVER_DELAY_MS);
     assert_eq!(p.island.hover_delay_ms, 100);
     assert_eq!(p.language, LanguagePreference::default());
@@ -50,6 +52,8 @@ fn island_settings_and_disabled_hotkeys_survive_a_restart() {
             hide_during_capture: true,
             reduced_motion: true,
             placement_mode: IslandPlacementMode::PointerDisplay,
+            edge: IslandEdge::Right,
+            edge_offset_per_mille: Some(245),
         },
         ..Default::default()
     };
@@ -441,6 +445,61 @@ fn interface_font_and_launch_at_login_round_trip_and_validate() {
     assert!(bad.validate().is_err());
     bad.general.interface_font = Some("Segoe\nUI".into());
     assert!(bad.validate().is_err());
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("bak"));
+}
+
+#[test]
+fn island_edge_and_offset_default_validate_and_reset_corrupt_values() {
+    let path = temp_path("island-edge");
+    let store = PreferencesStore::at(&path);
+
+    // Legacy settings.json lacking `edge` and `edgeOffsetPerMille` defaults cleanly.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"island":{"placementMode":"primary-display"}}"#,
+    )
+    .unwrap();
+    let legacy = store.load().unwrap();
+    assert_eq!(legacy.preferences.island.edge, IslandEdge::Top);
+    assert_eq!(legacy.preferences.island.edge_offset_per_mille, None);
+    assert!(legacy.reset_fields.is_empty());
+
+    // Invalid `edge` and out-of-range `edgeOffsetPerMille` reset only those fields.
+    std::fs::write(
+        &path,
+        r#"{"schemaVersion":1,"island":{"edge":"bottom","edgeOffsetPerMille":1200,"style":"floating-pill"}}"#,
+    )
+    .unwrap();
+    let invalid = store.load().unwrap();
+    assert_eq!(invalid.preferences.island.edge, IslandEdge::Top);
+    assert_eq!(invalid.preferences.island.edge_offset_per_mille, None);
+    assert_eq!(invalid.preferences.island.style, IslandStyle::FloatingPill);
+    assert!(invalid.reset_fields.iter().any(|f| f == "island.edge"));
+    assert!(
+        invalid
+            .reset_fields
+            .iter()
+            .any(|f| f == "island.edge_offset_per_mille")
+    );
+
+    // Out-of-range offset fails validation.
+    let mut bad = Preferences::default();
+    bad.island.edge_offset_per_mille = Some(1001);
+    assert!(bad.validate().is_err());
+
+    // Valid Left / Right edge + offset round-trips cleanly.
+    for edge in [IslandEdge::Top, IslandEdge::Left, IslandEdge::Right] {
+        let mut p = Preferences::default();
+        p.island.edge = edge;
+        p.island.edge_offset_per_mille = Some(750);
+        store.save(&p).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.reset_fields.is_empty());
+        assert_eq!(loaded.preferences.island.edge, edge);
+        assert_eq!(loaded.preferences.island.edge_offset_per_mille, Some(750));
+    }
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("bak"));

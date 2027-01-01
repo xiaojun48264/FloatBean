@@ -219,3 +219,169 @@ fn editor_reduces_source_to_selected_crop() {
     assert_eq!(masked.extent(), PixelExtent::new(1, 1));
     assert_eq!(masked.rgba8(), &[100, 110, 120, 255]);
 }
+
+#[test]
+fn annotation_style_color_thickness_and_selected_update_render_and_undo() {
+    use fb_core::{AnnotationColor, AnnotationStyle, AnnotationThickness};
+    use fb_image::CompositeRequest;
+
+    let mut editor = EditorSession::new(
+        PixelExtent::new(40, 40),
+        vec![255; 40 * 40 * 4],
+        RectPx::new(0, 0, 40, 40),
+        Revision::new(1),
+    )
+    .unwrap();
+    let blue_small = AnnotationStyle::new(AnnotationColor::BLUE, AnnotationThickness::Small);
+    let id = editor
+        .add_annotation_with_style(
+            AnnotationKind::Rectangle,
+            RectPx::new(4, 4, 24, 24),
+            blue_small,
+        )
+        .unwrap();
+    assert_eq!(editor.annotations()[0].style, blue_small);
+
+    let comp1 = CompositeRequest::new(editor.masked_crop().unwrap(), editor.revision())
+        .unwrap()
+        .render()
+        .unwrap();
+    // Top border at (10, 4) is BLUE, while inset row y = 8 is still white (Small border = 2px).
+    fn px(buf: &[u8], x: usize, y: usize) -> &[u8] {
+        &buf[(y * 40 + x) * 4..(y * 40 + x) * 4 + 4]
+    }
+    assert_eq!(px(comp1.rgba8(), 10, 4), AnnotationColor::BLUE.rgba());
+    assert_eq!(px(comp1.rgba8(), 10, 8), [255, 255, 255, 255]);
+
+    // Update the existing annotation in-place to GREEN + Large (5px border).
+    let green_large = AnnotationStyle::new(AnnotationColor::GREEN, AnnotationThickness::Large);
+    editor.update_annotation_style(id, green_large).unwrap();
+    assert_eq!(editor.annotations()[0].style, green_large);
+    let comp2 = CompositeRequest::new(editor.masked_crop().unwrap(), editor.revision())
+        .unwrap()
+        .render()
+        .unwrap();
+    assert_eq!(px(comp2.rgba8(), 10, 4), AnnotationColor::GREEN.rgba());
+    assert_eq!(px(comp2.rgba8(), 10, 8), AnnotationColor::GREEN.rgba());
+
+    // Undo restores the previous BLUE + Small style.
+    editor.undo().unwrap();
+    assert_eq!(editor.annotations()[0].style, blue_small);
+}
+
+#[test]
+fn strict_redaction_background_fill_has_zero_interior_leakage_and_destructive_commit_blocks_undo() {
+    use fb_core::RedactionMode;
+    use fb_image::{encode_png, zeroize_bytes, zeroize_string};
+
+    // Build two 24x24 images with identical exterior background (30, 120, 200)
+    // and completely different secret pixels inside rect (6, 6, 10, 10).
+    let make_buf = |secret: [u8; 4]| {
+        let mut buf = vec![0u8; 24 * 24 * 4];
+        for y in 0..24 {
+            for x in 0..24 {
+                let idx = (y * 24 + x) * 4;
+                let px = if (6..16).contains(&x) && (6..16).contains(&y) {
+                    secret
+                } else {
+                    [30, 120, 200, 255]
+                };
+                buf[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        buf
+    };
+
+    let mut ed_a = EditorSession::new(
+        PixelExtent::new(24, 24),
+        make_buf([250, 10, 10, 255]),
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    let mut ed_b = EditorSession::new(
+        PixelExtent::new(24, 24),
+        make_buf([10, 250, 90, 255]),
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+
+    ed_a.add_redaction(RectPx::new(6, 6, 10, 10), RedactionMode::BackgroundFill)
+        .unwrap();
+    ed_b.add_redaction(RectPx::new(6, 6, 10, 10), RedactionMode::BackgroundFill)
+        .unwrap();
+
+    // Both redacted outputs must be bit-for-bit identical and equal to exterior background colour.
+    let crop_a = ed_a.masked_crop().unwrap();
+    let crop_b = ed_b.masked_crop().unwrap();
+    assert_eq!(crop_a.rgba8(), crop_b.rgba8());
+    let sample = &crop_a.rgba8()[(8 * 24 + 8) * 4..(8 * 24 + 8) * 4 + 4];
+    assert_eq!(sample, &[30, 120, 200, 255]);
+
+    // Editable undo works BEFORE destructive export commit.
+    ed_a.undo().unwrap();
+    assert_eq!(
+        &ed_a.masked_crop().unwrap().rgba8()[(8 * 24 + 8) * 4..(8 * 24 + 8) * 4 + 4],
+        &[250, 10, 10, 255]
+    );
+    ed_a.redo().unwrap();
+
+    // Destructive commit permanently bakes redaction into backing pixels and removes pre-redaction undo.
+    ed_a.commit_redactions_destructively();
+    assert!(matches!(ed_a.undo(), Err(EditError::NoUndo)));
+    assert_eq!(
+        &ed_a.masked_crop().unwrap().rgba8()[(8 * 24 + 8) * 4..(8 * 24 + 8) * 4 + 4],
+        &[30, 120, 200, 255]
+    );
+
+    // Random noise mode produces opaque, varied pixels with no residual secret bytes.
+    let mut ed_noise = EditorSession::new(
+        PixelExtent::new(24, 24),
+        make_buf([255, 0, 255, 128]),
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    ed_noise
+        .add_redaction(RectPx::new(6, 6, 12, 12), RedactionMode::RandomNoise)
+        .unwrap();
+    let noise_crop = ed_noise.masked_crop().unwrap();
+    let mut distinct = std::collections::BTreeSet::new();
+    for y in 6..18 {
+        for x in 6..18 {
+            let idx = (y * 24 + x) * 4;
+            let px = &noise_crop.rgba8()[idx..idx + 4];
+            assert_eq!(px[3], 255, "redacted noise pixel must be opaque");
+            distinct.insert([px[0], px[1], px[2]]);
+        }
+    }
+    assert!(
+        distinct.len() > 2,
+        "noise block should contain varied cells"
+    );
+
+    // Exported PNG contains strictly IHDR, IDAT, IEND chunks (zero metadata/ancillary chunks).
+    let png = encode_png(&noise_crop).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let mut pos = 8usize;
+    let mut chunks = Vec::new();
+    while pos < png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = std::str::from_utf8(&png[pos + 4..pos + 8])
+            .unwrap()
+            .to_owned();
+        chunks.push(kind);
+        pos += 12 + len;
+    }
+    assert_eq!(pos, png.len(), "no trailing data after IEND");
+    assert_eq!(chunks, vec!["IHDR", "IDAT", "IEND"]);
+
+    // Verify volatile zeroization helpers scrub bytes & strings cleanly.
+    let mut secret_buf = vec![0xAAu8; 32];
+    zeroize_bytes(&mut secret_buf);
+    assert!(secret_buf.iter().all(|&b| b == 0));
+    let mut secret_text = "sensitive-token-123".to_owned();
+    zeroize_string(&mut secret_text);
+    assert!(secret_text.is_empty());
+}

@@ -1,8 +1,8 @@
 //! Unified self-drawn Popover Select and Searchable Select components for FloatBean Settings.
 
 use super::{
-    MODES, Menu, PreferencesUi, SCREENS, STYLES, accent, apply_segment_motion, commit, general,
-    green, ink, label, mint, muted,
+    EDGES, MODES, Menu, PreferencesUi, SCREENS, STYLES, accent, apply_segment_motion, commit,
+    general, green, ink, label, mint, muted,
 };
 use crate::{DesktopAppState, DesktopCommandHandler};
 use fb_core::{IslandStyle, Preferences};
@@ -344,6 +344,7 @@ pub(super) fn attach_popover<H: DesktopCommandHandler>(
 ) -> El {
     let trigger_key = match active {
         Menu::Style => "island-style",
+        Menu::Edge => "island-edge",
         Menu::Mode => "island-mode",
         Menu::Placement => "island-screen",
         Menu::Font => "general-interface-font",
@@ -366,6 +367,18 @@ pub(super) fn attach_popover<H: DesktopCommandHandler>(
             ui.value.island.style,
             true,
             |p, v| p.island.style = v,
+        ),
+        Menu::Edge => simple_options_popover::<H, _>(
+            "island-edge",
+            &EDGES,
+            ui.value.island.edge,
+            false,
+            |p, v| {
+                if p.island.edge != v {
+                    p.island.edge = v;
+                    p.island.edge_offset_per_mille = None;
+                }
+            },
         ),
         Menu::Mode => simple_options_popover::<H, _>(
             "island-mode",

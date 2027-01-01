@@ -24,10 +24,10 @@ pub enum IslandState {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IslandStyle {
-    /// Flush against the top screen edge with a flat top and rounded bottom corners.
+    /// Flush against the active screen edge with a flat outer edge and rounded inner corners.
     #[default]
     DockedNotch,
-    /// Suspended below the top screen edge with fully rounded pill corners.
+    /// Suspended inward from the active screen edge with fully rounded pill corners.
     FloatingPill,
 }
 
@@ -49,6 +49,47 @@ impl IslandStyle {
 }
 
 impl fmt::Display for IslandStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Which screen edge the island sits on and slides along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum IslandEdge {
+    /// Top screen edge with horizontal compact capsule layout.
+    #[default]
+    Top,
+    /// Left screen edge with vertical compact capsule layout.
+    Left,
+    /// Right screen edge with vertical compact capsule layout.
+    Right,
+}
+
+impl IslandEdge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "top" => Some(Self::Top),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+impl fmt::Display for IslandEdge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

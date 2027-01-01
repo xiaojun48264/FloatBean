@@ -210,10 +210,15 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         fb_win::island_pointer_hit(display)
     }
     #[cfg(windows)]
+    fn cursor_position() -> Option<(i32, i32)> {
+        fb_win::island_cursor_position()
+    }
+    #[cfg(windows)]
     fn island_environment() -> Option<fb_ui::IslandEnvironment> {
         let env = fb_win::island_environment()?;
         Some(fb_ui::IslandEnvironment {
             displays: env.displays,
+            work_offsets: env.work_offsets,
             pointer: env.pointer,
             foreground: env.foreground,
             fullscreen: env.fullscreen,
@@ -407,6 +412,7 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 | EditorCommand::ApplyBrushStroke { .. }
                 | EditorCommand::MoveAnnotation(..)
                 | EditorCommand::ResizeAnnotation(..)
+                | EditorCommand::UpdateAnnotationStyle { .. }
                 | EditorCommand::DeleteAnnotation(_)
                 | EditorCommand::AddText { .. }
                 | EditorCommand::SetText(_)
@@ -433,7 +439,12 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                     ..
                 }
         );
-        if !terminal_submission {
+        let keep_preview_valid = terminal_submission
+            || matches!(
+                &command,
+                EditorCommand::SetAnnotationStyle(_) | EditorCommand::SetRedactionMode(_)
+            );
+        if !keep_preview_valid {
             valid.store(false, Ordering::Release);
         }
         match self
@@ -574,7 +585,9 @@ pub(crate) fn runtime_worker(
                 let skip_snapshot = matches!(
                     &command,
                     RuntimeCommand::Editor {
-                        command: EditorCommand::SetTool(_),
+                        command: EditorCommand::SetTool(_)
+                            | EditorCommand::SetAnnotationStyle(_)
+                            | EditorCommand::SetRedactionMode(_),
                         ..
                     }
                 );

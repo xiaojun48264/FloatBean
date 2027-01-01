@@ -23,6 +23,31 @@ pub const fn api_version() -> u16 {
     API_VERSION
 }
 
+/// Overwrites every byte in `bytes` with zero using volatile writes and a compiler fence so
+/// the optimizer cannot elide the wipe of sensitive pixel or text buffers.
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Volatile-zeroes all initialized bytes in `buf` and clears it.
+pub fn zeroize_vec(buf: &mut Vec<u8>) {
+    zeroize_bytes(buf.as_mut_slice());
+    buf.clear();
+}
+
+/// Volatile-zeroes the underlying UTF-8 bytes of `text` and clears it.
+pub fn zeroize_string(text: &mut String) {
+    // SAFETY: Writing ASCII `0x00` bytes preserves UTF-8 validity before `clear()`.
+    unsafe {
+        zeroize_bytes(text.as_bytes_mut());
+    }
+    text.clear();
+}
+
 /// One OCR text block positioned in physical pixels relative to the selected crop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextBlock {
@@ -69,6 +94,9 @@ mod tests {
 
 mod contracts;
 pub use contracts::*;
+
+mod annotation;
+pub use annotation::*;
 
 mod island;
 pub use island::*;

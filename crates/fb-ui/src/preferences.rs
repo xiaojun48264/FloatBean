@@ -3,8 +3,8 @@
 use crate::island::{island_top_margin, logo, preview_capsule};
 use crate::{DesktopAppState, DesktopCommandHandler, MonitorView, Shortcut, ShortcutAction};
 use fb_core::{
-    HotkeyPreferences, IslandMetric, IslandMode, IslandPlacementMode, IslandPreferences,
-    IslandStyle, Preferences, UpdateStatus,
+    HotkeyPreferences, IslandEdge, IslandMetric, IslandMode, IslandPlacementMode,
+    IslandPreferences, IslandStyle, Preferences, UpdateStatus,
 };
 use rune::{
     Color, Curve, El, Phase, ScrollSpec, Spring, TextEdit, TextStyle, Tx, col, el, row, text,
@@ -13,6 +13,7 @@ use rune::{
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Style,
+    Edge,
     Mode,
     Placement,
     Font,
@@ -355,8 +356,13 @@ const METRICS: [(IslandMetric, &str); 5] = [
     (IslandMetric::Network, "网络"),
 ];
 const STYLES: [(IslandStyle, &str); 2] = [
-    (IslandStyle::DockedNotch, "贴顶刘海"),
+    (IslandStyle::DockedNotch, "贴边刘海"),
     (IslandStyle::FloatingPill, "悬浮药丸"),
+];
+const EDGES: [(IslandEdge, &str); 3] = [
+    (IslandEdge::Top, "顶部"),
+    (IslandEdge::Left, "左侧"),
+    (IslandEdge::Right, "右侧"),
 ];
 const MODES: [(IslandMode, &str); 3] = [
     (IslandMode::HoverAndLongPress, "悬停或长按"),
@@ -606,9 +612,11 @@ fn preview(ui: &PreferencesUi, reduced: bool) -> El {
         };
     }
     let slide = slide_curve(reduced);
-    let top = island_top_margin(ui.value.island.style);
-    WALLPAPER.with(|pixels| {
-        el().key("island-preview")
+    let margin = island_top_margin(ui.value.island.style);
+    let edge = ui.value.island.edge;
+    WALLPAPER.with(|pixels| match edge {
+        IslandEdge::Top => el()
+            .key("island-preview")
             .w_full()
             .h(80.)
             .pixels(pixels)
@@ -619,10 +627,42 @@ fn preview(ui: &PreferencesUi, reduced: bool) -> El {
                     .w_full()
                     .h(37.)
                     .center()
-                    .absolute(0., top)
+                    .absolute(0., margin)
                     .frame_motion(slide)
                     .child(preview_capsule(&ui.value.island, &ui.monitor)),
-            )
+            ),
+        IslandEdge::Left | IslandEdge::Right => {
+            let cap_h = crate::island_motion::vertical_compact_height(&ui.value.island);
+            let scale = (136. / cap_h).min(1.);
+            let capsule = preview_capsule(&ui.value.island, &ui.monitor)
+                .origin(if edge == IslandEdge::Left { 0. } else { 1. }, 0.5)
+                .scale(scale);
+            let content = if edge == IslandEdge::Left {
+                row()
+                    .key("island-preview-capsule")
+                    .w_full()
+                    .h(156.)
+                    .center_y()
+                    .child(el().w(margin).frame_motion(slide))
+                    .child(capsule)
+                    .child(el().grow(1.))
+            } else {
+                row()
+                    .key("island-preview-capsule")
+                    .w_full()
+                    .h(156.)
+                    .center_y()
+                    .child(el().grow(1.))
+                    .child(capsule)
+                    .child(el().w(margin).frame_motion(slide))
+            };
+            el().key("island-preview")
+                .w_full()
+                .h(156.)
+                .pixels(pixels)
+                .clip_rounded(14.)
+                .child(content)
+        }
     })
 }
 
@@ -634,6 +674,15 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
         .child(el().h(10.))
         .child(metrics::<H>(ui))
         .child(el().h(10.));
+    let position_status = if p.edge_offset_per_mille.is_some() {
+        "已沿边缘调整"
+    } else {
+        match p.edge {
+            IslandEdge::Top => "默认顶部居中",
+            IslandEdge::Left => "默认左侧居中",
+            IslandEdge::Right => "默认右侧居中",
+        }
+    };
     let options = card()
         .child(setting(
             "外观造型",
@@ -693,6 +742,34 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
                 Menu::Placement,
                 ui.menu == Some(Menu::Placement),
             ),
+        ))
+        .child(setting(
+            "灵动岛位置",
+            select::select_trigger::<H>(
+                "island-edge",
+                "灵动岛位置",
+                name(&EDGES, &p.edge),
+                Menu::Edge,
+                ui.menu == Some(Menu::Edge),
+            ),
+        ))
+        .child(setting(
+            "拖拽位置",
+            row()
+                .center_y()
+                .gap(8.)
+                .child(
+                    label(position_status, 13.)
+                        .key("island-position-status")
+                        .color(muted()),
+                )
+                .child(button::<H>(
+                    "island-reset-position",
+                    "重置默认位置",
+                    104.,
+                    p.edge_offset_per_mille.is_some(),
+                    |s, _| s.reset_island_position(),
+                )),
         ));
     group
         .child(options)

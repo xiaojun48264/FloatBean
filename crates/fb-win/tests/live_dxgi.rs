@@ -135,7 +135,7 @@ fn desktop_duplication_live() {
             if let Some(dir) = std::env::var_os("FB_CAPTURE_EVIDENCE") {
                 let crop = EditorSession::new(
                     PixelExtent::new(560, 220),
-                    f.rgba8,
+                    f.rgba8.clone(),
                     RectPx::new(0, 0, 560, 220),
                     Revision::new(1),
                 )

@@ -200,6 +200,10 @@ impl DesktopFrame {
         }
     }
 
+    pub fn zeroize(&mut self) {
+        crate::zeroize_vec(&mut self.rgba8);
+    }
+
     fn has_expected_size(&self) -> bool {
         let Some(pixels) = u64::from(self.width)
             .checked_mul(u64::from(self.height))
@@ -208,6 +212,12 @@ impl DesktopFrame {
             return false;
         };
         usize::try_from(pixels).is_ok_and(|size| size == self.rgba8.len())
+    }
+}
+
+impl Drop for DesktopFrame {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 

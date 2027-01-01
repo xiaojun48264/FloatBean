@@ -4,7 +4,7 @@
 //! settings can be inspected and migrated without bringing serialization dependencies into the
 //! core crate.
 
-use crate::{IslandMode, IslandPlacementMode, IslandStyle, Language};
+use crate::{IslandEdge, IslandMode, IslandPlacementMode, IslandStyle, Language};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,6 +53,8 @@ pub struct IslandPreferences {
     pub hide_during_capture: bool,
     pub reduced_motion: bool,
     pub placement_mode: IslandPlacementMode,
+    pub edge: IslandEdge,
+    pub edge_offset_per_mille: Option<u16>,
 }
 impl Default for IslandPreferences {
     fn default() -> Self {
@@ -66,6 +68,8 @@ impl Default for IslandPreferences {
             hide_during_capture: false,
             reduced_motion: false,
             placement_mode: IslandPlacementMode::PrimaryDisplay,
+            edge: IslandEdge::Top,
+            edge_offset_per_mille: None,
         }
     }
 }
@@ -260,6 +264,13 @@ impl Preferences {
                 "island.primary_metrics must contain one to five unique metrics".into(),
             ));
         }
+        if let Some(offset) = self.island.edge_offset_per_mille
+            && offset > 1000
+        {
+            return Err(SettingsError::Invalid(
+                "island.edge_offset_per_mille must be 0..=1000".into(),
+            ));
+        }
         if !(250..=60_000).contains(&self.monitor.sample_interval_ms) {
             return Err(SettingsError::Invalid(
                 "monitor.sample_interval_ms must be 250..=60000".into(),
@@ -451,8 +462,12 @@ fn serialize_preferences(p: &Preferences) -> String {
             .map(|s| format!("\"{}\"", escape(s)))
             .unwrap_or_else(|| "null".into())
     };
+    let edge_offset = match p.island.edge_offset_per_mille {
+        Some(v) => v.to_string(),
+        None => "null".into(),
+    };
     format!(
-        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"interfaceFont\":{},\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"style\":\"{}\",\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\"}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
+        "{{\"schemaVersion\":{},\"general\":{{\"launchAtLogin\":{},\"interfaceLanguage\":\"{}\",\"interfaceFont\":{},\"autoCheckUpdates\":{}}},\"island\":{{\"primaryMetrics\":[{}],\"style\":\"{}\",\"interactionMode\":\"{}\",\"hoverDelayMs\":{},\"showActivity\":{},\"hideInFullscreen\":{},\"hideDuringCapture\":{},\"reducedMotion\":{},\"placementMode\":\"{}\",\"edge\":\"{}\",\"edgeOffsetPerMille\":{}}},\"monitor\":{{\"cpu\":{},\"gpu\":{},\"memory\":{},\"disk\":{},\"network\":{},\"sampleIntervalMs\":{}}},\"capture\":{{\"rememberDirectory\":{},\"hideWindowsDuringCapture\":{},\"outputFormat\":\"png\"}},\"language\":{{\"source\":\"{}\",\"target\":\"{}\",\"offlineResource\":\"{}\"}},\"hotkeys\":{{\"toggleIsland\":{},\"captureRegion\":{},\"captureTranslation\":{},\"translateSelection\":{}}},\"privacy\":{{\"clearSessionOnExit\":{},\"diagnosticsEnabled\":{}}}}}",
         p.schema_version,
         p.general.launch_at_login,
         escape(&p.general.interface_language),
@@ -467,6 +482,8 @@ fn serialize_preferences(p: &Preferences) -> String {
         p.island.hide_during_capture,
         p.island.reduced_motion,
         p.island.placement_mode,
+        p.island.edge,
+        edge_offset,
         p.monitor.cpu,
         p.monitor.gpu,
         p.monitor.memory,
@@ -630,6 +647,23 @@ fn parse_preferences(root: crate::json::JsonObject<'_>) -> (Preferences, Vec<Str
         match val.as_str().map(IslandPlacementMode::parse) {
             Some(Ok(m)) => p.island.placement_mode = m,
             _ => reset.push("island.placement_mode".into()),
+        }
+    }
+    if let Some(val) = field(root, "island", "edge") {
+        match val.as_str().and_then(IslandEdge::parse) {
+            Some(edge) => p.island.edge = edge,
+            None => reset.push("island.edge".into()),
+        }
+    }
+    if let Some(val) = field(root, "island", "edgeOffsetPerMille") {
+        if val.is_null() {
+            p.island.edge_offset_per_mille = None;
+        } else if let Some(offset) = val.as_u64().and_then(|v| u16::try_from(v).ok())
+            && offset <= 1000
+        {
+            p.island.edge_offset_per_mille = Some(offset);
+        } else {
+            reset.push("island.edge_offset_per_mille".into());
         }
     }
     if let Some(val) = field(root, "island", "style") {

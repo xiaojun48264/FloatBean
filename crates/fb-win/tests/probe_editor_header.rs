@@ -53,7 +53,7 @@ fn editor_header() {
     println!("status={:?}", f.status);
     let crop = EditorSession::new(
         PixelExtent::new(790, 106),
-        f.rgba8,
+        f.rgba8.clone(),
         RectPx::new(0, 0, 790, 106),
         Revision::new(1),
     )

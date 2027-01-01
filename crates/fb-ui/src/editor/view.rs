@@ -292,7 +292,7 @@ fn build_floating_toolbar(
         ),
         (
             "editor-tool-occlusion",
-            "遮挡",
+            "安全擦除",
             theme::ICON_OCCLUDE,
             EditorTool::Occlusion,
         ),
@@ -510,6 +510,196 @@ fn build_floating_toolbar(
     bar = bar.child(submit).child(el().w(6.));
     width += 54.0 + 4.0 + 54.0 + 4.0 + 30.0 + 4.0 + 64.0;
 
+    (bar, width)
+}
+
+fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) -> (El, f32) {
+    let style = state.annotation_style();
+    let mut bar = row()
+        .key("editor-style-subbar")
+        .h(34.0)
+        .radius(10.0)
+        .fill(theme::hud_surface().alpha(0.95))
+        .border(1.0, Color::WHITE.alpha(0.15))
+        .shadow(8.0, 20.0, Color::BLACK.alpha(0.42))
+        .center_y()
+        .child(el().w(8.0));
+    let mut width = 16.0_f32;
+
+    for (idx, thickness) in fb_core::AnnotationThickness::ALL.into_iter().enumerate() {
+        let active = style.thickness == thickness;
+        let label_text = if is_text_context {
+            thickness.text_label()
+        } else {
+            thickness.stroke_label()
+        };
+        let dot_size = match thickness {
+            fb_core::AnnotationThickness::Small => 4.5,
+            fb_core::AnnotationThickness::Medium => 7.5,
+            fb_core::AnnotationThickness::Large => 11.0,
+        };
+        let child = if is_text_context {
+            theme::label(
+                label_text,
+                11.5,
+                600.,
+                if active {
+                    Color::BLACK
+                } else {
+                    theme::hud_ink_primary()
+                },
+            )
+        } else {
+            el().size(dot_size, dot_size)
+                .radius(dot_size * 0.5)
+                .fill(if active { Color::BLACK } else { Color::WHITE })
+        };
+        bar = bar
+            .child(
+                el().key(format!("editor-thickness-{idx}"))
+                    .role("button")
+                    .label(format!(
+                        "{}{}",
+                        if is_text_context { "字号" } else { "粗细" },
+                        label_text
+                    ))
+                    .size(26.0, 26.0)
+                    .radius(7.0)
+                    .center()
+                    .fill(if active {
+                        theme::hud_mint()
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if active {
+                        theme::hud_mint_hover()
+                    } else {
+                        Color::WHITE.alpha(0.12)
+                    })
+                    .cursor(Cursor::Pointer)
+                    .hit()
+                    .child(child)
+                    .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                        tx.instant();
+                        let mut next = s.annotation_style();
+                        next.thickness = thickness;
+                        s.apply_style_selection(next);
+                    }),
+            )
+            .child(el().w(3.0));
+        width += 29.0;
+    }
+
+    bar = bar
+        .child(el().w(3.0))
+        .child(el().size(1.0, 16.0).fill(Color::WHITE.alpha(0.16)))
+        .child(el().w(6.0));
+    width += 10.0;
+
+    for (idx, color) in fb_core::AnnotationColor::PALETTE.into_iter().enumerate() {
+        let active = style.color == color;
+        let swatch = Color::srgba_u8(color.red, color.green, color.blue, 255);
+        bar = bar
+            .child(
+                el().key(format!("editor-color-{idx}"))
+                    .role("button")
+                    .label(if active {
+                        format!("{}，已选中", color.label())
+                    } else {
+                        color.label().to_owned()
+                    })
+                    .size(24.0, 24.0)
+                    .radius(12.0)
+                    .center()
+                    .fill(if active {
+                        Color::WHITE.alpha(0.22)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(Color::WHITE.alpha(0.16))
+                    .border(
+                        if active { 1.5 } else { 0.0 },
+                        if active {
+                            theme::hud_mint()
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .cursor(Cursor::Pointer)
+                    .hit()
+                    .child(
+                        el().size(14.0, 14.0)
+                            .radius(7.0)
+                            .fill(swatch)
+                            .border(1.0, Color::WHITE.alpha(0.45)),
+                    )
+                    .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                        tx.instant();
+                        let mut next = s.annotation_style();
+                        next.color = color;
+                        s.apply_style_selection(next);
+                    }),
+            )
+            .child(el().w(2.0));
+        width += 26.0;
+    }
+
+    bar = bar.child(el().w(6.0));
+    (bar, width)
+}
+
+fn build_redaction_subbar(state: &EditorSnapshot) -> (El, f32) {
+    let mode = state.redaction_mode();
+    let mut bar = row()
+        .key("editor-redaction-subbar")
+        .h(34.0)
+        .radius(10.0)
+        .fill(theme::hud_surface().alpha(0.95))
+        .border(1.0, Color::WHITE.alpha(0.15))
+        .shadow(8.0, 20.0, Color::BLACK.alpha(0.42))
+        .center_y()
+        .child(el().w(8.0));
+    let mut width = 16.0_f32;
+    for (idx, candidate) in fb_core::RedactionMode::ALL.into_iter().enumerate() {
+        let active = mode == candidate;
+        bar = bar
+            .child(
+                bar_button(
+                    if idx == 0 {
+                        "editor-redaction-bg"
+                    } else {
+                        "editor-redaction-noise"
+                    },
+                    candidate.label(),
+                    candidate.label(),
+                    74.0,
+                    26.0,
+                    None,
+                    if active {
+                        PillStyle::ActiveAccent
+                    } else {
+                        PillStyle::Ghost
+                    },
+                )
+                .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
+                    tx.instant();
+                    s.apply_redaction_mode(candidate);
+                }),
+            )
+            .child(el().w(4.0));
+        width += 78.0;
+    }
+    bar = bar
+        .child(el().size(1.0, 14.0).fill(Color::WHITE.alpha(0.16)))
+        .child(el().w(8.0))
+        .child(theme::label(
+            "不可逆像素覆写 · 导出即销毁原像素",
+            11.0,
+            500.,
+            theme::hud_ink_secondary(),
+        ))
+        .child(el().w(10.0));
+    width += 210.0;
     (bar, width)
 }
 
@@ -1040,6 +1230,35 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
             y
         }
     };
+
+    if show_main_toolbar {
+        let selected_mark = if !state.selecting && state.tool() == EditorTool::Select {
+            state
+                .preview_annotations()
+                .iter()
+                .copied()
+                .find(|m| Some(m.id()) == state.selected_mark)
+        } else {
+            None
+        };
+        let show_style_bar = matches!(
+            state.tool(),
+            EditorTool::Rectangle | EditorTool::Arrow | EditorTool::Brush | EditorTool::Text
+        ) || selected_mark.is_some();
+        if show_style_bar {
+            let is_text_context = state.tool() == EditorTool::Text
+                || selected_mark.is_some_and(PreviewAnnotation::is_text);
+            let (style_bar, style_w) = build_annotation_style_subbar(state, is_text_context);
+            let sx = (sel[0] + sel[2] - style_w).clamp(12.0, (vw - style_w - 12.0).max(12.0));
+            let sy = next_float_y(34.0);
+            root = root.child(style_bar.absolute(sx, sy));
+        } else if state.tool() == EditorTool::Occlusion {
+            let (redact_bar, redact_w) = build_redaction_subbar(state);
+            let sx = (sel[0] + sel[2] - redact_w).clamp(12.0, (vw - redact_w - 12.0).max(12.0));
+            let sy = next_float_y(34.0);
+            root = root.child(redact_bar.absolute(sx, sy));
+        }
+    }
 
     if has_overlay_or_translation {
         let (subbar, sub_w) = build_translation_subbar(state, vw - 24.0);

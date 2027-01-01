@@ -1,4 +1,9 @@
-use fb_core::{RectPx, Revision};
+use fb_core::{AnnotationStyle, RectPx, RedactionMode, Revision};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{zeroize_string, zeroize_vec};
 
 /// An opaque RGB colour used for redaction. The alpha channel is always forced to 255.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,12 +38,21 @@ pub struct Annotation {
     pub id: u64,
     pub kind: AnnotationKind,
     pub rect: RectPx,
+    pub style: AnnotationStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OcclusionFill {
+    /// Opaque solid colour (explicit colour or exterior-perimeter sampled background).
+    Solid(MaskColor),
+    /// Opaque cryptographically-independent random noise block (zero correlation with source pixels).
+    RandomNoise { seed: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Occlusion {
     rect: RectPx,
-    color: MaskColor,
+    fill: OcclusionFill,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +150,15 @@ impl MaskedCrop {
     pub fn annotations(&self) -> &[Annotation] {
         &self.annotations
     }
+    pub fn zeroize(&mut self) {
+        zeroize_vec(&mut self.rgba8);
+    }
+}
+
+impl Drop for MaskedCrop {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +177,7 @@ pub struct EditorSession {
     pixels: Option<Vec<u8>>,
     annotations: Vec<Annotation>,
     occlusions: Vec<Occlusion>,
+    unbaked_redactions: bool,
     flattened_edits: bool,
     history: Vec<EditState>,
     history_index: usize,
@@ -168,29 +192,46 @@ pub struct EditorSession {
 impl EditorSession {
     pub fn new(
         extent: crate::PixelExtent,
-        pixels: Vec<u8>,
+        mut pixels: Vec<u8>,
         crop: RectPx,
         revision: Revision,
     ) -> Result<Self, EditError> {
         let Some(area) = extent.checked_area() else {
+            zeroize_vec(&mut pixels);
             return Err(EditError::InvalidPixelBuffer);
         };
         if pixels.len() != area.saturating_mul(4) {
+            zeroize_vec(&mut pixels);
             return Err(EditError::InvalidPixelBuffer);
         }
         if crop.width == 0 || crop.height == 0 {
+            zeroize_vec(&mut pixels);
             return Err(EditError::ZeroAreaSelection);
         }
         if !rect_within_extent(crop, extent) {
+            zeroize_vec(&mut pixels);
             return Err(EditError::OutOfBounds);
         }
-        let crop_width = usize::try_from(crop.width).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let crop_height =
-            usize::try_from(crop.height).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let source_width =
-            usize::try_from(extent.width).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let crop_x = usize::try_from(crop.x).map_err(|_| EditError::InvalidPixelBuffer)?;
-        let crop_y = usize::try_from(crop.y).map_err(|_| EditError::InvalidPixelBuffer)?;
+        let crop_width = usize::try_from(crop.width).map_err(|_| {
+            zeroize_vec(&mut pixels);
+            EditError::InvalidPixelBuffer
+        })?;
+        let crop_height = usize::try_from(crop.height).map_err(|_| {
+            zeroize_vec(&mut pixels);
+            EditError::InvalidPixelBuffer
+        })?;
+        let source_width = usize::try_from(extent.width).map_err(|_| {
+            zeroize_vec(&mut pixels);
+            EditError::InvalidPixelBuffer
+        })?;
+        let crop_x = usize::try_from(crop.x).map_err(|_| {
+            zeroize_vec(&mut pixels);
+            EditError::InvalidPixelBuffer
+        })?;
+        let crop_y = usize::try_from(crop.y).map_err(|_| {
+            zeroize_vec(&mut pixels);
+            EditError::InvalidPixelBuffer
+        })?;
         let mut cropped_pixels =
             vec![0u8; crop_width.saturating_mul(crop_height).saturating_mul(4)];
         for y in 0..crop_height {
@@ -204,6 +245,9 @@ impl EditorSession {
                 &pixels[source_start..source_start + crop_width.saturating_mul(4)],
             );
         }
+        // Immediately wipe the uncropped full-screen buffer so pixels outside the crop
+        // cannot linger in freed heap memory.
+        zeroize_vec(&mut pixels);
         let state = EditState {
             annotations: Vec::new(),
             occlusions: Vec::new(),
@@ -214,6 +258,7 @@ impl EditorSession {
             pixels: Some(cropped_pixels),
             annotations: Vec::new(),
             occlusions: Vec::new(),
+            unbaked_redactions: false,
             flattened_edits: false,
             history: vec![state],
             history_index: 0,
@@ -228,6 +273,9 @@ impl EditorSession {
 
     pub const fn extent(&self) -> crate::PixelExtent {
         self.extent
+    }
+    pub const fn has_unbaked_redactions(&self) -> bool {
+        self.unbaked_redactions && !self.occlusions.is_empty()
     }
     pub const fn crop(&self) -> RectPx {
         self.crop
@@ -250,6 +298,15 @@ impl EditorSession {
         self.invalidation
     }
     pub fn add_annotation(&mut self, kind: AnnotationKind, rect: RectPx) -> Result<u64, EditError> {
+        self.add_annotation_with_style(kind, rect, AnnotationStyle::default())
+    }
+
+    pub fn add_annotation_with_style(
+        &mut self,
+        kind: AnnotationKind,
+        rect: RectPx,
+        style: AnnotationStyle,
+    ) -> Result<u64, EditError> {
         self.ensure_active()?;
         if rect.width == 0 || rect.height == 0 {
             return Err(EditError::ZeroAreaSelection);
@@ -269,9 +326,32 @@ impl EditorSession {
         }
         let id = self.next_annotation_id;
         self.next_annotation_id = self.next_annotation_id.saturating_add(1);
-        self.annotations.push(Annotation { id, kind, rect });
+        self.annotations.push(Annotation {
+            id,
+            kind,
+            rect,
+            style,
+        });
         self.commit_edit(InvalidationReason::AnnotationChanged);
         Ok(id)
+    }
+
+    pub fn update_annotation_style(
+        &mut self,
+        id: u64,
+        style: AnnotationStyle,
+    ) -> Result<(), EditError> {
+        self.ensure_active()?;
+        let mark = self
+            .annotations
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(EditError::OutOfBounds)?;
+        if mark.style != style {
+            mark.style = style;
+            self.commit_edit(InvalidationReason::AnnotationChanged);
+        }
+        Ok(())
     }
 
     pub fn add_occlusion(&mut self, rect: RectPx, color: MaskColor) -> Result<(), EditError> {
@@ -282,9 +362,64 @@ impl EditorSession {
         if !rect_within_extent(rect, self.extent) {
             return Err(EditError::OutOfBounds);
         }
-        self.occlusions.push(Occlusion { rect, color });
+        self.occlusions.push(Occlusion {
+            rect,
+            fill: OcclusionFill::Solid(color),
+        });
+        self.unbaked_redactions = true;
         self.commit_edit(InvalidationReason::OcclusionChanged);
         Ok(())
+    }
+
+    /// Add a strictly non-reversible redaction using either exterior-perimeter background
+    /// sampling (never reading interior pixels) or entropy-seeded opaque random noise.
+    pub fn add_redaction(&mut self, rect: RectPx, mode: RedactionMode) -> Result<(), EditError> {
+        self.ensure_active()?;
+        if rect.width == 0 || rect.height == 0 {
+            return Err(EditError::ZeroAreaSelection);
+        }
+        if !rect_within_extent(rect, self.extent) {
+            return Err(EditError::OutOfBounds);
+        }
+        let fill = match mode {
+            RedactionMode::BackgroundFill => {
+                let pixels = self.pixels.as_ref().ok_or(EditError::Cancelled)?;
+                let color =
+                    sample_exterior_background_color(pixels, self.extent, rect, &self.occlusions);
+                OcclusionFill::Solid(color)
+            }
+            RedactionMode::RandomNoise => OcclusionFill::RandomNoise {
+                seed: generate_redaction_seed(),
+            },
+        };
+        self.occlusions.push(Occlusion { rect, fill });
+        self.unbaked_redactions = true;
+        self.commit_edit(InvalidationReason::OcclusionChanged);
+        Ok(())
+    }
+
+    /// Destructively bakes all active redactions directly into the owned pixel buffer and
+    /// discards any undo history that could resurrect pre-redaction pixels, while keeping
+    /// the redaction layer pinned on top of annotations for subsequent redraws. Returns `true`
+    /// when one or more unbaked redactions were committed.
+    pub fn commit_redactions_destructively(&mut self) -> bool {
+        if !self.unbaked_redactions || self.occlusions.is_empty() {
+            return false;
+        }
+        if let Some(pixels) = self.pixels.as_mut() {
+            apply_masks(pixels, self.extent, &self.occlusions);
+        }
+        self.unbaked_redactions = false;
+        self.flattened_edits = true;
+        self.history = vec![EditState {
+            annotations: self.annotations.clone(),
+            occlusions: self.occlusions.clone(),
+        }];
+        self.history_index = 0;
+        if let Some(mut result) = self.language_result.take() {
+            zeroize_string(&mut result.text);
+        }
+        true
     }
 
     pub fn move_annotation(&mut self, id: u64, x: i32, y: i32) -> Result<(), EditError> {
@@ -399,7 +534,9 @@ impl EditorSession {
     }
 
     pub fn clear_language_result(&mut self) {
-        self.language_result = None;
+        if let Some(mut result) = self.language_result.take() {
+            zeroize_string(&mut result.text);
+        }
     }
     pub fn language_result(&self) -> Option<&LanguageResult> {
         self.language_result.as_ref()
@@ -410,9 +547,9 @@ impl EditorSession {
     /// cannot be applied to the newly selected pixels.
     pub fn select_crop(&mut self, selection: RectPx) -> Result<(), EditError> {
         self.ensure_active()?;
-        let crop = self.masked_crop()?;
+        let mut crop = self.masked_crop()?;
         let pixels = if crop.annotations.is_empty() {
-            crop.rgba8
+            std::mem::take(&mut crop.rgba8)
         } else {
             crate::CompositeRequest::new(crop, self.revision)
                 .and_then(crate::CompositeRequest::render)
@@ -446,11 +583,15 @@ impl EditorSession {
     }
 
     pub fn cancel(&mut self, reason: InvalidationReason) {
-        self.pixels = None;
+        if let Some(mut pixels) = self.pixels.take() {
+            zeroize_vec(&mut pixels);
+        }
         self.annotations.clear();
         self.occlusions.clear();
         self.history.clear();
-        self.language_result = None;
+        if let Some(mut result) = self.language_result.take() {
+            zeroize_string(&mut result.text);
+        }
         self.invalidation = Some(reason);
         self.cancelled = true;
     }
@@ -482,6 +623,8 @@ impl EditorSession {
         };
         self.annotations = state.annotations.clone();
         self.occlusions = state.occlusions.clone();
+        self.unbaked_redactions =
+            self.history_index > 0 && self.occlusions != self.history[0].occlusions;
         self.bump_revision(reason);
     }
 
@@ -489,10 +632,128 @@ impl EditorSession {
         self.revision = self.revision.next();
         if reason != InvalidationReason::AnnotationChanged {
             self.language_revision = self.revision;
-            self.language_result = None;
+            if let Some(mut result) = self.language_result.take() {
+                zeroize_string(&mut result.text);
+            }
         }
         self.invalidation = Some(reason);
     }
+}
+
+impl Drop for EditorSession {
+    fn drop(&mut self) {
+        if let Some(mut pixels) = self.pixels.take() {
+            zeroize_vec(&mut pixels);
+        }
+        if let Some(mut result) = self.language_result.take() {
+            zeroize_string(&mut result.text);
+        }
+    }
+}
+
+fn rect_contains_point(rect: RectPx, x: i32, y: i32) -> bool {
+    x >= rect.x
+        && y >= rect.y
+        && x < rect.x.saturating_add(rect.width as i32)
+        && y < rect.y.saturating_add(rect.height as i32)
+}
+
+/// Samples a solid opaque background colour strictly from a 2-pixel ring *outside* `rect`
+/// (excluding any pixel inside `rect` or inside prior redactions). Zero interior pixels are
+/// ever inspected, guaranteeing zero mutual information with the redacted region.
+fn sample_exterior_background_color(
+    pixels: &[u8],
+    extent: crate::PixelExtent,
+    rect: RectPx,
+    existing: &[Occlusion],
+) -> MaskColor {
+    let w = extent.width as i32;
+    let h = extent.height as i32;
+    let stride = extent.width as usize;
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x.saturating_add(rect.width as i32);
+    let y1 = rect.y.saturating_add(rect.height as i32);
+    let mut reds = Vec::new();
+    let mut greens = Vec::new();
+    let mut blues = Vec::new();
+
+    let mut push_sample = |sx: i32, sy: i32| {
+        if sx < 0 || sy < 0 || sx >= w || sy >= h {
+            return;
+        }
+        if rect_contains_point(rect, sx, sy)
+            || existing.iter().any(|o| rect_contains_point(o.rect, sx, sy))
+        {
+            return;
+        }
+        let idx = (sy as usize * stride + sx as usize) * 4;
+        if idx + 4 <= pixels.len() {
+            reds.push(pixels[idx]);
+            greens.push(pixels[idx + 1]);
+            blues.push(pixels[idx + 2]);
+        }
+    };
+
+    for ring in 1..=2 {
+        let top = y0 - ring;
+        let bottom = y1 - 1 + ring;
+        for sx in (x0 - ring)..=(x1 - 1 + ring) {
+            push_sample(sx, top);
+            push_sample(sx, bottom);
+        }
+        let left = x0 - ring;
+        let right = x1 - 1 + ring;
+        for sy in y0..y1 {
+            push_sample(left, sy);
+            push_sample(right, sy);
+        }
+    }
+
+    if reds.is_empty() {
+        return MaskColor::new(18, 20, 24);
+    }
+    reds.sort_unstable();
+    greens.sort_unstable();
+    blues.sort_unstable();
+    let mid = reds.len() / 2;
+    MaskColor::new(reds[mid], greens[mid], blues[mid])
+}
+
+/// Generates an unpredictable 64-bit seed solely from OS-backed `RandomState` entropy and a
+/// monotonic counter, completely independent of any screenshot pixels.
+fn generate_redaction_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let state = RandomState::new();
+    let mut hasher = state.build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(elapsed.as_nanos());
+    }
+    hasher.finish()
+}
+
+/// Pure SplitMix64 mixing function for opaque, source-independent noise blocks.
+fn noise_block_rgba(seed: u64, bx: u32, by: u32) -> [u8; 4] {
+    let mut z = seed
+        ^ (u64::from(bx).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ (u64::from(by).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    // Neutral monochrome-slate opaque noise with slight tonal variation: unmistakably
+    // redacted, visually clean, and completely uncorrelated with underlying pixels.
+    let base = 36u8.wrapping_add(((z & 0xFF) as u16 * 176 / 255) as u8);
+    let tint_r = ((z >> 8) & 0x07) as u8;
+    let tint_b = ((z >> 11) & 0x07) as u8;
+    [
+        base.saturating_add(tint_r).min(228),
+        base,
+        base.saturating_add(tint_b).min(228),
+        255,
+    ]
 }
 
 fn rect_within_extent(rect: RectPx, extent: crate::PixelExtent) -> bool {
@@ -505,16 +766,38 @@ fn rect_within_extent(rect: RectPx, extent: crate::PixelExtent) -> bool {
 }
 
 fn apply_masks(output: &mut [u8], extent: crate::PixelExtent, masks: &[Occlusion]) {
+    const NOISE_CELL: u32 = 4;
     let stride = extent.width as usize;
     for mask in masks {
         let rect = mask.rect;
-        for y in rect.y as usize..rect.y as usize + rect.height as usize {
-            let start = (y * stride + rect.x as usize) * 4;
-            for pixel in output[start..start + rect.width as usize * 4]
-                .as_chunks_mut::<4>()
-                .0
-            {
-                pixel.copy_from_slice(&mask.color.rgba());
+        match mask.fill {
+            OcclusionFill::Solid(color) => {
+                let rgba = color.rgba();
+                for y in rect.y as usize..rect.y as usize + rect.height as usize {
+                    let start = (y * stride + rect.x as usize) * 4;
+                    for pixel in output[start..start + rect.width as usize * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        pixel.copy_from_slice(&rgba);
+                    }
+                }
+            }
+            OcclusionFill::RandomNoise { seed } => {
+                for ly in 0..rect.height {
+                    let y = rect.y as usize + ly as usize;
+                    let by = ly / NOISE_CELL;
+                    let start = (y * stride + rect.x as usize) * 4;
+                    for (lx, pixel) in output[start..start + rect.width as usize * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let bx = (lx as u32) / NOISE_CELL;
+                        pixel.copy_from_slice(&noise_block_rgba(seed, bx, by));
+                    }
+                }
             }
         }
     }

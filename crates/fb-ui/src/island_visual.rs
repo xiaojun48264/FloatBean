@@ -2,9 +2,9 @@
 use super::*;
 use crate::island_motion::{
     SPRING_ACTIVITY_ENTER, SPRING_ACTIVITY_EXIT, SPRING_COLLAPSE, SPRING_EXPAND, SPRING_HOVER,
-    extra_width,
+    VERTICAL_COMPACT_W, extra_width, vertical_cell_height, vertical_compact_height,
 };
-use fb_core::{IslandMetric, IslandMode, IslandPreferences, IslandStyle};
+use fb_core::{IslandEdge, IslandMetric, IslandMode, IslandPreferences, IslandStyle};
 use rune::{
     Anim, AnimExt, Curve, Easing, FillRule, LineCap, LoopSpec, Path, Shape, ShapeGradient, Spring,
     TextStyle, Transition, Tx, canvas,
@@ -163,10 +163,82 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
     }
     body
 }
+
+fn vertical_capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
+    let count = prefs.primary_metrics.len().clamp(1, 5);
+    let cell_h = vertical_cell_height(count);
+    let total_h = vertical_compact_height(prefs);
+    let mut body = el().size(VERTICAL_COMPACT_W, total_h).child(
+        logo(20.)
+            .absolute((VERTICAL_COMPACT_W - 20.) / 2., 10.)
+            .key("island-logo"),
+    );
+    for (pos, metric) in prefs.primary_metrics.iter().copied().take(5).enumerate() {
+        let i = metric_id(metric);
+        let tint = [mint(), mint(), blue(), orange(), blue()][i];
+        let value = reading(m, i);
+        let y = 36. + pos as f32 * cell_h;
+        if pos > 0 {
+            let key = if pos == 1 {
+                "island-divider".into()
+            } else {
+                format!("island-divider-{pos}")
+            };
+            body = body.child(
+                el().key(key)
+                    .absolute(16., y)
+                    .size(32., 1.)
+                    .fill(Color::WHITE.alpha(0.20)),
+            );
+        }
+        let label_size = if count >= 5 { 10. } else { 10.5 };
+        let value_size = if value.len() >= 7 {
+            9.5
+        } else if value.len() > 5 {
+            10.5
+        } else if value.len() >= 4 {
+            11.5
+        } else {
+            12.5
+        };
+        let key = [
+            "island-cpu",
+            "island-memory",
+            "island-gpu",
+            "island-disk",
+            "island-network",
+        ][i];
+        body = body.child(
+            col()
+                .key(key)
+                .absolute(4., y + 2.)
+                .size(VERTICAL_COMPACT_W - 8., cell_h - 4.)
+                .center()
+                .gap(1.5)
+                .child(label(METRIC_LABELS[i], label_size, 720., tint))
+                .child(
+                    reading_label(value, value_size, 500.)
+                        .key(format!("{key}-value"))
+                        .truncate(),
+                ),
+        );
+    }
+    body
+}
+
+fn compact_capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
+    if prefs.edge.is_vertical() {
+        vertical_capsule(prefs, m)
+    } else {
+        capsule(prefs, m)
+    }
+}
+
 pub(crate) fn preview_capsule(prefs: &IslandPreferences, monitor: &MonitorView) -> El {
-    capsule(prefs, monitor)
+    let radius = if prefs.edge.is_vertical() { 22. } else { 18.5 };
+    compact_capsule(prefs, monitor)
         .fill(Color::BLACK)
-        .corners(SurfaceCorners::from(prefs.style).radii(18.5))
+        .corners(effective_corners(prefs.style, prefs.edge).radii(radius))
 }
 fn action(key: &str, width: f32, height: f32, action: MonitorAction) -> El {
     el().key(key.to_owned())
@@ -278,52 +350,71 @@ fn completion(message: &str) -> El {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SurfaceCorners {
     All,
-    BottomOnly,
-}
-
-impl From<IslandStyle> for SurfaceCorners {
-    fn from(style: IslandStyle) -> Self {
-        match style {
-            IslandStyle::DockedNotch => Self::BottomOnly,
-            IslandStyle::FloatingPill => Self::All,
-        }
-    }
+    FlatTop,
+    FlatLeft,
+    FlatRight,
 }
 
 impl SurfaceCorners {
     const fn radii(self, r: f32) -> [f32; 4] {
         match self {
             Self::All => [r, r, r, r],
-            Self::BottomOnly => [0., 0., r, r],
+            Self::FlatTop => [0., 0., r, r],
+            Self::FlatLeft => [0., r, r, 0.],
+            Self::FlatRight => [r, 0., 0., r],
         }
+    }
+}
+
+fn effective_corners(style: IslandStyle, edge: IslandEdge) -> SurfaceCorners {
+    match style {
+        IslandStyle::FloatingPill => SurfaceCorners::All,
+        IslandStyle::DockedNotch => match edge {
+            IslandEdge::Top => SurfaceCorners::FlatTop,
+            IslandEdge::Left => SurfaceCorners::FlatLeft,
+            IslandEdge::Right => SurfaceCorners::FlatRight,
+        },
     }
 }
 
 fn hit_bands(w: f32, h: f32, r: f32, corners: SurfaceCorners) -> El {
     let mut layer = el().size(w, h).instant_changes();
-    let round_top = corners == SurfaceCorners::All;
-    let r = r.min(h / 2.).min(w / 2.).max(0.);
-    if r > 0. {
-        let bands = 10;
-        let band_h = r / bands as f32;
+    let [tl, tr, br, bl] = corners.radii(r.min(h / 2.).min(w / 2.).max(0.));
+    let top_r = tl.max(tr);
+    let bottom_r = bl.max(br);
+    let bands = 10;
+    if top_r > 0. {
+        let band_h = top_r / bands as f32;
         for i in 0..bands {
-            let y = r * i as f32 / bands as f32;
-            let inset = r - (r * r - (r - y).powi(2)).max(0.).sqrt();
-            let width = (w - 2. * inset).max(1.);
-            if round_top {
-                layer = layer.child(el().absolute(inset, y).size(width, band_h).hit());
-            }
+            let y = top_r * i as f32 / bands as f32;
+            let inset = top_r - (top_r * top_r - (top_r - y).powi(2)).max(0.).sqrt();
+            let left = if tl > 0. { inset } else { 0. };
+            let right = if tr > 0. { inset } else { 0. };
+            let width = (w - left - right).max(1.);
+            layer = layer.child(el().absolute(left, y).size(width, band_h).hit());
+        }
+    }
+    if bottom_r > 0. {
+        let band_h = bottom_r / bands as f32;
+        for i in 0..bands {
+            let y = bottom_r * i as f32 / bands as f32;
+            let inset = bottom_r
+                - (bottom_r * bottom_r - (bottom_r - y).powi(2))
+                    .max(0.)
+                    .sqrt();
+            let left = if bl > 0. { inset } else { 0. };
+            let right = if br > 0. { inset } else { 0. };
+            let width = (w - left - right).max(1.);
             layer = layer.child(
-                el().absolute(inset, h - y - band_h)
+                el().absolute(left, h - y - band_h)
                     .size(width, band_h)
                     .hit(),
             );
         }
     }
-    let top_y = if round_top { r } else { 0. };
-    let flat_h = h - r - top_y;
+    let flat_h = h - top_r - bottom_r;
     if flat_h > 0. {
-        layer = layer.child(el().absolute(0., top_y).size(w, flat_h).hit());
+        layer = layer.child(el().absolute(0., top_r).size(w, flat_h).hit());
     }
     layer
 }
@@ -340,12 +431,19 @@ fn styled_surface(w: f32, h: f32, r: f32, corners: SurfaceCorners) -> El {
 pub(crate) fn island_window_view(s: &IslandOverlayState, _: &mut Cx<IslandOverlayState>) -> El {
     let (width, height) = super::ISLAND_CANVAS;
     let (surface, size, frame_anim) = island_surface_with_motion(s);
-    let extra = extra_width(&s.prefs);
-    let inset = (width - extra - super::island_window_size((size.0 - extra, size.1)).0) / 2.;
+    let (inset_x, inset_y) = match s.prefs.edge {
+        IslandEdge::Top => {
+            let extra = extra_width(&s.prefs);
+            let x = (width - extra - super::island_window_size((size.0 - extra, size.1)).0) / 2.;
+            (x, 0.)
+        }
+        IslandEdge::Left => (0., (height - size.1) / 2.),
+        IslandEdge::Right => (width - size.0, (height - size.1) / 2.),
+    };
     // Only the rounded surface contributes native input regions.
     let mut host = el()
         .size(width, height)
-        .child(surface.absolute(inset, 0.).frame_motion(frame_anim));
+        .child(surface.absolute(inset_x, inset_y).frame_motion(frame_anim));
     if s.frame.is_none() && !s.expanded {
         // Rune resolves Windows fallback fonts asynchronously. Shape the
         // overview's Chinese labels while compact so the first expand frame
@@ -374,6 +472,19 @@ fn island_surface_with_motion(s: &IslandOverlayState) -> (El, (f32, f32), Anim) 
         return (el, size, Anim::INSTANT);
     }
     island_surface_live(s)
+}
+
+fn surface_radius(face: crate::island_motion::Face, vertical: bool, h: f32) -> f32 {
+    use crate::island_motion::Face;
+    if vertical {
+        match face {
+            Face::Overview => 50.,
+            Face::Completed => 23.,
+            Face::Compact | Face::Hovered | Face::Progress => 22.,
+        }
+    } else {
+        (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.))
+    }
 }
 
 fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
@@ -421,18 +532,26 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
         surface_spring.into()
     };
 
-    let extra = extra_width(&s.prefs);
-    let (w, h) = face.sized(extra);
-    let compact_w = Face::Compact.sized(extra).0;
-    let body_w = if busy { compact_w } else { w };
-    let radius = (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.));
+    let edge = s.prefs.edge;
+    let vertical = edge.is_vertical();
+    let (w, h) = face.sized_for(&s.prefs);
+    let (compact_w, compact_h) = Face::Compact.sized_for(&s.prefs);
+    let (body_w, body_h) = if busy { (compact_w, compact_h) } else { (w, h) };
+    let radius = surface_radius(face, vertical, h);
+
+    let face_placement = |fw: f32, fh: f32| match edge {
+        IslandEdge::Top => ((ANCHOR_W - fw) / 2., 0., (0.5, 0.)),
+        IslandEdge::Left => (0., (ANCHOR_H - fh) / 2., (0., 0.5)),
+        IslandEdge::Right => (ANCHOR_W - fw, (ANCHOR_H - fh) / 2., (1., 0.5)),
+    };
 
     let face_content = if let Some(value) = complete {
+        let (fx, fy, (ox, oy)) = face_placement(265., 46.);
         let base = el()
             .key("island-face-completion")
-            .absolute((ANCHOR_W - 265.) / 2., 0.)
+            .absolute(fx, fy)
             .size(265., 46.)
-            .origin(0.5, 0.)
+            .origin(ox, oy)
             .mount_whole()
             .child(completion(value));
         if fade {
@@ -457,11 +576,12 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
         } else {
             overview(s)
         };
+        let (fx, fy, (ox, oy)) = face_placement(ANCHOR_W, ANCHOR_H);
         let base = el()
             .key("island-face-overview")
-            .absolute(0., 0.)
+            .absolute(fx, fy)
             .size(ANCHOR_W, ANCHOR_H)
-            .origin(0.5, 0.)
+            .origin(ox, oy)
             .mount_whole()
             .child(content);
         if fade {
@@ -481,13 +601,14 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
                 .enter_delay(0.04)
         }
     } else {
+        let (fx, fy, (ox, oy)) = face_placement(compact_w, compact_h);
         let base = el()
             .key("island-face-compact")
-            .absolute((ANCHOR_W - compact_w) / 2., 0.)
-            .size(compact_w, 37.)
-            .origin(0.5, 0.)
+            .absolute(fx, fy)
+            .size(compact_w, compact_h)
+            .origin(ox, oy)
             .mount_whole()
-            .child(capsule(&s.prefs, &s.monitor));
+            .child(compact_capsule(&s.prefs, &s.monitor));
         if fade {
             let f = Curve::ease_in_out(0.12);
             base.transition(Transition::opacity())
@@ -506,18 +627,24 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
         }
     };
 
-    // Pin the content anchor to the capsule's horizontal centre on the exact same
-    // spring as `island-surface` and `island-body`, so content never drifts sideways
+    // Pin the content anchor relative to the active edge on the exact same
+    // spring as `island-surface` and `island-body`, so content never drifts
     // through expansion, overshoot, or mid-flight reversals.
+    let (anchor_x, anchor_y) = match edge {
+        IslandEdge::Top => ((body_w - ANCHOR_W) / 2., 0.),
+        IslandEdge::Left => (0., (body_h - ANCHOR_H) / 2.),
+        IslandEdge::Right => (body_w - ANCHOR_W, (body_h - ANCHOR_H) / 2.),
+    };
     let anchor = el()
         .key("island-anchor")
-        .absolute((body_w - ANCHOR_W) / 2., 0.)
+        .absolute(anchor_x, anchor_y)
         .size(ANCHOR_W, ANCHOR_H)
         .token_motion(Spring::SMOOTH)
         .frame_motion(frame_anim)
         .child(face_content);
 
-    let body = styled_surface(body_w, h, radius, s.prefs.style.into())
+    let corners = effective_corners(s.prefs.style, edge);
+    let body = styled_surface(body_w, body_h, radius, corners)
         .key("island-body")
         .motion(surface_spring)
         .frame_motion(frame_anim)
@@ -529,11 +656,55 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
         .motion(surface_spring)
         .frame_motion(frame_anim)
         .on_hover_change(hover)
+        .on_drag(|s: &mut IslandOverlayState, drag, tx: &mut Tx| {
+            if drag.cancelled() {
+                if s.dragging {
+                    s.dragging = false;
+                    send(s, MonitorAction::DragEnd(true));
+                }
+                return;
+            }
+            match drag.phase {
+                rune::Phase::Down => {
+                    s.dragging = false;
+                }
+                rune::Phase::Move => {
+                    let axis_delta = if s.prefs.edge.is_vertical() {
+                        drag.dy.abs()
+                    } else {
+                        drag.dx.abs()
+                    };
+                    if !s.dragging && axis_delta >= 4.0 {
+                        s.dragging = true;
+                        send(s, MonitorAction::DragStart);
+                    }
+                    if s.dragging {
+                        tx.instant();
+                        send(s, MonitorAction::DragMove(drag.dx, drag.dy));
+                    }
+                }
+                rune::Phase::Up => {
+                    if s.dragging {
+                        s.dragging = false;
+                        send(s, MonitorAction::DragEnd(false));
+                    }
+                }
+            }
+        })
         .child(body.absolute(0., 0.));
 
+    if s.dragging {
+        root = root.cursor(rune::Cursor::Grabbing);
+    }
+
     if busy {
+        let (ring_x, ring_y) = if vertical {
+            ((body_w - 37.) / 2., h - 37.)
+        } else {
+            (w - 37., 0.)
+        };
         let ring = progress(s, 37., !fade)
-            .absolute(w - 37., 0.)
+            .absolute(ring_x, ring_y)
             .frame_motion(frame_anim);
         let ring = if fade {
             let f = Curve::ease_in_out(0.12);
@@ -559,7 +730,11 @@ fn island_surface_live(s: &IslandOverlayState) -> (El, (f32, f32), Anim) {
 
     if !s.expanded && s.prefs.interaction_mode != IslandMode::Hover {
         root = root
-            .on_long_press(|s: &mut IslandOverlayState, _, _: &mut Tx| send(s, MonitorAction::Open))
+            .on_long_press(|s: &mut IslandOverlayState, _, _: &mut Tx| {
+                if !s.dragging {
+                    send(s, MonitorAction::Open);
+                }
+            })
             .long_press_delay(std::time::Duration::from_millis(
                 fb_core::LONG_PRESS_DELAY_MS,
             ));
@@ -584,8 +759,9 @@ fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (
     } else {
         Face::Compact
     };
+    let vertical = s.prefs.edge.is_vertical();
     let extra = extra_width(&s.prefs);
-    let radius = (h / 2.).min(23. + (h - 46.).max(0.) * (27. / 251.));
+    let radius = surface_radius(face, vertical, h);
     let content = if let Some(value) = complete {
         completion(value)
     } else if s.expanded {
@@ -595,39 +771,52 @@ fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (
             overview(s)
         }
     } else {
-        capsule(&s.prefs, &s.monitor)
+        compact_capsule(&s.prefs, &s.monitor)
     };
     let fade = s.animation == IslandAnimation::Fade;
-    let sliding = s.prefs.show_activity
+    let sliding = !vertical
+        && s.prefs.show_activity
         && !fade
         && !s.expanded
         && complete.is_none()
         && h == Face::Compact.sized(extra).1
         && w > Face::Compact.sized(extra).0
         && w <= Face::Progress.sized(extra).0;
-    let body_w = if sliding {
-        Face::Compact.sized(extra).0
+    let (body_w, body_h) = if sliding {
+        (Face::Compact.sized(extra).0, h)
+    } else if busy && vertical {
+        (w, (h - 43. * s.opacity).max(1.))
     } else if busy {
-        w - 43. * s.opacity
+        (w - 43. * s.opacity, h)
     } else {
-        w
+        (w, h)
     };
     let (content_w, content_h) = if busy {
-        Face::Compact.sized(extra)
+        Face::Compact.sized_for(&s.prefs)
     } else {
-        face.sized(extra)
+        face.sized_for(&s.prefs)
     };
-    let fit = (body_w / content_w).min(h / content_h);
+    let fit = (body_w / content_w).min(body_h / content_h);
     let zoom = if s.expanded { fit } else { fit.min(1.) };
-    let body = styled_surface(body_w, h, radius, s.prefs.style.into())
-        .key("island-body")
-        .child(
-            content
-                .absolute((body_w - content_w) / 2., 0.)
-                .origin(0.5, 0.)
-                .scale(zoom)
-                .opacity(if fade || sliding { 1. } else { s.opacity }),
-        );
+    let content_y = if vertical {
+        (body_h - content_h) / 2.
+    } else {
+        0.
+    };
+    let body = styled_surface(
+        body_w,
+        body_h,
+        radius,
+        effective_corners(s.prefs.style, s.prefs.edge),
+    )
+    .key("island-body")
+    .child(
+        content
+            .absolute((body_w - content_w) / 2., content_y)
+            .origin(0.5, if vertical { 0.5 } else { 0. })
+            .scale(zoom)
+            .opacity(if fade || sliding { 1. } else { s.opacity }),
+    );
     let mut root = el()
         .key("island-surface")
         .size(w, h)
@@ -643,9 +832,14 @@ fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (
     };
     if scale > 0.15 {
         let diameter = 37. * scale;
+        let (ring_x, ring_y) = if vertical {
+            ((body_w - diameter) / 2., h - diameter)
+        } else {
+            (w - diameter, (37. - diameter) / 2.)
+        };
         root = root.child(
             progress(s, diameter, false)
-                .absolute(w - diameter, (37. - diameter) / 2.)
+                .absolute(ring_x, ring_y)
                 .opacity(if sliding {
                     scale
                 } else if fade {
@@ -657,7 +851,11 @@ fn island_surface_snapshot(s: &IslandOverlayState, (w, h): (f32, f32)) -> (El, (
     }
     if !s.expanded && s.prefs.interaction_mode != IslandMode::Hover {
         root = root
-            .on_long_press(|s: &mut IslandOverlayState, _, _: &mut Tx| send(s, MonitorAction::Open))
+            .on_long_press(|s: &mut IslandOverlayState, _, _: &mut Tx| {
+                if !s.dragging {
+                    send(s, MonitorAction::Open);
+                }
+            })
             .long_press_delay(std::time::Duration::from_millis(
                 fb_core::LONG_PRESS_DELAY_MS,
             ));

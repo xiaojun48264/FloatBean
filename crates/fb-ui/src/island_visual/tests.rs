@@ -462,3 +462,162 @@ fn escape_requires_active_keys_and_dismisses_one_layer_at_a_time() {
         1
     );
 }
+#[test]
+fn pointer_drag_emits_drag_actions_on_all_edges_in_compact_and_expanded_states() {
+    let (cw, ch) = super::super::ISLAND_CANVAS;
+    let cases = [
+        (IslandEdge::Top, false, cw / 2., 18., 24., 0.),
+        (IslandEdge::Top, true, cw / 2., 22., 24., 0.),
+        (IslandEdge::Left, false, 32., ch / 2., 0., 28.),
+        (IslandEdge::Left, true, 250., 26., 0., 28.),
+        (IslandEdge::Right, false, cw - 32., ch / 2., 0., 28.),
+        (IslandEdge::Right, true, 260., 26., 0., 28.),
+    ];
+    for (edge, expanded, start_x, start_y, dx, dy) in cases {
+        let (tx, actions) = mpsc::channel();
+        let mut state = IslandOverlayState {
+            expanded,
+            ..Default::default()
+        };
+        state.prefs.edge = edge;
+        state.control.0 = Some(Arc::new(move |action| {
+            let _ = tx.send(action);
+        }));
+        let mut rt = Runtime::new(state, island_window_view, (cw, ch), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.pointer_down(start_x, start_y);
+        rt.frame(0.016);
+        rt.pointer_move(start_x + dx, start_y + dy);
+        rt.frame(0.016);
+        rt.pointer_up(start_x + dx, start_y + dy);
+        rt.frame(0.016);
+        let events: Vec<_> = actions.try_iter().collect();
+        assert!(
+            events.iter().any(|a| matches!(a, MonitorAction::DragStart)),
+            "edge={edge} expanded={expanded}: missing DragStart in {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|a| matches!(a, MonitorAction::DragMove(..))),
+            "edge={edge} expanded={expanded}: missing DragMove in {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|a| matches!(a, MonitorAction::DragEnd(false))),
+            "edge={edge} expanded={expanded}: missing DragEnd in {events:?}"
+        );
+    }
+}
+
+#[test]
+fn clicking_without_dragging_never_emits_drag_actions() {
+    let (cw, ch) = super::super::ISLAND_CANVAS;
+    for (edge, x, y) in [
+        (IslandEdge::Top, cw / 2., 18.),
+        (IslandEdge::Left, 32., ch / 2.),
+        (IslandEdge::Right, cw - 32., ch / 2.),
+    ] {
+        let (tx, actions) = mpsc::channel();
+        let mut state = IslandOverlayState::default();
+        state.prefs.edge = edge;
+        state.control.0 = Some(Arc::new(move |action| {
+            let _ = tx.send(action);
+        }));
+        let mut rt = Runtime::new(state, island_window_view, (cw, ch), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_move(x + 2., y + 2.);
+        rt.frame(0.016);
+        rt.pointer_up(x + 2., y + 2.);
+        rt.frame(0.016);
+        let events: Vec<_> = actions.try_iter().collect();
+        assert!(
+            !events.iter().any(|a| matches!(
+                a,
+                MonitorAction::DragStart | MonitorAction::DragMove(..) | MonitorAction::DragEnd(..)
+            )),
+            "edge={edge}: non-drag click must not emit drag actions: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn side_edges_render_vertical_compact_layout_with_edge_docked_corners() {
+    let (cw, ch) = super::super::ISLAND_CANVAS;
+    for edge in [IslandEdge::Left, IslandEdge::Right] {
+        let mut state = IslandOverlayState {
+            activity: "翻译中".into(),
+            ..Default::default()
+        };
+        state.prefs.edge = edge;
+        state.prefs.primary_metrics = vec![
+            IslandMetric::Cpu,
+            IslandMetric::Gpu,
+            IslandMetric::Memory,
+            IslandMetric::Disk,
+            IslandMetric::Network,
+        ];
+        let mut rt = Runtime::new(state, island_window_view, (cw, ch), Env::new(true, 1.));
+        rt.frame(0.);
+
+        let body = rt.presented("island-body").unwrap().0;
+        assert!(
+            body[3] > body[2] * 3.0,
+            "edge={edge}: side capsule must be vertical, got {body:?}"
+        );
+        if edge == IslandEdge::Left {
+            assert!(
+                body[0].abs() < 0.5,
+                "left edge must anchor at x=0: {body:?}"
+            );
+        } else {
+            assert!(
+                (body[0] + body[2] - cw).abs() < 0.5,
+                "right edge must anchor at x=canvas_w: {body:?}"
+            );
+        }
+
+        // Metrics must be stacked vertically in configured order.
+        let ys: Vec<f32> = [
+            "island-cpu",
+            "island-gpu",
+            "island-memory",
+            "island-disk",
+            "island-network",
+        ]
+        .iter()
+        .map(|k| rt.presented(k).unwrap().0[1])
+        .collect();
+        for pair in ys.windows(2) {
+            assert!(pair[0] < pair[1], "vertical stack order broken: {ys:?}");
+        }
+
+        // Progress ring is stacked below the vertical pill inside ISLAND_CANVAS.
+        let ring = rt.presented("island-activity").unwrap().0;
+        assert!(
+            ring[1] > body[1] + body[3] && ring[1] + ring[3] <= ch,
+            "ring must sit below vertical pill within canvas: body={body:?}, ring={ring:?}"
+        );
+
+        // DockedNotch keeps outer side edge flat while rounding inner corners.
+        let hit = |x: f32, y: f32| {
+            rt.hit_regions()
+                .iter()
+                .any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+        };
+        if edge == IslandEdge::Left {
+            assert!(hit(body[0] + 1., body[1] + 1.));
+            assert!(hit(body[0] + 1., body[1] + body[3] - 1.));
+            assert!(!hit(body[0] + body[2] - 1., body[1] + 1.));
+            assert!(!hit(body[0] + body[2] - 1., body[1] + body[3] - 1.));
+        } else {
+            assert!(hit(body[0] + body[2] - 1., body[1] + 1.));
+            assert!(hit(body[0] + body[2] - 1., body[1] + body[3] - 1.));
+            assert!(!hit(body[0] + 1., body[1] + 1.));
+            assert!(!hit(body[0] + 1., body[1] + body[3] - 1.));
+        }
+    }
+}

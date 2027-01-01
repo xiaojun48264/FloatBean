@@ -7,7 +7,7 @@ use std::sync::{
 
 use super::{CaptureRuntime, Runtime};
 use fb_core::{RectPx, Revision};
-use fb_image::{AnnotationKind, MaskColor};
+use fb_image::AnnotationKind;
 use fb_ui::{EditorCommand, EditorSnapshot, EditorTool, PreviewAnnotation, ShellAction};
 
 pub(super) fn publish_editor_snapshot(
@@ -37,6 +37,8 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.display_scale_percent = runtime.capture.display_scale_percent;
         snapshot.crop_origin = runtime.capture.crop_origin;
         snapshot.selecting = true;
+        snapshot.set_annotation_style(runtime.capture.annotation_style);
+        snapshot.set_redaction_mode(runtime.capture.redaction_mode);
         snapshot.set_screenshot_available(true);
         snapshot.set_preview_pixels(frame.rgba8.as_slice());
         return snapshot;
@@ -78,6 +80,9 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         || editor.has_edits()
         || !runtime.capture.text_input.is_empty())
         && runtime.capture.saved_revision != Some(editor.revision());
+    snapshot.set_annotation_style(runtime.capture.annotation_style);
+    snapshot.set_redaction_mode(runtime.capture.redaction_mode);
+    snapshot.redactions_committed = runtime.capture.redactions_committed;
     snapshot.set_screenshot_available(true);
     snapshot.set_status("编辑中");
     snapshot.restore_text(runtime.capture.text_input());
@@ -91,11 +96,12 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
             crop.annotations()
                 .iter()
                 .map(|annotation| {
-                    if matches!(annotation.kind, AnnotationKind::Text(_)) {
+                    let base = if matches!(annotation.kind, AnnotationKind::Text(_)) {
                         PreviewAnnotation::text(annotation.id, annotation.rect)
                     } else {
                         PreviewAnnotation::new(annotation.id, annotation.rect)
-                    }
+                    };
+                    base.with_style(annotation.style)
                 })
                 .collect::<Vec<_>>()
         })
@@ -198,11 +204,16 @@ fn apply_directed_arrow(
     let Some(rect) = points_bounds(&[start, end]) else {
         return "标注区域为空".into();
     };
+    let style = capture.annotation_style;
     let result = capture
         .editor_mut()
         .ok_or(fb_image::EditError::Cancelled)
         .and_then(|editor| {
-            editor.add_annotation(AnnotationKind::DirectedArrow { start, end }, rect)?;
+            editor.add_annotation_with_style(
+                AnnotationKind::DirectedArrow { start, end },
+                rect,
+                style,
+            )?;
             Ok(editor.revision())
         })
         .and_then(|next| {
@@ -221,11 +232,12 @@ fn apply_brush_stroke(capture: &mut CaptureRuntime, points: Vec<(i32, i32)>) -> 
     let Some(rect) = points_bounds(&points) else {
         return "标注区域为空".into();
     };
+    let style = capture.annotation_style;
     let result = capture
         .editor_mut()
         .ok_or(fb_image::EditError::Cancelled)
         .and_then(|editor| {
-            editor.add_annotation(AnnotationKind::Freehand(points), rect)?;
+            editor.add_annotation_with_style(AnnotationKind::Freehand(points), rect, style)?;
             Ok(editor.revision())
         })
         .and_then(|next| {
@@ -260,12 +272,14 @@ fn apply_annotation(
         EditorTool::Occlusion => None,
         EditorTool::Select => return "请先选择标注工具".into(),
     };
+    let style = capture.annotation_style;
+    let redaction_mode = capture.redaction_mode;
     let result = if let Some(kind) = kind {
         capture
             .editor_mut()
             .ok_or(fb_image::EditError::Cancelled)
             .and_then(|editor| {
-                editor.add_annotation(kind, rect)?;
+                editor.add_annotation_with_style(kind, rect, style)?;
                 Ok(editor.revision())
             })
             .and_then(|next| {
@@ -274,7 +288,7 @@ fn apply_annotation(
                 Ok(())
             })
     } else {
-        capture.add_occlusion(revision, rect, MaskColor::new(0, 0, 0))
+        capture.add_redaction(revision, rect, redaction_mode)
     };
     match result {
         Ok(()) => "标注已添加".into(),
@@ -306,6 +320,8 @@ pub(super) fn handle_editor_command_with_auth(
             EditorCommand::Select(_)
                 | EditorCommand::CommitSelection { .. }
                 | EditorCommand::Cancel
+                | EditorCommand::SetAnnotationStyle(_)
+                | EditorCommand::SetRedactionMode(_)
         )
     {
         return "请先框选需要的区域".into();
@@ -393,6 +409,14 @@ pub(super) fn handle_editor_command_with_auth(
             Some(text),
         ),
         EditorCommand::SetTool(tool) => format!("已选择编辑工具：{tool:?}"),
+        EditorCommand::SetAnnotationStyle(style) => {
+            runtime.capture.annotation_style = style;
+            "已更新标注样式".into()
+        }
+        EditorCommand::SetRedactionMode(mode) => {
+            runtime.capture.redaction_mode = mode;
+            format!("已切换安全擦除方式：{}", mode.label())
+        }
         EditorCommand::OpenResult(_) | EditorCommand::PinTranslation => {
             "请在编辑器中查看译文".into()
         }
@@ -457,17 +481,29 @@ pub(super) fn handle_editor_command_with_auth(
         }
         EditorCommand::MoveAnnotation(id, _, _)
         | EditorCommand::ResizeAnnotation(id, _)
+        | EditorCommand::UpdateAnnotationStyle { id, .. }
         | EditorCommand::DeleteAnnotation(id) => {
+            let updated_style = match &command {
+                EditorCommand::UpdateAnnotationStyle { style, .. } => Some(*style),
+                _ => None,
+            };
             let Some(editor) = runtime.capture.editor_mut() else {
                 return "编辑器未打开".into();
             };
             let edit = match command {
                 EditorCommand::MoveAnnotation(_, x, y) => editor.move_annotation(id, x, y),
                 EditorCommand::ResizeAnnotation(_, rect) => editor.resize_annotation(id, rect),
+                EditorCommand::UpdateAnnotationStyle { style, .. } => {
+                    editor.update_annotation_style(id, style)
+                }
                 _ => editor.remove_annotation(id),
             };
             let next = editor.revision();
             if edit.is_ok() && runtime.capture.rebuild_composite(next).is_ok() {
+                if let Some(style) = updated_style {
+                    runtime.capture.annotation_style = style;
+                }
+                runtime.capture.submit = Some(fb_image::SubmissionProtocol::new(next));
                 "标注已更新".into()
             } else {
                 "无法调整该标注".into()
@@ -496,6 +532,22 @@ pub(super) fn handle_editor_command_with_auth(
             }
         }
         EditorCommand::ApplyAnnotation { tool, rect } => {
+            let valid_occlusion = tool == EditorTool::Occlusion
+                && rect.width > 0
+                && rect.height > 0
+                && runtime.capture.editor().is_some_and(|editor| {
+                    let extent = editor.extent();
+                    rect.x >= 0
+                        && rect.y >= 0
+                        && rect.x as u64 + rect.width as u64 <= u64::from(extent.width)
+                        && rect.y as u64 + rect.height as u64 <= u64::from(extent.height)
+                });
+            let revision = if valid_occlusion {
+                runtime.close_language();
+                runtime.capture.current_revision().unwrap_or(revision)
+            } else {
+                revision
+            };
             apply_annotation(&mut runtime.capture, revision, tool, rect, None)
         }
         EditorCommand::ApplyDirectedArrow { start, end } => {
@@ -504,25 +556,28 @@ pub(super) fn handle_editor_command_with_auth(
         EditorCommand::ApplyBrushStroke { points } => {
             apply_brush_stroke(&mut runtime.capture, points)
         }
-        EditorCommand::Undo => match runtime.capture.undo(revision) {
-            Ok(()) => "已撤销".to_owned(),
-            Err(error) => format!("撤销失败：{error:?}"),
-        },
-        EditorCommand::Redo => match runtime.capture.redo(revision) {
-            Ok(()) => "已重做".to_owned(),
-            Err(error) => format!("重做失败：{error:?}"),
-        },
+        EditorCommand::Undo => run_history_step(runtime, revision, false),
+        EditorCommand::Redo => run_history_step(runtime, revision, true),
         EditorCommand::Cancel | EditorCommand::ConfirmDiscard { .. } => {
             runtime.capture.cancel_editor();
             "编辑器已取消".to_owned()
         }
         EditorCommand::SubmitPng => "请先选择保存位置".into(),
         EditorCommand::SaveTo { path, replace } => {
+            let had_unbaked = runtime
+                .capture
+                .editor()
+                .is_some_and(fb_image::EditorSession::has_unbaked_redactions);
             match runtime
                 .capture
                 .export_file_with_replace(revision, path, replace)
             {
-                Ok(_) => "PNG 已保存".to_owned(),
+                Ok(_) => {
+                    if had_unbaked {
+                        runtime.cancel_pending_capture();
+                    }
+                    "PNG 已保存".to_owned()
+                }
                 Err(fb_image::SubmitError::Cancelled) => "已取消保存，图片仍在".into(),
                 Err(_) => "未保存，请换个位置，图片仍在".into(),
             }
@@ -536,5 +591,34 @@ pub(super) fn handle_editor_command_with_auth(
             Err(_) => "贴图暂不可用，图片仍在".into(),
         },
         EditorCommand::CloseSticker(_) => "请从贴图窗口关闭".into(),
+    }
+}
+
+fn run_history_step(runtime: &mut Runtime, revision: Revision, redo: bool) -> String {
+    let before_lang = runtime
+        .capture
+        .editor()
+        .map(fb_image::EditorSession::language_revision);
+    let result = if redo {
+        runtime.capture.redo(revision)
+    } else {
+        runtime.capture.undo(revision)
+    };
+    match result {
+        Ok(()) => {
+            let after_lang = runtime
+                .capture
+                .editor()
+                .map(fb_image::EditorSession::language_revision);
+            if before_lang != after_lang {
+                runtime.cancel_pending_capture();
+                runtime.capture.purge_language_caches();
+            }
+            if redo { "已重做" } else { "已撤销" }.to_owned()
+        }
+        Err(error) => {
+            let label = if redo { "重做" } else { "撤销" };
+            format!("{label}失败：{error:?}")
+        }
     }
 }

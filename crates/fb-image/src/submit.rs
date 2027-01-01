@@ -394,7 +394,11 @@ fn encode_pixels(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
     let mut raw = Vec::with_capacity((row_bytes + 1).saturating_mul(extent.height as usize));
     for row in rgba.chunks_exact(row_bytes) {
         raw.push(0);
-        raw.extend_from_slice(row);
+        // Force every exported screenshot pixel to be fully opaque (alpha = 255) so hidden
+        // RGB values under transparency cannot survive export or leak redacted content.
+        for px in row.as_chunks::<4>().0 {
+            raw.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
     }
     let mut zlib = Vec::with_capacity(raw.len().saturating_add(16));
     zlib.extend_from_slice(&[0x78, 0x01]);
@@ -414,6 +418,7 @@ fn encode_pixels(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
     }
     let adler = adler32(&raw);
     zlib.extend_from_slice(&adler.to_be_bytes());
+    crate::zeroize_vec(&mut raw);
 
     let mut png = Vec::new();
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -424,6 +429,7 @@ fn encode_pixels(crop: &MaskedCrop) -> Result<Vec<u8>, SubmitError> {
     write_chunk(&mut png, b"IHDR", &ihdr);
     write_chunk(&mut png, b"IDAT", &zlib);
     write_chunk(&mut png, b"IEND", &[]);
+    crate::zeroize_vec(&mut zlib);
     Ok(png)
 }
 
@@ -435,6 +441,7 @@ fn write_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     crc_data.extend_from_slice(kind);
     crc_data.extend_from_slice(data);
     output.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    crate::zeroize_vec(&mut crc_data);
 }
 
 fn crc32(data: &[u8]) -> u32 {

@@ -1,6 +1,7 @@
 use super::*;
+use crate::island::{ISLAND_CANVAS, island_top_margin};
 use crate::island_motion::Face;
-use fb_core::{IslandPlacementMode, IslandPreferences, Preferences};
+use fb_core::{IslandEdge, IslandPlacementMode, IslandPreferences, Preferences};
 #[cfg(test)]
 use rune::{App, AppSpec};
 #[cfg(test)]
@@ -10,21 +11,142 @@ use std::time::Instant;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IslandEnvironment {
     pub displays: Vec<DisplayInfo>,
+    pub work_offsets: Vec<(u64, i32, i32)>,
     pub pointer: Option<u64>,
     pub foreground: Option<u64>,
     pub fullscreen: Option<u64>,
     pub reduced_motion: bool,
 }
 impl IslandEnvironment {
-    fn placements(&self, mode: IslandPlacementMode) -> Vec<IslandPlacement> {
-        let displays: Vec<_> = self
-            .displays
+    fn valid_displays(&self) -> Vec<DisplayInfo> {
+        self.displays
             .iter()
             .filter(|d| d.bounds.width > 0 && d.bounds.height > 0 && d.scale_percent > 0)
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn work_offset(&self, display_id: u64) -> (i32, i32) {
+        self.work_offsets
+            .iter()
+            .find(|&&(id, _, _)| id == display_id)
+            .map_or((0, 0), |&(_, ox, oy)| (ox, oy))
+    }
+
+    fn display_by_id(&self, display_id: u64) -> Option<&DisplayInfo> {
+        self.displays.iter().find(|d| {
+            d.id == display_id && d.bounds.width > 0 && d.bounds.height > 0 && d.scale_percent > 0
+        })
+    }
+
+    fn placements(&self, mode: IslandPlacementMode) -> Vec<IslandPlacement> {
+        let displays = self.valid_displays();
         PlacementResolver::resolve(mode, &displays, self.pointer)
     }
+}
+
+fn compact_capsule_size(prefs: &IslandPreferences) -> (f32, f32) {
+    Face::Compact.sized_for(prefs)
+}
+
+fn overlay_rect_for(
+    display: &DisplayInfo,
+    work_offset: (i32, i32),
+    prefs: &IslandPreferences,
+    offset_per_mille: u16,
+    clamp_face: Face,
+) -> (f32, f32) {
+    let scale = (display.scale_percent.max(100) as f32) / 100.0;
+    let work_w = display.bounds.width as f32 / scale;
+    let work_h = display.bounds.height as f32 / scale;
+    let (compact_w, compact_h) = compact_capsule_size(prefs);
+    let (fw, fh) = clamp_face.sized_for(prefs);
+    let margin = island_top_margin(prefs.style);
+    let t = offset_per_mille.min(1000) as f32 / 1000.0;
+
+    let (mut win_x, mut win_y) = match prefs.edge {
+        IslandEdge::Top => {
+            let compact_inset_x = (ISLAND_CANVAS.0 - compact_w) * 0.5;
+            let travel_x = (work_w - compact_w).max(0.0);
+            let mut x = travel_x * t - compact_inset_x;
+            let mut y = margin;
+            let extra = crate::island_motion::extra_width(prefs);
+            let rendered_w = extra + crate::island::island_window_size((fw - extra, fh)).0;
+            let f_inset_x = (ISLAND_CANVAS.0 - rendered_w) * 0.5;
+            let min_x = -f_inset_x;
+            let max_x = (work_w - fw - f_inset_x).max(min_x);
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(0.0, (work_h - fh).max(0.0));
+            (x, y)
+        }
+        IslandEdge::Left | IslandEdge::Right => {
+            let compact_inset_y = (ISLAND_CANVAS.1 - compact_h) * 0.5;
+            let travel_y = (work_h - compact_h).max(0.0);
+            let f_inset_y = (ISLAND_CANVAS.1 - fh) * 0.5;
+            let min_y = -f_inset_y;
+            let max_y = (work_h - fh - f_inset_y).max(min_y);
+            let y = (travel_y * t - compact_inset_y).clamp(min_y, max_y);
+            let x = if prefs.edge == IslandEdge::Left {
+                margin.clamp(0.0, (work_w - fw).max(0.0))
+            } else {
+                let f_inset_x = ISLAND_CANVAS.0 - fw;
+                let min_x = -f_inset_x;
+                let max_x = (work_w - fw - f_inset_x).max(min_x);
+                (work_w - margin - ISLAND_CANVAS.0).clamp(min_x, max_x)
+            };
+            (x, y)
+        }
+    };
+
+    let off_x = work_offset.0 as f32 / scale;
+    let off_y = work_offset.1 as f32 / scale;
+    win_x += off_x;
+    win_y += off_y;
+    (win_x, win_y)
+}
+
+fn effective_clamp_face(surface: &RuneIslandSurface) -> Face {
+    if surface.motion.showing_overview() {
+        Face::Overview
+    } else {
+        surface.motion.face
+    }
+}
+
+fn pill_axis_px(
+    display: &DisplayInfo,
+    prefs: &IslandPreferences,
+    offset_per_mille: Option<u16>,
+) -> i32 {
+    let scale = (display.scale_percent.max(100) as f32) / 100.0;
+    let (compact_w, compact_h) = compact_capsule_size(prefs);
+    let t = offset_per_mille.unwrap_or(500).min(1000) as f32 / 1000.0;
+    if prefs.edge.is_vertical() {
+        let work_h = display.bounds.height as f32 / scale;
+        let travel_y = (work_h - compact_h).max(0.0);
+        display
+            .bounds
+            .y
+            .saturating_add((travel_y * t * scale).round() as i32)
+    } else {
+        let work_w = display.bounds.width as f32 / scale;
+        let travel_x = (work_w - compact_w).max(0.0);
+        display
+            .bounds
+            .x
+            .saturating_add((travel_x * t * scale).round() as i32)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveIslandDrag {
+    display_id: u64,
+    start_cursor_px: Option<(i32, i32)>,
+    start_axis_px: i32,
+    started_expanded: bool,
+    previous_offset: Option<u16>,
+    latest: Option<u16>,
+    moved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +158,7 @@ enum ResultOwner {
 pub(super) struct Islands {
     pub(super) windows: Vec<RuneIslandSurface>,
     environment: IslandEnvironment,
+    drag: Option<ActiveIslandDrag>,
     placement_pending: bool,
     manual_hide: bool,
     temporary: Option<u64>,
@@ -62,6 +185,7 @@ impl Islands {
                 || self.temporary == Some(id))
     }
     pub(super) fn suspend(&mut self) {
+        self.drag = None;
         for surface in &mut self.windows {
             surface.hide();
         }
@@ -69,6 +193,7 @@ impl Islands {
         self.clear_activity();
     }
     pub(super) fn hide_confirmed(&mut self, request: DesktopSurfaceRequest) {
+        self.drag = None;
         let count = self.windows.len();
         if count == 0 {
             request.respond(Ok(()));
@@ -151,6 +276,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
     pub(crate) fn apply_preferences(&mut self, next: Preferences) -> Result<(), String> {
         self.handler.save_preferences(&next)?;
+        if next.island.edge != self.preferences.value.island.edge
+            || next.island.placement_mode != self.preferences.value.island.placement_mode
+        {
+            self.islands.drag = None;
+        }
         self.preferences.value = next;
         self.preferences.notice = self.handler.shortcut_warning();
         self.reconcile_islands();
@@ -210,6 +340,23 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         surface.update_monitor(self.preferences.monitor.clone());
         Some(surface)
     }
+    pub(crate) fn reset_island_position(&mut self) {
+        self.islands.drag = None;
+        if self
+            .preferences
+            .value
+            .island
+            .edge_offset_per_mille
+            .is_none()
+        {
+            return;
+        }
+        let mut next = self.preferences.value.clone();
+        next.island.edge_offset_per_mille = None;
+        if let Err(error) = self.apply_preferences(next) {
+            self.preferences.notice = error;
+        }
+    }
     pub(super) fn reconcile_islands(&mut self) {
         if self.locked || !self.hidden.is_empty() {
             return;
@@ -222,13 +369,36 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         let mut placements = self.islands.environment.placements(prefs.placement_mode);
         // Crossing a monitor boundary is still a normal pointer leave. Let the
         // user return to the open panel before moving the next compact island.
-        // A detached or resized display must never keep a stale surface.
+        // While dragging on a still-present display (e.g. PointerDisplay mode),
+        // keep that display pinned until DragEnd instead of jumping monitors mid-drag.
+        // A detached or hidden display must never keep a stale surface or stuck drag.
         self.islands.placement_pending = false;
-        if self.islands.windows.iter().any(|s| {
-            s.motion.showing_overview()
-                && self.islands.allowed(s.placement().display_id(), prefs)
-                && !placements.contains(&s.placement())
-        }) {
+        if let Some(drag) = self.islands.drag {
+            let verified = self
+                .islands
+                .environment
+                .placements(IslandPlacementMode::EveryDisplay);
+            if let Some(pinned) = verified
+                .iter()
+                .copied()
+                .find(|p| p.display_id() == drag.display_id)
+                && self.islands.allowed(drag.display_id, prefs)
+            {
+                if !placements.iter().any(|p| p.display_id() == drag.display_id) {
+                    placements = vec![pinned];
+                    self.islands.placement_pending = true;
+                }
+            } else {
+                self.islands.drag = None;
+            }
+        }
+        if self.islands.drag.is_none()
+            && self.islands.windows.iter().any(|s| {
+                s.motion.showing_overview()
+                    && self.islands.allowed(s.placement().display_id(), prefs)
+                    && !placements.contains(&s.placement())
+            })
+        {
             let verified = self
                 .islands
                 .environment
@@ -253,13 +423,24 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.islands.windows.retain_mut(|surface| {
             let keep = placements.iter().any(|p| *p == surface.placement());
             if !keep {
+                if self
+                    .islands
+                    .drag
+                    .is_some_and(|d| d.display_id == surface.placement().display_id())
+                {
+                    self.islands.drag = None;
+                }
                 surface.retire();
             }
             keep
         });
+        let saved_offset = prefs.edge_offset_per_mille;
         for placement in placements {
             let id = placement.display_id();
             let enabled = self.islands.allowed(id, prefs);
+            if !enabled && self.islands.drag.is_some_and(|d| d.display_id == id) {
+                self.islands.drag = None;
+            }
             if !self
                 .islands
                 .windows
@@ -283,6 +464,26 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 translation,
                 !self.handler.shortcut_warning().is_empty(),
             );
+            let effective_offset = self
+                .islands
+                .drag
+                .filter(|d| d.display_id == id)
+                .and_then(|d| d.latest)
+                .or(saved_offset);
+            if let Some(offset) = effective_offset
+                && let Some(display) = self.islands.environment.display_by_id(id)
+            {
+                let (x_pt, y_pt) = overlay_rect_for(
+                    display,
+                    self.islands.environment.work_offset(id),
+                    prefs,
+                    offset,
+                    effective_clamp_face(surface),
+                );
+                surface.set_edge_placement(placement, x_pt, y_pt);
+            } else {
+                surface.clear_edge_placement(placement);
+            }
             match (enabled, surface.is_visible()) {
                 (true, false) => surface.show(),
                 (false, true) => surface.hide(),
@@ -390,6 +591,59 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if self.locked || !self.hidden.is_empty() {
             return;
         }
+        match action {
+            MonitorAction::DragStart => {
+                if let Some(display) = self.islands.environment.display_by_id(id).cloned() {
+                    let prefs = self.preferences.value.island.clone();
+                    let started_expanded = self
+                        .islands
+                        .windows
+                        .iter_mut()
+                        .find(|s| s.placement().display_id() == id)
+                        .is_some_and(|surface| {
+                            if !surface.motion.expanded() {
+                                surface.motion.cancel_hover_for_drag(now);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    let cursor = H::cursor_position();
+                    let start_axis_px = if started_expanded && let Some((cx, cy)) = cursor {
+                        let scale = (display.scale_percent.max(100) as f32) / 100.0;
+                        let (compact_w_pt, compact_h_pt) = compact_capsule_size(&prefs);
+                        if prefs.edge.is_vertical() {
+                            cy.saturating_sub((compact_h_pt * 0.5 * scale).round() as i32)
+                        } else {
+                            cx.saturating_sub((compact_w_pt * 0.5 * scale).round() as i32)
+                        }
+                    } else {
+                        pill_axis_px(&display, &prefs, prefs.edge_offset_per_mille)
+                    };
+                    self.islands.drag = Some(ActiveIslandDrag {
+                        display_id: id,
+                        start_cursor_px: cursor,
+                        start_axis_px,
+                        started_expanded,
+                        previous_offset: prefs.edge_offset_per_mille,
+                        latest: prefs.edge_offset_per_mille,
+                        moved: false,
+                    });
+                }
+                return;
+            }
+            MonitorAction::DragMove(dx_pt, dy_pt) => {
+                self.handle_island_drag_move(id, dx_pt, dy_pt, now, tx);
+                tx.request_poll();
+                return;
+            }
+            MonitorAction::DragEnd(cancelled) => {
+                self.handle_island_drag_end(cancelled);
+                tx.request_poll();
+                return;
+            }
+            _ => {}
+        }
         let Some(island) = self
             .islands
             .windows
@@ -400,6 +654,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         };
         match action {
             MonitorAction::Hover(inside) => {
+                if self.islands.drag.is_some() {
+                    return;
+                }
                 // Windows can activate the HWND before a click callback runs.
                 if inside {
                     self.handler.overlay_focus(OverlayFocus::Remember);
@@ -407,6 +664,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 island.motion.hover(inside, now);
             }
             MonitorAction::Open => {
+                if self.islands.drag.is_some() {
+                    return;
+                }
                 self.handler.overlay_focus(OverlayFocus::Remember);
                 island.motion.open();
             }
@@ -436,6 +696,119 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         tx.request_poll();
     }
+    fn handle_island_drag_move(
+        &mut self,
+        id: u64,
+        dx_pt: f32,
+        dy_pt: f32,
+        now: Instant,
+        tx: &mut Tx,
+    ) {
+        let Some(mut drag) = self.islands.drag else {
+            return;
+        };
+        let prefs = self.preferences.value.island.clone();
+        let Some(display) = self
+            .islands
+            .environment
+            .display_by_id(drag.display_id)
+            .cloned()
+        else {
+            return;
+        };
+        let scale = (display.scale_percent.max(100) as f32) / 100.0;
+        let (compact_w_pt, compact_h_pt) = compact_capsule_size(&prefs);
+        let cursor_now = H::cursor_position();
+        let delta_px = if prefs.edge.is_vertical() {
+            match (drag.start_cursor_px, cursor_now) {
+                (Some((_, sy)), Some((_, cy))) => cy.saturating_sub(sy),
+                _ => (dy_pt * scale).round() as i32,
+            }
+        } else {
+            match (drag.start_cursor_px, cursor_now) {
+                (Some((sx, _)), Some((cx, _))) => cx.saturating_sub(sx),
+                _ => (dx_pt * scale).round() as i32,
+            }
+        };
+        let target_axis_px = drag.start_axis_px.saturating_add(delta_px);
+        let (rel_px, max_px) = if prefs.edge.is_vertical() {
+            let compact_h_px = (compact_h_pt * scale).round() as i32;
+            let max_y_px = (display.bounds.height as i32)
+                .saturating_sub(compact_h_px)
+                .max(0);
+            let rel_y_px = target_axis_px
+                .saturating_sub(display.bounds.y)
+                .clamp(0, max_y_px);
+            (rel_y_px, max_y_px)
+        } else {
+            let compact_w_px = (compact_w_pt * scale).round() as i32;
+            let max_x_px = (display.bounds.width as i32)
+                .saturating_sub(compact_w_px)
+                .max(0);
+            let rel_x_px = target_axis_px
+                .saturating_sub(display.bounds.x)
+                .clamp(0, max_x_px);
+            (rel_x_px, max_x_px)
+        };
+        let offset = if max_px > 0 {
+            ((rel_px as u64 * 1000 + (max_px as u64 / 2)) / max_px as u64).min(1000) as u16
+        } else {
+            500
+        };
+        let (x_pt, y_pt) = overlay_rect_for(
+            &display,
+            self.islands.environment.work_offset(display.id),
+            &prefs,
+            offset,
+            Face::Compact,
+        );
+        if let Some(surface) = self.islands.windows.iter_mut().find(|s| {
+            s.placement().display_id() == drag.display_id || s.placement().display_id() == id
+        }) {
+            if surface.motion.expanded() || drag.started_expanded {
+                let was_active = surface.motion.active;
+                surface.motion.collapse_for_drag();
+                surface.tick(now, Face::Compact, tx);
+                if was_active {
+                    self.handler.overlay_focus(OverlayFocus::Return);
+                }
+                drag.started_expanded = false;
+            } else {
+                surface.motion.cancel_hover_for_drag(now);
+            }
+            let placement = surface.placement();
+            surface.set_edge_placement(placement, x_pt, y_pt);
+        }
+        drag.latest = Some(offset);
+        drag.moved = true;
+        self.islands.drag = Some(drag);
+    }
+
+    fn handle_island_drag_end(&mut self, cancelled: bool) {
+        let Some(drag) = self.islands.drag.take() else {
+            return;
+        };
+        if cancelled {
+            let mut next = self.preferences.value.clone();
+            next.island.edge_offset_per_mille = drag.previous_offset;
+            self.preferences.value = next;
+            self.reconcile_islands();
+            return;
+        }
+        if !drag.moved {
+            if self.islands.placement_pending {
+                self.reconcile_islands();
+            }
+            return;
+        }
+        let mut next = self.preferences.value.clone();
+        next.island.edge_offset_per_mille = drag.latest;
+        if let Err(error) = self.apply_preferences(next) {
+            self.preferences.notice = error;
+            self.reconcile_islands();
+        }
+    }
+
     pub(super) fn tick_islands(&mut self, now: Instant, tx: &mut Tx) {
         if self.locked || !self.hidden.is_empty() {
             return;
@@ -449,14 +822,40 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.preferences.value.island.show_activity && self.handler.translation_available(),
             tx,
         );
+        let prefs = &self.preferences.value.island;
+        let saved_offset = prefs.edge_offset_per_mille;
         for surface in &mut self.islands.windows {
             let was_active = surface.motion.active;
+            let before_face = effective_clamp_face(surface);
             if surface.motion.hover_due(now)
                 && !H::island_pointer_hit(surface.placement().display_id())
             {
                 surface.motion.hover(false, now);
             }
             surface.tick(now, face, tx);
+            let after_face = effective_clamp_face(surface);
+            let being_dragged = self
+                .islands
+                .drag
+                .is_some_and(|d| d.display_id == surface.placement().display_id());
+            if before_face != after_face
+                && !being_dragged
+                && let Some(offset) = saved_offset
+                && let Some(display) = self
+                    .islands
+                    .environment
+                    .display_by_id(surface.placement().display_id())
+            {
+                let placement = surface.placement();
+                let (x_pt, y_pt) = overlay_rect_for(
+                    display,
+                    self.islands.environment.work_offset(placement.display_id()),
+                    prefs,
+                    offset,
+                    after_face,
+                );
+                surface.set_edge_placement(placement, x_pt, y_pt);
+            }
             if was_active && !surface.motion.active {
                 self.handler.overlay_focus(OverlayFocus::Return);
             }
@@ -802,5 +1201,187 @@ mod tests {
         editor.update_snapshot(snap);
         s.view_result();
         assert!(!s.editor_visible() && !s.panel.open);
+    }
+
+    #[test]
+    fn top_edge_drag_slides_horizontally_only_stays_on_monitor_and_resets() {
+        let mut s = desktop();
+        let t = Instant::now();
+        let mut tx = Tx::default();
+        assert_eq!(visible(&s), [11]);
+        assert_eq!(s.islands.windows[0].edge(), IslandEdge::Top);
+        assert_eq!(s.preferences.value.island.edge_offset_per_mille, None);
+
+        // Drag diagonally: only X moves along the top edge, Y stays pinned to top margin (0 pt).
+        s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+        s.monitor_event(11, MonitorAction::DragMove(240.0, 320.0), t, &mut tx);
+        let rect = s.islands.windows[0]
+            .custom_rect()
+            .expect("edge placement active");
+        assert_eq!(rect.0, 11);
+        assert_eq!(rect.2, 0.0, "top-edge drag must keep y pinned to top edge");
+        s.monitor_event(11, MonitorAction::DragEnd(false), t, &mut tx);
+        let saved = s
+            .preferences
+            .value
+            .island
+            .edge_offset_per_mille
+            .expect("top offset persisted");
+        assert!(saved > 500 && saved < 1000, "saved={saved}");
+
+        // Dragging far past the left edge stays on display 11 (no cross-monitor) and clamps to 0.
+        s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+        s.monitor_event(11, MonitorAction::DragMove(-2500.0, 200.0), t, &mut tx);
+        s.monitor_event(11, MonitorAction::DragEnd(false), t, &mut tx);
+        assert_eq!(visible(&s), [11]);
+        assert_eq!(s.preferences.value.island.edge_offset_per_mille, Some(0));
+
+        // Reset returns to centered default along the top edge.
+        s.reset_island_position();
+        assert_eq!(s.preferences.value.island.edge_offset_per_mille, None);
+        assert_eq!(s.islands.windows[0].custom_rect(), None);
+    }
+
+    #[test]
+    fn left_and_right_edge_drags_slide_vertically_only_and_pin_to_side_edge() {
+        let mut s = desktop();
+        let t = Instant::now();
+        let mut tx = Tx::default();
+
+        for edge in [IslandEdge::Left, IslandEdge::Right] {
+            let mut prefs = s.preferences.value.clone();
+            prefs.island.edge = edge;
+            prefs.island.edge_offset_per_mille = None;
+            s.apply_preferences(prefs).unwrap();
+            assert_eq!(s.islands.windows[0].edge(), edge);
+
+            // Drag diagonally: only Y moves along the vertical side edge; X stays pinned to the edge.
+            s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+            s.monitor_event(11, MonitorAction::DragMove(300.0, 220.0), t, &mut tx);
+            let (_, x_pt, _) = s.islands.windows[0]
+                .custom_rect()
+                .expect("side-edge placement active");
+            if edge == IslandEdge::Left {
+                assert_eq!(x_pt, 0.0, "left edge must keep x pinned at 0");
+            } else {
+                assert!(
+                    (x_pt - (1920.0 - ISLAND_CANVAS.0)).abs() < 0.5,
+                    "right edge must keep right side pinned to screen edge: x_pt={x_pt}"
+                );
+            }
+            s.monitor_event(11, MonitorAction::DragEnd(false), t, &mut tx);
+            let saved = s
+                .preferences
+                .value
+                .island
+                .edge_offset_per_mille
+                .expect("vertical offset persisted");
+            assert!(saved > 500 && saved <= 1000, "edge={edge}, saved={saved}");
+
+            // Dragging far past the bottom clamps to 1000 on the same monitor.
+            s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+            s.monitor_event(11, MonitorAction::DragMove(-900.0, 2000.0), t, &mut tx);
+            s.monitor_event(11, MonitorAction::DragEnd(false), t, &mut tx);
+            assert_eq!(visible(&s), [11]);
+            assert_eq!(s.preferences.value.island.edge_offset_per_mille, Some(1000));
+        }
+    }
+
+    #[test]
+    fn activity_and_completion_faces_clamp_inside_work_area_and_suspend_clears_drag() {
+        let display = DisplayInfo::new(11, RectPx::new(0, 0, 1920, 1080), 100, true);
+        let mut prefs = IslandPreferences::default();
+
+        // Top edge at offset=0 and 1000: Progress and Completed faces must not clip past [0, 1920].
+        for offset in [0u16, 1000] {
+            for face in [Face::Progress, Face::Completed, Face::Overview] {
+                let (fw, fh) = face.sized_for(&prefs);
+                let (wx, wy) = overlay_rect_for(&display, (0, 0), &prefs, offset, face);
+                let extra = crate::island_motion::extra_width(&prefs);
+                let rendered_w = extra + crate::island::island_window_size((fw - extra, fh)).0;
+                let inset_x = (ISLAND_CANVAS.0 - rendered_w) * 0.5;
+                assert!(
+                    wx + inset_x >= -0.01 && wx + inset_x + fw <= 1920.01,
+                    "top offset={offset} face={face:?} clipped x: wx={wx}"
+                );
+                assert!(
+                    wy >= -0.01 && wy + fh <= 1080.01,
+                    "top offset={offset} face={face:?} clipped y: wy={wy}"
+                );
+            }
+        }
+
+        // Left & Right edges at offset=0 and 1000: Progress and Overview must stay inside [0, 1080].
+        for edge in [IslandEdge::Left, IslandEdge::Right] {
+            prefs.edge = edge;
+            for offset in [0u16, 1000] {
+                for face in [Face::Progress, Face::Completed, Face::Overview] {
+                    let (_, fh) = face.sized_for(&prefs);
+                    let (_, wy) = overlay_rect_for(&display, (0, 0), &prefs, offset, face);
+                    let inset_y = (ISLAND_CANVAS.1 - fh) * 0.5;
+                    assert!(
+                        wy + inset_y >= -0.01 && wy + inset_y + fh <= 1080.01,
+                        "edge={edge} offset={offset} face={face:?} clipped y: wy={wy}"
+                    );
+                }
+            }
+        }
+
+        // Suspending mid-drag clears drag state so subsequent hover expands normally.
+        let mut s = desktop();
+        let t = Instant::now();
+        let mut tx = Tx::default();
+        s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+        assert!(s.islands.drag.is_some());
+        s.islands.suspend();
+        assert!(s.islands.drag.is_none());
+        s.reconcile_islands();
+        s.monitor_event(11, MonitorAction::Hover(true), t, &mut tx);
+        s.tick_islands(t + Duration::from_millis(fb_core::HOVER_DELAY_MS), &mut tx);
+        assert!(s.islands.windows[0].motion.expanded());
+    }
+
+    #[test]
+    fn pointer_display_drag_pins_monitor_until_release_and_detach_clears_drag() {
+        let mut s = desktop();
+        let mut prefs = s.preferences.value.clone();
+        prefs.island.placement_mode = IslandPlacementMode::PointerDisplay;
+        s.apply_preferences(prefs).unwrap();
+        assert_eq!(visible(&s), [22]);
+
+        let t = Instant::now();
+        let mut tx = Tx::default();
+        s.monitor_event(22, MonitorAction::DragStart, t, &mut tx);
+        s.monitor_event(22, MonitorAction::DragMove(120.0, 0.0), t, &mut tx);
+        // Long-press Open must be ignored while dragging.
+        s.monitor_event(22, MonitorAction::Open, t, &mut tx);
+        assert!(!s.islands.windows[0].motion.expanded());
+
+        // Cursor crossing onto display 11 mid-drag must NOT retire display 22's island.
+        let mut crossed = topology();
+        crossed.pointer = Some(11);
+        s.environment_changed(Some(crossed));
+        assert_eq!(visible(&s), [22]);
+        assert!(s.islands.drag.is_some());
+
+        // Finishing the drag persists offset and reconciles to pointer display 11.
+        s.monitor_event(22, MonitorAction::DragEnd(false), t, &mut tx);
+        assert!(s.islands.drag.is_none());
+        assert_eq!(visible(&s), [11]);
+
+        // Unplugging the actively dragged display clears drag so hover works on remaining display.
+        s.monitor_event(11, MonitorAction::DragStart, t, &mut tx);
+        assert!(s.islands.drag.is_some());
+        let mut detached = topology();
+        detached.displays.remove(0);
+        detached.displays[0].primary = true;
+        detached.pointer = Some(22);
+        s.environment_changed(Some(detached));
+        assert!(s.islands.drag.is_none());
+        assert_eq!(visible(&s), [22]);
+        let t2 = Instant::now();
+        s.monitor_event(22, MonitorAction::Hover(true), t2, &mut tx);
+        s.tick_islands(t2 + Duration::from_millis(fb_core::HOVER_DELAY_MS), &mut tx);
+        assert!(s.islands.windows[0].motion.expanded());
     }
 }
