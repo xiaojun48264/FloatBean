@@ -229,6 +229,7 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     command_wake: Option<DesktopWake>,
     show_callback: Option<DesktopWake>,
     hide_callback: Option<DesktopWake>,
+    capture_hide_callback: Option<DesktopWake>,
     surface_bridge: Option<DesktopSurfaceBridge>,
 }
 
@@ -267,6 +268,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             command_wake: None,
             show_callback: None,
             hide_callback: None,
+            capture_hide_callback: None,
             surface_bridge: None,
         }
     }
@@ -404,9 +406,20 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
 
     /// Hide the app and clear keyboard focus before returning Esc to the foreground app.
     pub fn hide(&mut self) {
+        self.hide_main_window(false);
+    }
+
+    fn hide_main_window(&mut self, for_capture: bool) {
+        let callback = if for_capture && self.visible {
+            self.capture_hide_callback
+                .as_ref()
+                .or(self.hide_callback.as_ref())
+        } else {
+            self.hide_callback.as_ref()
+        };
         self.visible = false;
         self.shell.blur();
-        if let Some(callback) = self.hide_callback.as_ref() {
+        if let Some(callback) = callback {
             callback();
         }
     }
@@ -417,24 +430,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             return;
         }
         self.resume_main_window = false;
-        self.visible = true;
         self.shell.open_editor();
-        if let Some(callback) = self.show_callback.as_ref() {
-            callback();
-        }
+        self.show_main_window();
     }
 
-    fn set_native_visibility(&mut self, visible: bool) {
-        self.visible = visible;
-        if visible {
-            if let Some(callback) = self.show_callback.as_ref() {
-                callback();
-            }
-        } else {
-            self.shell.blur();
-            if let Some(callback) = self.hide_callback.as_ref() {
-                callback();
-            }
+    fn show_main_window(&mut self) {
+        self.visible = true;
+        if let Some(callback) = self.show_callback.as_ref() {
+            callback();
         }
     }
 
@@ -454,7 +457,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                                 // so committing the first annotation never steals focus or flashes.
                                 self.resume_main_window = true;
                             } else {
-                                self.set_native_visibility(true);
+                                self.show_main_window();
                             }
                         }
                         DesktopSurface::Island => {
@@ -488,6 +491,16 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             request.respond(Err("会话已锁定".into()));
             return;
         }
+        if surface == DesktopSurface::MainWindow
+            && self.visible
+            && views::showing_preferences(self)
+            && !self.preferences.value.capture.hide_windows_during_capture
+        {
+            // Keep the capture barrier, but never reopen or focus a window we left visible.
+            self.hidden.insert(surface, (request.capture, false));
+            request.include_settings();
+            return;
+        }
         let hide_island = self.preferences.value.island.hide_during_capture;
         let visible = match surface {
             DesktopSurface::MainWindow => self.visible,
@@ -498,7 +511,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.hidden.insert(surface, (request.capture, visible));
         match surface {
             DesktopSurface::MainWindow => {
-                self.set_native_visibility(false);
+                self.hide_main_window(true);
                 request.respond(Ok(()));
             }
             DesktopSurface::Island => {
@@ -541,7 +554,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     fn resume_stickers_if_idle(&mut self) {
         if !self.locked && !self.editor_visible() && self.hidden.is_empty() {
             if std::mem::take(&mut self.resume_main_window) {
-                self.set_native_visibility(true);
+                self.show_main_window();
             }
             if std::mem::take(&mut self.resume_islands) {
                 self.reconcile_islands();
@@ -570,7 +583,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.resume_stickers = false;
             self.resume_main_window = false;
             self.resume_islands = false;
-            self.set_native_visibility(false);
+            self.hide();
             self.islands.suspend();
             self.preferences.open = false;
             if let Some(editor) = self.editor.as_mut() {

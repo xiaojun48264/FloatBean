@@ -233,4 +233,14 @@ pub(super) fn general_card<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced
             ),
         ))
         .child(setting("界面字体", font_select))
+        .child(setting(
+            "截图时隐藏设置窗口",
+            toggle_switch::<H>(
+                "general-hide-settings-during-capture",
+                "截图时隐藏设置窗口",
+                ui.value.capture.hide_windows_during_capture,
+                reduced,
+                |p| &mut p.capture.hide_windows_during_capture,
+            ),
+        ))
 }

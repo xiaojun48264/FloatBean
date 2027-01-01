@@ -111,6 +111,45 @@ fn settings_pill_tracks_the_latest_tab_without_moving_buttons() {
     );
 }
 
+fn update_release(notes: String) -> fb_core::UpdateRelease {
+    fb_core::UpdateRelease {
+        version: "0.2.0".into(),
+        notes,
+        setup_name: "floatbean-0.2.0-windows-x64-setup.exe".into(),
+        setup_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/floatbean-0.2.0-windows-x64-setup.exe".into(),
+        setup_size: 24_500_000,
+        checksums_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/SHA256SUMS.txt".into(),
+    }
+}
+
+#[test]
+fn update_notes_wrap_inside_the_padded_card_and_push_down_the_actions() {
+    let mut rt = runtime(1800.);
+    for notes in [
+        "优化截图时设置窗口的显示效果".repeat(10),
+        format!("https://example.com/{}", "W".repeat(160)),
+    ] {
+        rt.update(|s, tx| {
+            tx.instant();
+            s.preferences.update = fb_core::UpdateStatus::Available {
+                release: update_release(notes),
+            };
+        });
+        rt.frame(0.016);
+        let [bx, by, bw, bh] = rt.presented("update-notes-box").unwrap().0;
+        let [x, y, w, h] = rt.presented("update-notes").unwrap().0;
+        assert!(
+            bx + bw <= 480. && x >= bx + 10. && x + w <= bx + bw - 10.,
+            "notes {x}+{w} outside box {bx}+{bw}"
+        );
+        assert!(
+            h > 40. && y + h <= by + bh - 10.,
+            "notes height {h}, box height {bh}"
+        );
+        assert!(rt.presented("update-download").unwrap().0[1] >= by + bh);
+    }
+}
+
 #[test]
 fn update_card_exposes_auto_check_toggle_scrolls_into_view_and_guards_install_exit() {
     let mut rt = runtime(1200.);
@@ -124,14 +163,7 @@ fn update_card_exposes_auto_check_toggle_scrolls_into_view_and_guards_install_ex
     rt.frame(0.016);
     assert!(!rt.state.preferences.value.general.auto_check_updates);
 
-    let release = fb_core::UpdateRelease {
-        version: "0.2.0".into(),
-        notes: "- 优化灵动岛弹簧动效".into(),
-        setup_name: "floatbean-0.2.0-windows-x64-setup.exe".into(),
-        setup_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/floatbean-0.2.0-windows-x64-setup.exe".into(),
-        setup_size: 24_500_000,
-        checksums_url: "https://github.com/xiaojun48264/FloatBean/releases/download/v0.2.0/SHA256SUMS.txt".into(),
-    };
+    let release = update_release("- 优化灵动岛弹簧动效".into());
     rt.update(|s, _| {
         s.preferences.update = fb_core::UpdateStatus::Available {
             release: release.clone(),
@@ -703,6 +735,22 @@ fn compact_window_keeps_close_and_conflict_visible() {
     }
     click(&mut rt, "island-conflict");
     assert!(rt.find("island-shortcut-input-1").is_some());
+}
+
+#[test]
+fn settings_capture_switch_keeps_the_panel_opaque_and_is_independent_of_the_island() {
+    let mut rt = runtime(1200.);
+    let hide_settings = |app: &App| app.preferences.value.capture.hide_windows_during_capture;
+    assert!(hide_settings(&rt.state));
+    let (x, y) = rt.find("general-hide-settings-during-capture").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+    assert!(!hide_settings(&rt.state));
+    assert!(!rt.state.preferences.value.island.hide_during_capture);
+    let panel = rt.capture_subtree_pixels("island-settings").unwrap();
+    let rgba = panel.rgba();
+    assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
 }
 
 #[test]

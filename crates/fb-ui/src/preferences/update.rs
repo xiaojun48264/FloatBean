@@ -173,11 +173,17 @@ pub(super) fn update_card<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced:
             let notes = preview_release_notes(&release.notes);
             if !notes.is_empty() {
                 body = body.child(
-                    el().w_full()
+                    el().key("update-notes-box")
+                        .w_full()
                         .padding(10.)
                         .radius(9.)
                         .fill(theme::card_surface_subtle())
-                        .child(theme::label(notes, 12.5, 450., theme::card_ink_primary()).wrap()),
+                        .child(
+                            theme::label(notes, 12.5, 450., theme::card_ink_primary())
+                                .key("update-notes")
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
                 );
             }
             body = body.child(

@@ -266,7 +266,7 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
         )
 }
 
-fn showing_preferences<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> bool {
+pub(super) fn showing_preferences<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> bool {
     state.preferences.open
         && !state.locked
         && state.capture_failure.is_none()

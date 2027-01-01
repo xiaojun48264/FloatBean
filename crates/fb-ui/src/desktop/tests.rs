@@ -298,6 +298,58 @@ fn lock_drops_private_ui_and_unlock_requires_explicit_restore() {
 }
 
 #[test]
+fn capture_hides_settings_immediately_unless_explicitly_included() {
+    let mut state = DesktopAppState::new(FakeHandler::default());
+    state.open_preferences();
+    let bridge = DesktopSurfaceBridge::new();
+    state.attach_surface_bridge(bridge.clone());
+    let (wake, ready) = mpsc::channel();
+    bridge.set_waker(Arc::new(move || wake.send(()).unwrap()));
+    let (send, events) = mpsc::channel();
+    let event = |name| -> DesktopWake {
+        let send = send.clone();
+        Arc::new(move || send.send(name).unwrap())
+    };
+    state.set_hide_callback(event("hide"));
+    state.capture_hide_callback = Some(event("hide_now"));
+    state.set_show_callback(event("show"));
+    let request = |state: &mut DesktopAppState<FakeHandler>, surface, visible| {
+        let worker = bridge.clone();
+        let handle = thread::spawn(move || worker.request(surface, visible));
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(state.drain_surface_requests());
+        handle.join().unwrap().unwrap();
+    };
+
+    request(&mut state, DesktopSurface::MainWindow, false);
+    assert_eq!(events.try_recv().unwrap(), "hide_now");
+    assert!(!state.is_visible());
+    request(&mut state, DesktopSurface::MainWindow, true);
+    assert_eq!(events.try_recv().unwrap(), "show");
+    assert!(state.is_visible() && state.preferences.open);
+
+    state.preferences.value.capture.hide_windows_during_capture = false;
+    *bridge.main_visible.lock().unwrap() = Some(Arc::new(|| true));
+    request(&mut state, DesktopSurface::MainWindow, false);
+    request(&mut state, DesktopSurface::Island, false);
+    assert!(state.is_visible());
+    request(&mut state, DesktopSurface::Island, true);
+    request(&mut state, DesktopSurface::MainWindow, true);
+    assert!(events.try_recv().is_err());
+    assert!(state.hidden.is_empty());
+
+    // Other views sharing the same window must still be excluded.
+    *bridge.main_visible.lock().unwrap() = Some(Arc::new(|| false));
+    state.confirm = Some(DesktopConfirm::ExitStickers { count: 1 });
+    request(&mut state, DesktopSurface::MainWindow, false);
+    assert_eq!(events.try_recv().unwrap(), "hide_now");
+    request(&mut state, DesktopSurface::MainWindow, true);
+    assert_eq!(events.try_recv().unwrap(), "show");
+    state.hide();
+    assert_eq!(events.try_recv().unwrap(), "hide");
+}
+
+#[test]
 fn only_the_owning_capture_can_restore_a_previously_visible_surface() {
     let mut state = DesktopAppState::new(FakeHandler::default());
     let request = |id, visible| DesktopSurfaceRequest {
@@ -578,7 +630,7 @@ fn island_stays_visible_during_capture_unless_hide_during_capture_is_enabled() {
         visible: false,
         reply: reply_tx,
     });
-    assert_eq!(reply_rx.recv().unwrap(), Ok(()));
+    assert_eq!(reply_rx.recv().unwrap(), Ok(surface::SurfaceAck::Applied));
     assert!(
         state.island_visible(),
         "island must remain visible by default during capture"

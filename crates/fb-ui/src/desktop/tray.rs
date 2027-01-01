@@ -260,6 +260,14 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         ));
     });
     if let Some(bridge) = capture_surface_bridge {
+        let capture_handle = handle.clone();
+        app = app.on_window(move |window| {
+            let window = window.clone();
+            capture_handle.update(move |state, _| {
+                // A normal hide can leave several DWM fade frames in the screenshot.
+                state.capture_hide_callback = Some(Arc::new(move || window.hide_now()));
+            });
+        });
         let bridge_wake_handle = handle.clone();
         let visibility_handle = handle.clone();
         *bridge.main_visible.lock().unwrap() =

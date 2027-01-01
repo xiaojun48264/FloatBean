@@ -18,12 +18,18 @@ pub enum DesktopSurface {
     Stickers,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SurfaceAck {
+    Applied,
+    SettingsIncluded,
+}
+
 /// A request sent by the capture worker and completed by the Rune UI thread.
 pub struct DesktopSurfaceRequest {
     pub(super) capture: fb_core::CaptureId,
     pub(super) surface: DesktopSurface,
     pub(super) visible: bool,
-    pub(super) reply: SyncSender<Result<(), String>>,
+    pub(super) reply: SyncSender<Result<SurfaceAck, String>>,
 }
 
 impl DesktopSurfaceRequest {
@@ -36,7 +42,11 @@ impl DesktopSurfaceRequest {
     }
 
     pub fn respond(self, result: Result<(), String>) {
-        let _ = self.reply.send(result);
+        let _ = self.reply.send(result.map(|()| SurfaceAck::Applied));
+    }
+
+    pub(super) fn include_settings(self) {
+        let _ = self.reply.send(Ok(SurfaceAck::SettingsIncluded));
     }
 }
 
@@ -192,10 +202,16 @@ impl DesktopSurfaceBridge {
         {
             waker();
         }
-        response
+        let ack = response
             .recv_timeout(std::time::Duration::from_secs(1))
             .map_err(|_| "Rune surface request timed out".to_owned())??;
-        if !visible && let Some(is_visible) = self.main_visible.lock().unwrap().clone() {
+        // Only a main-window hide needs its native visibility confirmed here.
+        // Overlays acknowledge their own hides via Rune's after_hidden callbacks.
+        if surface == DesktopSurface::MainWindow
+            && !visible
+            && ack == SurfaceAck::Applied
+            && let Some(is_visible) = self.main_visible.lock().unwrap().clone()
+        {
             while is_visible() {
                 if started.elapsed() >= Duration::from_secs(1) {
                     return Err("主窗口尚未隐藏".into());
