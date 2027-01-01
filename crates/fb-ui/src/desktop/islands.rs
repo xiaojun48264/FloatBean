@@ -322,6 +322,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     crate::island::ISLAND_CANVAS,
                     crate::island::island_window_view,
                 )
+                // The always-visible island should not keep a GPU device alive in tray mode.
+                .renderer(rune::RendererKind::Cpu)
                 .options(rune::OverlayOptions {
                     keys: rune::KeyPolicy::OnDemand,
                     input: rune::OverlayInput::Regions,

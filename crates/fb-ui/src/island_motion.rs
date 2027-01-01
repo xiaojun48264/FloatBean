@@ -388,6 +388,36 @@ mod tests {
     }
 
     #[test]
+    fn compact_readings_settle_after_one_frame() {
+        for edge in [
+            fb_core::IslandEdge::Top,
+            fb_core::IslandEdge::Left,
+            fb_core::IslandEdge::Right,
+        ] {
+            let mut rt = window_runtime(false);
+            rt.update(|s, tx| {
+                tx.instant();
+                s.prefs.edge = edge;
+                s.prefs.primary_metrics = vec![
+                    fb_core::IslandMetric::Cpu,
+                    fb_core::IslandMetric::Gpu,
+                    fb_core::IslandMetric::Memory,
+                ];
+            });
+            rt.frame(0.);
+            for value in ["9%", "16%", "17%", "100%", "--", "已暂停"] {
+                rt.update(|s, _| {
+                    s.monitor.values[2] = value.into();
+                });
+                assert!(
+                    !rt.frame(1. / 120.),
+                    "metric update started motion on {edge:?}: {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unprompted_monitor_updates_mid_flight_never_snap_running_spring() {
         let mut rt = window_runtime(false);
         rt.update(|s, tx| {
@@ -411,6 +441,80 @@ mod tests {
             after_metric[2] < 480.,
             "unprompted update snapped running spring: {after_metric:?}"
         );
+    }
+
+    #[test]
+    fn island_faces_paint_on_the_layered_cpu_surface() {
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+
+        let mut rt = window_runtime(false);
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        let mut painter = CpuPainter::new(1);
+        let size = (ISLAND_CANVAS.0 as u32, ISLAND_CANVAS.1 as u32);
+        let stride = size.0 as usize * 4;
+        let mut pixels = vec![0; stride * size.1 as usize];
+        let mut paint = |rt: &mut Runtime<IslandOverlayState>, pixels: &mut [u8]| {
+            let core = rt.core_mut();
+            painter.fill_masks(&mut core.text.atlas);
+            let scene = Scene::new(
+                &core.instances,
+                &core.text.atlas,
+                &core.images,
+                size,
+                [0.; 4],
+            )
+            .lcd(false)
+            .srgb_blend(core.srgb_blend())
+            .font_smoothing(core.font_smoothing())
+            .spatial_nodes(core.spatial_nodes());
+            painter
+                .paint(
+                    &scene,
+                    &mut Target::with_stride(pixels, size.0, size.1, stride),
+                )
+                .unwrap();
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        };
+        rt.update(|s, tx| {
+            tx.instant();
+            s.monitor.values[0] = "42%".into();
+            s.monitor.trends[0] = vec![(1000, Some(0.3)), (0, Some(0.42))];
+        });
+        rt.frame(0.);
+        paint(&mut rt, &mut pixels);
+        rt.update(|s, tx| {
+            tx.animated();
+            s.expanded = true;
+        });
+        for _ in 0..12 {
+            rt.frame(1. / 120.);
+        }
+        paint(&mut rt, &mut pixels);
+        for _ in 0..120 {
+            rt.frame(1. / 120.);
+        }
+        paint(&mut rt, &mut pixels);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.detail = Some(0);
+        });
+        rt.frame(0.);
+        paint(&mut rt, &mut pixels);
+        rt.update(|s, tx| {
+            tx.instant();
+            s.expanded = false;
+            s.detail = None;
+            s.activity = "翻译中".into();
+        });
+        rt.frame(0.);
+        rt.frame(0.19);
+        paint(&mut rt, &mut pixels);
+        let first = pixels.clone();
+        let commits = rt.stats.commits;
+        rt.frame(0.25);
+        paint(&mut rt, &mut pixels);
+        assert!(first != pixels, "translation ring stopped moving");
+        assert_eq!(rt.stats.commits, commits);
     }
 
     #[test]

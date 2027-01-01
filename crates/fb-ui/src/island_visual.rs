@@ -141,9 +141,12 @@ fn capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
             "island-disk",
             "island-network",
         ][i];
+        // Changing digit count can animate layout on every sample. Keep the
+        // whole metric instant, including its centered caption in vertical mode.
         body = body.child(
             row()
                 .key(key)
+                .instant_changes()
                 .absolute(x, 0.5)
                 .size(width, 37.)
                 .center_y()
@@ -211,6 +214,7 @@ fn vertical_capsule(prefs: &IslandPreferences, m: &MonitorView) -> El {
         body = body.child(
             col()
                 .key(key)
+                .instant_changes()
                 .absolute(4., y + 2.)
                 .size(VERTICAL_COMPACT_W - 8., cell_h - 4.)
                 .center()
@@ -263,16 +267,45 @@ fn stroke(d: &str, ink: Color, size: f32) -> El {
 mod monitor;
 use monitor::{details, overview};
 
-fn progress(s: &IslandOverlayState, diameter: f32, animate_ring: bool) -> El {
+fn progress_arc(s: &IslandOverlayState, k: f32, animate_ring: bool) -> El {
+    const SWEEP: f32 = 260. / 360.;
+    if animate_ring && s.progress.is_none() {
+        // Sweep the color around the ring. Rotating a canvas layer requires the GPU.
+        let track = mint().alpha(0.11);
+        let outer = (24. + 1.65) * k;
+        let inner = (24. - 1.65) * k;
+        let inset = (37. * k - outer) / 2.;
+        return el()
+            .size(outer, outer)
+            .absolute(inset, inset)
+            .radius(outer / 2.)
+            .conic_gradient(
+                [0.5, 0.5],
+                0.,
+                [
+                    (0., track),
+                    (0.01, mint()),
+                    (SWEEP, mint()),
+                    (SWEEP + 0.01, track),
+                ],
+            )
+            .looping(LoopSpec::conic_angle(1.1))
+            .center()
+            .child(
+                el().size(inner, inner)
+                    .radius(inner / 2.)
+                    .fill(Color::BLACK),
+            );
+    }
     let start = -FRAC_PI_2
-        + if s.progress.is_none() && !animate_ring {
+        + if s.progress.is_none() {
             s.ring_phase * TAU
         } else {
             0.
         };
     // The rotating indeterminate arc in the reference spans about 260°.
     // A known job percentage always supersedes this decorative sweep.
-    let sweep = s.progress.map_or(260. / 360., |p| p.min(100) as f32 / 100.) * TAU;
+    let sweep = s.progress.map_or(SWEEP, |p| p.min(100) as f32 / 100.) * TAU;
     let arc = Shape::new()
         .stroke_path(
             &Path::arc([14., 14.], 12., 0., TAU),
@@ -286,14 +319,14 @@ fn progress(s: &IslandOverlayState, diameter: f32, animate_ring: bool) -> El {
             LineCap::Round,
             mint(),
         );
-    let k = diameter / 37.;
-    let mut ring = canvas(arc.view_box(28., 28.))
-        .key("island-progress")
+    canvas(arc.view_box(28., 28.))
         .size(28. * k, 28. * k)
-        .absolute(4.5 * k, 4.5 * k);
-    if animate_ring && s.progress.is_none() {
-        ring = ring.looping(LoopSpec::rotation(1.1));
-    }
+        .absolute(4.5 * k, 4.5 * k)
+}
+
+fn progress(s: &IslandOverlayState, diameter: f32, animate_ring: bool) -> El {
+    let k = diameter / 37.;
+    let ring = progress_arc(s, k, animate_ring).key("island-progress");
     styled_surface(diameter, diameter, diameter / 2., SurfaceCorners::All)
         .key("island-activity")
         .child(ring)

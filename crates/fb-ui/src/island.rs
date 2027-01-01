@@ -286,7 +286,7 @@ impl RuneIslandSurface {
         }
         self.handle.update(move |s, tx| {
             // Semantic face changes animate on Rune's VSync-paced spring engine.
-            // Unprompted periodic metric refreshes stay instant without touching running tracks.
+            // Compact metrics opt out locally so a refresh cannot snap the island spring.
             if face_changed {
                 tx.animated();
             }
