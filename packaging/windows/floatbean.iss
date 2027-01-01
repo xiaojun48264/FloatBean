@@ -8,10 +8,10 @@
 ;   AppIconPath    - Path to assets\brand\FloatBean-app.ico
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "0.4.0.0"
+  #define NumericVersion "0.5.0.0"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\..\target\release"
