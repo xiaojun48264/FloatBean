@@ -5,7 +5,7 @@ use super::{
     SIZED_GLYPHS, SnapshotCoverage,
 };
 use crate::{Annotation, AnnotationKind, PixelExtent};
-use fb_core::{AnnotationThickness, MonoTime, TextBlock};
+use fb_core::{MonoTime, TextBlock};
 
 pub(super) fn draw_series(
     out: &mut [u8],
@@ -650,7 +650,7 @@ fn blend_pixel(out: &mut [u8], row: usize, extent: PixelExtent, x: i32, y: i32, 
 
 #[cfg(test)]
 fn annotation_metrics(scale_percent: u32) -> (i32, f32, f32, f32, u32) {
-    let m = AnnotationThickness::Medium.metrics(scale_percent);
+    let m = fb_core::AnnotationThickness::Medium.metrics(scale_percent);
     (
         m.rect_border_px as i32,
         m.stroke_px,
@@ -707,11 +707,8 @@ pub(super) fn draw_annotations(
                 let cy = rect.y as f64 + f64::from(rect.height) / 2.0;
                 let rx = (f64::from(rect.width) / 2.0).max(0.5);
                 let ry = (f64::from(rect.height) / 2.0).max(0.5);
-                let band = match annotation.style.thickness {
-                    AnnotationThickness::Small => 0.22,
-                    AnnotationThickness::Medium => 0.35,
-                    AnnotationThickness::Large => 0.52,
-                };
+                let inner_x = rx - f64::from(rect_border_px);
+                let inner_y = ry - f64::from(rect_border_px);
                 for y in rect.y
                     ..rect
                         .y
@@ -724,7 +721,11 @@ pub(super) fn draw_annotations(
                     {
                         let dx = (f64::from(x) + 0.5 - cx) / rx;
                         let dy = (f64::from(y) + 0.5 - cy) / ry;
-                        if (dx * dx + dy * dy - 1.0).abs() < band {
+                        if dx * dx + dy * dy <= 1.
+                            && (inner_x <= 0.
+                                || inner_y <= 0.
+                                || (dx * rx / inner_x).powi(2) + (dy * ry / inner_y).powi(2) >= 1.)
+                        {
                             set_pixel(out, row, extent, x, y, color);
                         }
                     }
@@ -805,7 +806,7 @@ pub(super) fn draw_annotations(
                 }
             }
             AnnotationKind::Text(text) => {
-                draw_annotation_text(out, row, extent, rect, text, font_px, dpi, color)
+                draw_annotation_text(out, row, extent, rect, text, font_px, dpi, annotation.style)
             }
         }
         count += 1;
@@ -1084,15 +1085,15 @@ fn draw_annotation_text(
     text: &str,
     font_px: u32,
     dpi: f32,
-    color: [u8; 4],
+    style: fb_core::AnnotationStyle,
 ) {
+    let color = style.color.rgba();
     let pad = (6.0 * dpi).round() as i32;
     let inner_x = rect.x.saturating_add(pad);
     let inner_y = rect.y.saturating_add(pad);
     let max_from_extent = extent.width.saturating_sub(inner_x.max(0) as u32);
     let box_inner_w = rect.width.saturating_sub((pad * 2) as u32).max(1);
     let wrap_w = box_inner_w.min(max_from_extent.max(1));
-    let lines = wrap_overlay_text(text, wrap_w, font_px);
     let clip = ClipRect {
         x0: rect.x.max(0),
         y0: rect.y.max(0),
@@ -1105,6 +1106,18 @@ fn draw_annotation_text(
             .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX))
             .min(i32::try_from(extent.height).unwrap_or(i32::MAX)),
     };
+    let inner_h = rect.height.saturating_sub((pad * 2) as u32).max(1);
+    if let Some((w, h, mask)) = super::ANNOTATION_GLYPHS
+        .get()
+        .and_then(|render| render(text, wrap_w, inner_h, style, font_px))
+        && w > 0
+        && h > 0
+        && (w as usize).checked_mul(h as usize) == Some(mask.len())
+    {
+        blit_mask_clipped(out, row, extent, inner_x, inner_y, w, h, &mask, color, clip);
+        return;
+    }
+    let lines = wrap_overlay_text(text, wrap_w, font_px);
     let mut cursor_y = inner_y;
     let gap = (2.0 * dpi).round().max(2.0) as u32;
     for line in &lines {

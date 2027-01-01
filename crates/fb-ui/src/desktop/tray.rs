@@ -215,6 +215,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 ..Default::default()
             })
             .on_key(crate::editor::editor_key)
+            .poll(crate::editor::save::poll)
             .interactive(true)
             .release_gpu_when_hidden(),
         EditorSnapshot::new(0, 0, fb_core::Revision::new(0)),

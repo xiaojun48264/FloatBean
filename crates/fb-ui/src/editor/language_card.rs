@@ -45,6 +45,9 @@ fn light_card_button(
     el().key(key)
         .role("button")
         .label(title.to_owned())
+        .help(title)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
         .size(width, 30.)
         .radius(9.)
         .center()
@@ -59,6 +62,9 @@ fn card_close_button(key: &'static str) -> El {
     el().key(key)
         .role("button")
         .label("关闭")
+        .help("关闭（Esc）")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
         .size(28., 28.)
         .radius(8.)
         .center()
@@ -342,7 +348,10 @@ pub(super) fn ocr_only_card(state: &EditorSnapshot, card_w: f32) -> El {
                 .reveal_caret_on_focus(true)
                 .return_inserts_newline(true)
                 .color(theme::card_ink_primary())
-                .on_edit(|s: &mut EditorSnapshot| &mut s.correction),
+                .on_edit(|s: &mut EditorSnapshot| &mut s.correction)
+                .on_input_change(|s: &mut EditorSnapshot, _| {
+                    s.correction_generation = s.correction_generation.wrapping_add(1)
+                }),
             |s, next| update_scroll_slot(&mut s.ocr_scroll, next),
         )
     };
@@ -397,8 +406,47 @@ pub(super) fn ocr_only_card(state: &EditorSnapshot, card_w: f32) -> El {
             Some(theme::ICON_COPY),
             LightStyle::Primary,
             |s, tx| {
-                if s.text_valid.load(Ordering::Acquire) && s.original.is_some() {
-                    tx.copy(s.correction.text.clone());
+                if !s.output_ready() || s.awaiting_preview.load(Ordering::Acquire) {
+                    s.set_status("请先完成当前编辑再复制文字");
+                    return;
+                }
+                if s.text_valid.load(Ordering::Acquire)
+                    && s.original.is_some()
+                    && !s.has_modal()
+                    && !s.correction.is_composing()
+                    && !s.correction.text.trim().is_empty()
+                {
+                    let generation = s.correction_generation;
+                    let owner = (s.capture_id, s.revision(), s.original_revision());
+                    let queue = Arc::downgrade(&s.command_queue);
+                    s.output_pending = true;
+                    tx.copy_then(
+                        s.correction.text.clone(),
+                        move |s: &mut EditorSnapshot, result, _| {
+                            if !queue.ptr_eq(&Arc::downgrade(&s.command_queue))
+                                || owner.0 != s.capture_id
+                                || owner.1 != s.revision()
+                            {
+                                return;
+                            }
+                            s.output_pending = false;
+                            if owner.2 != s.original_revision()
+                                || generation != s.correction_generation
+                                || s.correction.is_composing()
+                                || s.gesture_active()
+                                || s.has_modal()
+                                || s.draft_rect.is_some()
+                                || !s.text_valid.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            if result.is_ok() {
+                                s.queue_output(EditorCommand::FinishOcrCopy);
+                            } else {
+                                s.set_status("文字未复制，请重试");
+                            }
+                        },
+                    );
                 }
             },
         ))

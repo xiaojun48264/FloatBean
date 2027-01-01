@@ -19,7 +19,7 @@ fn crop() -> fb_image::MaskedCrop {
 }
 
 #[test]
-fn plain_png_flattens_annotations_and_keeps_the_mask_on_top() {
+fn plain_png_preserves_marks_above_an_opaque_source_independent_mask() {
     let mut editor = EditorSession::new(
         fb_image::PixelExtent::new(24, 24),
         vec![255; 24 * 24 * 4],
@@ -42,12 +42,47 @@ fn plain_png_flattens_annotations_and_keeps_the_mask_on_top() {
         .render()
         .unwrap();
     assert!(
-        preview
+        masked
             .rgba8()
             .as_chunks::<4>()
             .0
             .iter()
             .all(|p| *p == [0, 0, 0, 255])
+    );
+    assert!(
+        preview
+            .rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 120)
+    );
+    assert!(
+        preview
+            .rgba8()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255)
+    );
+    // Reversing the operation order and replacing every source pixel must
+    // produce exactly the same file, including antialiased arrow edges.
+    let mut other = EditorSession::new(
+        fb_image::PixelExtent::new(24, 24),
+        [8, 110, 235, 120u8].repeat(24 * 24),
+        RectPx::new(0, 0, 24, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    other
+        .add_occlusion(RectPx::new(0, 0, 24, 24), MaskColor::new(0, 0, 0))
+        .unwrap();
+    other
+        .add_annotation(fb_image::AnnotationKind::Arrow, RectPx::new(2, 2, 16, 16))
+        .unwrap();
+    assert_eq!(
+        fb_image::encode_png(&masked).unwrap(),
+        fb_image::encode_png(&other.masked_crop().unwrap()).unwrap()
     );
     assert!(
         fb_image::encode_png(&masked).unwrap()

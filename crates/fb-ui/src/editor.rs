@@ -12,8 +12,14 @@ use fb_core::{AnnotationStyle, RectPx, RedactionMode, Revision, TextBlock};
 use rune::{Color, Cursor, Cx, El, TextStyle, Tx, col, el, row, text};
 use rune::{Key, KeyEvent};
 
+mod font;
+pub use font::{fit as fit_annotation_text, rasterize_annotation};
 mod language_card;
+mod output;
+pub use output::{DraftCommit, DraftReceipt};
+use output::{Output, PendingDraft};
 mod preview;
+pub(crate) mod save;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -23,8 +29,10 @@ pub use view::editor_overlay_view;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorTool {
+    /// Idle canvas state; never exposed as a toolbar button.
     Select,
     Rectangle,
+    Ellipse,
     Arrow,
     Text,
     Brush,
@@ -74,6 +82,10 @@ pub enum PostSelectAction {
 /// the worker composite to finish rasterizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveAnnotation {
+    Ellipse {
+        rect: RectPx,
+        style: AnnotationStyle,
+    },
     Rectangle {
         rect: RectPx,
         style: AnnotationStyle,
@@ -110,7 +122,9 @@ pub enum DiscardPrompt {
 /// `EditorSession`, `Composite`, and `SubmissionProtocol` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
+    CommitDraft(DraftCommit),
     ExtractText,
+    FinishOcrCopy,
     TranslateSelection,
     ToggleTranslationOverlay,
     FlipTranslationTarget,
@@ -131,6 +145,11 @@ pub enum EditorCommand {
     ToggleLanguage(String),
     MoveAnnotation(u64, i32, i32),
     ResizeAnnotation(u64, RectPx),
+    EditArrow {
+        id: u64,
+        start: (i32, i32),
+        end: (i32, i32),
+    },
     UpdateAnnotationStyle {
         id: u64,
         style: AnnotationStyle,
@@ -172,14 +191,21 @@ pub enum EditorCommand {
     CloseSticker(u64),
 }
 
-/// A small, UI-owned annotation projection. The image adapter keeps the annotation kind and
-/// source pixels, while Rune only needs a stable id, physical rectangle, and whether it is a
-/// resizable text box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Geometry in physical crop pixels for picking and manipulating marks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewGeometry {
+    Rectangle,
+    Ellipse,
+    Arrow { start: (i32, i32), end: (i32, i32) },
+    Brush(Vec<(i32, i32)>),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewAnnotation {
     id: u64,
     rect: RectPx,
-    is_text: bool,
+    geometry: PreviewGeometry,
     style: AnnotationStyle,
 }
 
@@ -188,7 +214,7 @@ impl PreviewAnnotation {
         Self {
             id,
             rect,
-            is_text: false,
+            geometry: PreviewGeometry::Rectangle,
             style: AnnotationStyle::new(
                 fb_core::AnnotationColor::RED,
                 fb_core::AnnotationThickness::Medium,
@@ -200,7 +226,7 @@ impl PreviewAnnotation {
         Self {
             id,
             rect,
-            is_text: true,
+            geometry: PreviewGeometry::Text(String::new()),
             style: AnnotationStyle::new(
                 fb_core::AnnotationColor::RED,
                 fb_core::AnnotationThickness::Medium,
@@ -213,20 +239,43 @@ impl PreviewAnnotation {
         self
     }
 
-    pub const fn id(self) -> u64 {
+    pub fn with_geometry(mut self, geometry: PreviewGeometry) -> Self {
+        self.geometry = geometry;
+        self
+    }
+
+    fn tool(&self) -> EditorTool {
+        match self.geometry {
+            PreviewGeometry::Rectangle => EditorTool::Rectangle,
+            PreviewGeometry::Ellipse => EditorTool::Ellipse,
+            PreviewGeometry::Text(_) => EditorTool::Text,
+            PreviewGeometry::Arrow { .. } => EditorTool::Arrow,
+            PreviewGeometry::Brush(_) => EditorTool::Brush,
+        }
+    }
+
+    pub const fn id(&self) -> u64 {
         self.id
     }
 
-    pub const fn rect(self) -> RectPx {
+    pub const fn rect(&self) -> RectPx {
         self.rect
     }
 
-    pub const fn is_text(self) -> bool {
-        self.is_text
+    pub const fn is_text(&self) -> bool {
+        matches!(self.geometry, PreviewGeometry::Text(_))
     }
 
-    pub const fn style(self) -> AnnotationStyle {
+    pub const fn style(&self) -> AnnotationStyle {
         self.style
+    }
+}
+
+impl Drop for PreviewAnnotation {
+    fn drop(&mut self) {
+        if let PreviewGeometry::Text(value) = &mut self.geometry {
+            fb_core::zeroize_string(value);
+        }
     }
 }
 
@@ -276,6 +325,18 @@ fn mask_backdrop_crop(
 
 #[derive(Debug, Clone)]
 pub struct EditorSnapshot {
+    /// The last editor request processed by the worker (not a translation revision).
+    pub processed_request: u64,
+    pub draft_receipt: Option<DraftReceipt>,
+    pending_draft: Option<PendingDraft>,
+    pub history_completed: u64,
+    history_pending: u64,
+    selection_pending: bool,
+    output_pending: bool,
+    // Prevent an irreversible text copy while the displayed edit still needs
+    // a worker snapshot. Unlike text_valid, this does not hide the OCR drawer.
+    awaiting_preview: Arc<AtomicBool>,
+    correction_generation: u64,
     original: Option<(Revision, String)>,
     correction: rune::TextEdit,
     pub intent: CaptureIntent,
@@ -290,8 +351,10 @@ pub struct EditorSnapshot {
     pub(crate) ocr_scroll: (f32, f32, f32),
     pub(crate) translation_scroll: (f32, f32, f32),
     pub(crate) pointer_px: Option<(i32, i32)>,
+    pointer_local: Option<(f32, f32)>,
     pub(crate) dragging_selection: bool,
     pub(crate) down_had_crop: bool,
+    clearing_mark: bool,
     pub(crate) drawing_annotation: bool,
     pub(crate) live_draft: Option<LiveAnnotation>,
     pub(crate) pending_live_marks: Vec<(Revision, LiveAnnotation)>,
@@ -306,17 +369,22 @@ pub struct EditorSnapshot {
     crop: Option<RectPx>,
     grab: Option<(RectPx, i32, i32)>,
     selected_mark: Option<u64>,
+    mark_drag: Option<preview::MarkDrag>,
+    editing_text: Option<u64>,
     pending_style_edit: Option<(u64, AnnotationStyle)>,
     drafting: Arc<AtomicBool>,
     cursor: (i32, i32),
     anchor: Option<(i32, i32)>,
     draft_rect: Option<RectPx>,
+    draft_manual_size: bool,
     pub(crate) dismissed_draft_on_down: bool,
     pub(crate) text_resize_origin: Option<RectPx>,
     draft: rune::TextEdit,
+    font_query: Option<rune::TextEdit>,
     pub(crate) sticker_choices: Vec<u64>,
     pub(crate) discard_prompt: Option<DiscardPrompt>,
     pub(crate) replace_prompt: Option<(std::path::PathBuf, Option<RectPx>)>,
+    save_dialog: Option<save::SaveDialog>,
     pub selecting: bool,
     pub unsaved: bool,
     pub redactions_committed: bool,
@@ -338,19 +406,31 @@ pub struct EditorSnapshot {
     frozen_backdrop_pixels: Arc<[u8]>,
     frozen_backdrop: Option<((u32, u32), rune::Pixels)>,
     preview_annotations: Vec<PreviewAnnotation>,
+    redaction_rects: Vec<RectPx>,
     screenshot_available: bool,
     translation: Option<String>,
     stale_revision: Option<Revision>,
     status: String,
-    command_queue: Arc<Mutex<VecDeque<EditorCommand>>>,
+    command_queue: Arc<Mutex<VecDeque<(Revision, EditorCommand)>>>,
 }
 
 impl EditorSnapshot {
     pub fn new(width: u32, height: u32, revision: Revision) -> Self {
         Self {
+            processed_request: 0,
+            draft_receipt: None,
+            pending_draft: None,
+            history_completed: 0,
+            history_pending: 0,
+            selection_pending: false,
+            output_pending: false,
+            awaiting_preview: Default::default(),
+            correction_generation: 0,
             crop: None,
             grab: None,
             selected_mark: None,
+            mark_drag: None,
+            editing_text: None,
             pending_style_edit: None,
             drafting: Default::default(),
             original: None,
@@ -367,8 +447,10 @@ impl EditorSnapshot {
             ocr_scroll: (0.0, 0.0, 0.0),
             translation_scroll: (0.0, 0.0, 0.0),
             pointer_px: None,
+            pointer_local: None,
             dragging_selection: false,
             down_had_crop: false,
+            clearing_mark: false,
             drawing_annotation: false,
             live_draft: None,
             pending_live_marks: Vec::new(),
@@ -383,12 +465,15 @@ impl EditorSnapshot {
             cursor: (0, 0),
             anchor: None,
             draft_rect: None,
+            draft_manual_size: false,
             dismissed_draft_on_down: false,
             text_resize_origin: None,
             draft: Default::default(),
+            font_query: None,
             sticker_choices: Vec::new(),
             discard_prompt: None,
             replace_prompt: None,
+            save_dialog: None,
             selecting: false,
             unsaved: false,
             redactions_committed: false,
@@ -410,6 +495,7 @@ impl EditorSnapshot {
             frozen_backdrop_pixels: Arc::default(),
             frozen_backdrop: None,
             preview_annotations: Vec::new(),
+            redaction_rects: Vec::new(),
             screenshot_available: false,
             translation: None,
             stale_revision: None,
@@ -455,15 +541,34 @@ impl EditorSnapshot {
     }
 
     pub(crate) fn apply_style_selection(&mut self, style: AnnotationStyle) {
+        if self.canvas_locked() || self.gesture_active() {
+            return;
+        }
         self.annotation_style = style;
+        if self.editing_text.is_some() {
+            return;
+        }
         if !self.selecting
-            && self.tool() == EditorTool::Select
             && let Some(id) = self.selected_mark
         {
-            if let Some(mark) = self.preview_annotations.iter_mut().find(|m| m.id == id) {
-                mark.style = style;
-            }
+            let bounds = RectPx::new(0, 0, self.extent_width, self.extent_height);
             self.pending_style_edit = Some((id, style));
+            if let Some(mark) = self.preview_annotations.iter_mut().find(|m| m.id == id) {
+                let resize = mark.style.font_family != style.font_family
+                    || mark.style.thickness != style.thickness;
+                mark.style = style;
+                if resize
+                    && let PreviewGeometry::Text(value) = &mark.geometry
+                    && !value.is_empty()
+                {
+                    let rect =
+                        font::fit(value, style, self.display_scale_percent, mark.rect, bounds);
+                    if rect != mark.rect {
+                        mark.rect = rect;
+                        self.selection = rect;
+                    }
+                }
+            }
             self.queue(EditorCommand::UpdateAnnotationStyle { id, style });
         } else {
             self.pending_style_edit = None;
@@ -472,6 +577,9 @@ impl EditorSnapshot {
     }
 
     pub(crate) fn apply_redaction_mode(&mut self, mode: RedactionMode) {
+        if self.canvas_locked() || self.gesture_active() {
+            return;
+        }
         self.redaction_mode = mode;
         self.queue(EditorCommand::SetRedactionMode(mode));
     }
@@ -484,8 +592,7 @@ impl EditorSnapshot {
         self.preview_pixel
     }
 
-    /// Owned RGBA pixels copied from the worker's rendered composite. Keeping ownership in the
-    /// snapshot lets Rune rebuild its retained cell tree without borrowing worker state.
+    /// The masked background and attached panels. Editable annotations are layered separately.
     pub fn preview_pixels(&self) -> &[u8] {
         &self.preview_pixels
     }
@@ -518,6 +625,7 @@ impl EditorSnapshot {
             }
         }
         self.pending_live_marks.clear();
+        self.preview_annotations.clear();
         for block in &mut self.overlay_blocks {
             fb_core::zeroize_string(&mut block.source);
             if let Some(mut text) = block.translation.take() {
@@ -573,6 +681,7 @@ impl EditorSnapshot {
         let redaction = self.redaction_mode();
         let mark = self.selected_mark;
         let pending_style = self.pending_style_edit;
+        let edit_ack = self.processed_request != snapshot.processed_request;
         let same = self.capture_id == snapshot.capture_id && snapshot.screenshot_available();
         let geometry_jumped = !same
             || self.selecting != snapshot.selecting
@@ -643,6 +752,7 @@ impl EditorSnapshot {
         };
         if same && snapshot.original.is_some() && snapshot.original == self.original {
             snapshot.correction = std::mem::take(&mut self.correction);
+            snapshot.correction_generation = self.correction_generation;
             snapshot.ocr_scroll = self.ocr_scroll;
             snapshot.translation_scroll = self.translation_scroll;
         } else {
@@ -655,8 +765,13 @@ impl EditorSnapshot {
             snapshot.frozen_backdrop = frozen_backdrop;
             snapshot.frozen_backdrop_pixels = frozen_backdrop_pixels;
             snapshot.discard_prompt = self.discard_prompt;
-            snapshot.replace_prompt = self.replace_prompt.clone();
-            if self.selecting == snapshot.selecting {
+            if snapshot.revision() == self.revision() && self.selecting == snapshot.selecting {
+                snapshot.replace_prompt = self.replace_prompt.take();
+                snapshot.save_dialog = self.save_dialog.take();
+            } else if self.save_dialog.is_some() || self.replace_prompt.is_some() {
+                snapshot.set_status("截图已更改，请核对预览后重新保存");
+            }
+            if self.selecting == snapshot.selecting && !edit_ack {
                 snapshot.pending_live_marks = self
                     .pending_live_marks
                     .iter()
@@ -665,22 +780,55 @@ impl EditorSnapshot {
                     .collect();
             }
         }
-        if same && snapshot.revision() == self.revision() {
+        // A translation can advance the output revision without changing the
+        // coordinate space of the current gesture or text field.
+        let same_canvas = same
+            && self.selecting == snapshot.selecting
+            && self.extent() == snapshot.extent()
+            && self.crop_origin == snapshot.crop_origin;
+        if same_canvas {
+            let completed = snapshot
+                .history_completed
+                .saturating_sub(self.history_completed);
+            snapshot.history_pending = self.history_pending.saturating_sub(completed);
+            // A newer revision invalidates a queued selection/output before
+            // host dispatch. In that case no worker receipt will ever arrive.
+            if !edit_ack && snapshot.revision() == self.revision() {
+                snapshot.selection_pending = self.selection_pending;
+                snapshot.output_pending = self.output_pending;
+            }
             snapshot.crop = self.crop;
             snapshot.selection = self.selection;
             snapshot.dragging_selection = self.dragging_selection;
+            snapshot.pointer_local = self.pointer_local;
+            snapshot.grab = self.grab;
+            let target_present = self.selected_mark.is_none()
+                || snapshot
+                    .preview_annotations
+                    .iter()
+                    .any(|m| Some(m.id) == self.selected_mark);
+            if target_present {
+                snapshot.mark_drag = self.mark_drag;
+                snapshot.text_resize_origin = self.text_resize_origin;
+            }
+            snapshot.editing_text = self.editing_text;
             snapshot.down_had_crop = self.down_had_crop;
+            snapshot.clearing_mark = self.clearing_mark;
             snapshot.drawing_annotation = self.drawing_annotation;
-            snapshot.live_draft = self.live_draft.clone();
+            if target_present || self.mark_drag.is_none() {
+                snapshot.live_draft = self.live_draft.clone();
+            }
             snapshot.draft = std::mem::take(&mut self.draft);
+            snapshot.font_query = self.font_query.take();
             snapshot.draft_rect = self.draft_rect;
+            snapshot.draft_manual_size = self.draft_manual_size;
             snapshot.dismissed_draft_on_down = self.dismissed_draft_on_down;
-            snapshot.text_resize_origin = self.text_resize_origin;
             snapshot.draft_crop = self.draft_crop;
-            snapshot.drafting.store(self.has_draft(), Ordering::Release);
+            snapshot.drafting = self.drafting.clone();
             snapshot.anchor = self.anchor;
             snapshot.cursor = self.cursor;
         }
+        let pending = self.pending_draft.take().filter(|_| same);
         if !reuse_image && !update_in_place {
             self.preview_image.set_shared(0, 0, Arc::default());
             self.preview_image = rune::Pixels::new();
@@ -694,27 +842,27 @@ impl EditorSnapshot {
             self.preview_image = image;
         }
         if same {
-            self.set_tool(tool);
-            self.selected_mark = if tool == EditorTool::Select {
-                mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id))
-            } else {
-                None
-            };
-            if tool == EditorTool::Select
-                && let Some(selected) = self
-                    .preview_annotations
-                    .iter()
-                    .copied()
-                    .find(|m| Some(m.id) == self.selected_mark)
+            self.tool = tool;
+            self.selected_mark =
+                mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id));
+            if self.editing_text.is_some() {
+                self.annotation_style = style;
+            } else if let Some(selected) = self
+                .preview_annotations
+                .iter()
+                .find(|m| Some(m.id) == self.selected_mark)
             {
-                self.selection = selected.rect;
+                self.tool = selected.tool();
+                if self.mark_drag.is_none() && self.text_resize_origin.is_none() {
+                    self.selection = selected.rect;
+                }
                 if let Some((pending_id, desired)) = pending_style
                     && pending_id == selected.id
                 {
                     if selected.style() == desired {
                         self.pending_style_edit = None;
                         self.annotation_style = selected.style();
-                    } else {
+                    } else if !edit_ack {
                         // Worker snapshot is from an earlier in-flight edit; keep the newer
                         // local selection until the latest `UpdateAnnotationStyle` lands.
                         self.pending_style_edit = Some((pending_id, desired));
@@ -726,6 +874,9 @@ impl EditorSnapshot {
                         {
                             m.style = desired;
                         }
+                    } else {
+                        self.pending_style_edit = None;
+                        self.annotation_style = selected.style();
                     }
                 } else {
                     self.pending_style_edit = None;
@@ -739,11 +890,44 @@ impl EditorSnapshot {
                 self.annotation_style = style;
             }
             self.redaction_mode = redaction;
+            self.resolve_draft(pending, tx);
         }
     }
 
     pub fn preview_annotations(&self) -> &[PreviewAnnotation] {
         &self.preview_annotations
+    }
+
+    // Keep hit testing and painting in sync between pointer-up and the next
+    // worker snapshot, even if the user immediately changes the selection.
+    fn commit_geometry(&mut self, id: u64, command: EditorCommand) {
+        if let Some(mark) = self.preview_annotations.iter_mut().find(|m| m.id == id) {
+            let dx = self.selection.x - mark.rect.x;
+            let dy = self.selection.y - mark.rect.y;
+            let shift = |point: &mut (i32, i32)| {
+                point.0 += dx;
+                point.1 += dy;
+            };
+            match (&mut mark.geometry, &command) {
+                (
+                    PreviewGeometry::Arrow { start, end },
+                    EditorCommand::EditArrow {
+                        start: a, end: b, ..
+                    },
+                ) => {
+                    *start = *a;
+                    *end = *b;
+                }
+                (PreviewGeometry::Arrow { start, end }, _) => {
+                    shift(start);
+                    shift(end);
+                }
+                (PreviewGeometry::Brush(points), _) => points.iter_mut().for_each(shift),
+                _ => {}
+            }
+            mark.rect = self.selection;
+        }
+        self.queue(command);
     }
 
     pub const fn screenshot_available(&self) -> bool {
@@ -787,7 +971,11 @@ impl EditorSnapshot {
     }
 
     pub(crate) fn has_modal(&self) -> bool {
-        self.discard_prompt.is_some() || self.replace_prompt.is_some()
+        self.output_pending
+            || self.pending_draft.is_some()
+            || self.discard_prompt.is_some()
+            || self.replace_prompt.is_some()
+            || self.save_dialog.is_some()
     }
 
     pub fn queue_save_path(&mut self, mut path: std::path::PathBuf, commit_crop: Option<RectPx>) {
@@ -806,12 +994,12 @@ impl EditorSnapshot {
         replace: bool,
     ) {
         if let Some(rect) = commit_crop {
-            self.queue(EditorCommand::CommitSelection {
+            self.queue_output(EditorCommand::CommitSelection {
                 rect,
                 next: PostSelectAction::SaveTo { path, replace },
             });
         } else {
-            self.queue(EditorCommand::SaveTo { path, replace });
+            self.queue_output(EditorCommand::SaveTo { path, replace });
         }
     }
 
@@ -831,58 +1019,83 @@ impl EditorSnapshot {
         tx.instant();
         self.drafting.store(true, Ordering::Release);
         self.draft_rect = Some(rect);
+        self.draft_manual_size = false;
         self.text_resize_origin = None;
         self.draft_crop = if self.selecting { self.crop } else { None };
         self.draft = Default::default();
         tx.focus("editor-draft", true);
     }
 
+    fn fitted_draft(&self) -> Option<RectPx> {
+        let anchor = self.draft_rect?;
+        if self.draft_manual_size {
+            return Some(anchor);
+        }
+        let bounds = self
+            .draft_crop
+            .unwrap_or_else(|| RectPx::new(0, 0, self.extent_width, self.extent_height));
+        let composing = self.draft.is_composing().then(|| self.draft.display().0);
+        let value = composing.as_deref().unwrap_or(&self.draft.text);
+        // Do not undo a deliberate resize just by double-clicking and pressing Enter.
+        if let Some(id) = self.editing_text
+            && self.preview_annotations.iter().any(|m| {
+                m.id == id
+                    && m.style == self.annotation_style
+                    && matches!(&m.geometry,PreviewGeometry::Text(t) if t==value)
+            })
+        {
+            return Some(anchor);
+        }
+        Some(font::fit(
+            value,
+            self.annotation_style,
+            self.display_scale_percent,
+            anchor,
+            bounds,
+        ))
+    }
+
+    fn draft_changed(&self) -> bool {
+        let Some(rect) = self.fitted_draft() else {
+            return false;
+        };
+        if self.draft.text.trim().is_empty() {
+            return self.editing_text.is_some();
+        }
+        let Some(id) = self.editing_text else {
+            return true;
+        };
+        self.preview_annotations.iter().find(|mark| mark.id==id).is_none_or(|mark|
+            mark.rect!=rect || mark.style!=self.annotation_style ||
+            !matches!(&mark.geometry,PreviewGeometry::Text(value) if *value==self.draft.text))
+    }
+
     pub(crate) fn finish_text(&mut self, apply: bool) {
+        if self.pending_draft.is_some() {
+            return;
+        }
+        if apply && self.draft_changed() {
+            self.submit_draft(None);
+            return;
+        }
         self.drafting.store(false, Ordering::Release);
         self.text_resize_origin = None;
-        let draft_crop = self.draft_crop.take();
-        if let Some(rect) = self.draft_rect.take() {
-            let mut draft = std::mem::take(&mut self.draft);
-            if apply && !draft.text.trim().is_empty() {
-                let text = std::mem::take(&mut draft.text);
-                self.pending_live_marks.push((
-                    self.revision(),
-                    LiveAnnotation::Text {
-                        rect,
-                        text: text.clone(),
-                        style: self.annotation_style,
-                    },
-                ));
-                if let Some(crop) = draft_crop {
-                    let local_rect = RectPx::new(
-                        rect.x.saturating_sub(crop.x).max(0),
-                        rect.y.saturating_sub(crop.y).max(0),
-                        rect.width
-                            .min(
-                                crop.width
-                                    .saturating_sub(rect.x.saturating_sub(crop.x).max(0) as u32),
-                            )
-                            .max(1),
-                        rect.height
-                            .min(
-                                crop.height
-                                    .saturating_sub(rect.y.saturating_sub(crop.y).max(0) as u32),
-                            )
-                            .max(1),
-                    );
-                    self.queue(EditorCommand::CommitSelection {
-                        rect: crop,
-                        next: PostSelectAction::AddText {
-                            rect: local_rect,
-                            text,
-                        },
-                    });
-                } else {
-                    self.queue(EditorCommand::AddText { rect, text });
-                }
-            } else {
-                fb_core::zeroize_string(&mut draft.text);
-            }
+        self.draft_crop = None;
+        self.draft_rect = None;
+        if let Some(id) = self.editing_text.take()
+            && let Some(mark) = self.preview_annotations.iter().find(|m| m.id == id)
+        {
+            self.annotation_style = mark.style;
+            self.selection = mark.rect;
+        }
+        fb_core::zeroize_string(&mut self.draft.text);
+        self.draft = Default::default();
+    }
+
+    fn submit_selection(&mut self, rect: RectPx) {
+        if !self.selection_pending && self.pending_live_marks.is_empty() {
+            self.selection_pending = true;
+            self.queue(EditorCommand::Select(rect));
         }
     }
 
@@ -895,7 +1108,7 @@ impl EditorSnapshot {
         if self.selecting {
             self.crop = Some(rect);
         } else if self.tool() == EditorTool::Select {
-            self.queue(EditorCommand::Select(rect))
+            self.submit_selection(rect)
         } else if self.tool() == EditorTool::Text {
             self.start_text(rect, tx)
         } else {
@@ -942,6 +1155,10 @@ impl EditorSnapshot {
 
     pub fn set_preview_annotations(&mut self, annotations: impl Into<Vec<PreviewAnnotation>>) {
         self.preview_annotations = annotations.into();
+    }
+
+    pub fn set_redaction_rects(&mut self, rects: Vec<RectPx>) {
+        self.redaction_rects = rects;
     }
 
     pub fn set_revision(&mut self, revision: Revision) {
@@ -1033,6 +1250,7 @@ impl EditorSnapshot {
         self.original.as_ref().map(|(r, _)| *r)
     }
     pub fn set_original(&mut self, revision: Revision, text: &str) {
+        self.correction_generation = self.correction_generation.wrapping_add(1);
         self.original = Some((revision, text.to_owned()));
         self.correction.text = text.to_owned();
     }
@@ -1059,7 +1277,19 @@ impl EditorSnapshot {
             .command_queue
             .lock()
             .expect("editor command queue poisoned");
-        queue.drain(..).collect()
+        queue
+            .drain(..)
+            .filter_map(|(issued, command)| {
+                // A newer preview can arrive between overlay input and host drain.
+                // A prior output request must never authorize that newer image.
+                let bound = command.is_output()
+                    || matches!(
+                        command,
+                        EditorCommand::Select(_) | EditorCommand::CommitSelection { .. }
+                    );
+                (!bound || issued == self.revision()).then_some(command)
+            })
+            .collect()
     }
 
     /// Enqueue a command from a host-owned input adapter. Rune controls use the private queue
@@ -1073,6 +1303,31 @@ impl EditorSnapshot {
     }
 
     fn queue(&self, command: EditorCommand) {
+        if self.output_pending {
+            return;
+        }
+        if self.draft_rect.is_some() && matches!(command, EditorCommand::Undo | EditorCommand::Redo)
+        {
+            return;
+        }
+        if command.is_output() && !self.output_ready() {
+            return;
+        }
+        if !command.is_output()
+            && !matches!(
+                &command,
+                EditorCommand::SetTool(_)
+                    | EditorCommand::SetAnnotationStyle(_)
+                    | EditorCommand::SetRedactionMode(_)
+                    | EditorCommand::CloseSticker(_)
+                    | EditorCommand::PinTranslation
+                    | EditorCommand::OpenResult(_)
+                    | EditorCommand::Cancel
+                    | EditorCommand::ConfirmDiscard { .. }
+            )
+        {
+            self.awaiting_preview.store(true, Ordering::Release);
+        }
         if matches!(
             &command,
             EditorCommand::Cancel
@@ -1095,7 +1350,7 @@ impl EditorSnapshot {
         self.command_queue
             .lock()
             .expect("editor command queue poisoned")
-            .push_back(command);
+            .push_back((self.revision(), command));
         if let Some(wake) = &self.wake.0 {
             wake();
         }
@@ -1242,9 +1497,35 @@ impl RuneEditorSurface {
         self.handle.update(move |s, _| s.set_status(status));
     }
 
+    pub(crate) fn reject_draft(&self, token: u64) {
+        self.handle.update(move |s, tx| {
+            s.awaiting_preview.store(false, Ordering::Release);
+            s.reject_draft(token, tx);
+        });
+    }
+
+    pub(crate) fn reject_history(&self) {
+        self.handle
+            .update(|s, _| s.history_pending = s.history_pending.saturating_sub(1));
+    }
+
+    pub(crate) fn reject_selection(&self) {
+        self.handle.update(|s, _| {
+            s.awaiting_preview.store(false, Ordering::Release);
+            s.selection_pending = false;
+        });
+    }
+
+    pub(crate) fn reject_output(&self) {
+        self.handle.update(|s, _| s.output_pending = false);
+    }
+
     pub(crate) fn choose_sticker_to_close(&mut self, ids: Vec<u64>) {
         self.snapshot.sticker_choices = ids.clone();
-        self.handle.update(move |s, _| s.sticker_choices = ids);
+        self.handle.update(move |s, _| {
+            s.output_pending = false;
+            s.sticker_choices = ids;
+        });
     }
 
     pub(crate) fn prompt_discard(&mut self, prompt: DiscardPrompt) {
@@ -1268,7 +1549,19 @@ impl RuneEditorSurface {
         });
     }
 
-    pub fn update_snapshot(&mut self, snapshot: EditorSnapshot) {
+    pub fn update_snapshot(&mut self, mut snapshot: EditorSnapshot) {
+        if self.snapshot.capture_id == snapshot.capture_id
+            && self.snapshot.screenshot_available()
+            && snapshot.screenshot_available()
+        {
+            snapshot.command_queue = self.snapshot.command_queue.clone();
+            if self.snapshot.selecting == snapshot.selecting
+                && self.snapshot.extent() == snapshot.extent()
+                && self.snapshot.crop_origin == snapshot.crop_origin
+            {
+                snapshot.drafting = self.snapshot.drafting.clone();
+            }
+        }
         self.snapshot = snapshot.host_mirror();
         self.sync_display(snapshot.display_id);
         self.handle.update(move |state, tx| {
@@ -1281,30 +1574,6 @@ impl RuneEditorSurface {
     }
 }
 
-fn open_save_dialog(state: &mut EditorSnapshot, commit_crop: Option<RectPx>, tx: &mut Tx) {
-    if !state.screenshot_available() {
-        return;
-    }
-    let owner = (state.capture_id, state.revision());
-    let opening = Arc::downgrade(&state.command_queue);
-    let options = rune::FileDialogOptions::new()
-        .filter("PNG", &["png"])
-        .add_to_recent(false);
-    tx.save_file(options, move |s: &mut EditorOverlayState, result, _| {
-        if owner != (s.capture_id, s.revision())
-            || !s.screenshot_available()
-            || !opening.ptr_eq(&Arc::downgrade(&s.command_queue))
-        {
-            return;
-        }
-        match result {
-            Ok(Some(path)) => s.queue_save_path(path, commit_crop),
-            Ok(None) => {}
-            Err(_) => s.set_status("无法打开保存对话框，图片仍在"),
-        }
-    });
-}
-
 pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &mut Tx) {
     if state.has_modal() {
         return;
@@ -1313,26 +1582,26 @@ pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &m
         state.request_cancel();
         return;
     }
+    if let Some(output) = Output::from_command(&command) {
+        state.request_output(output, tx);
+        return;
+    }
     if state.selecting {
         match command {
             EditorCommand::Select(_) | EditorCommand::CommitSelection { .. } => {
                 state.queue(command);
-            }
-            EditorCommand::SubmitPng => {
-                if let Some(rect) = state.crop {
-                    open_save_dialog(state, Some(rect), tx);
-                }
             }
             _ => {}
         }
         return;
     }
     if matches!(command, EditorCommand::Undo | EditorCommand::Redo) {
+        if state.draft_rect.is_some() || state.gesture_active() {
+            state.set_status("请先完成当前编辑");
+            return;
+        }
         state.pending_style_edit = None;
-    }
-    if command == EditorCommand::SubmitPng {
-        open_save_dialog(state, None, tx);
-        return;
+        state.history_pending += 1;
     }
     state.queue(command);
 }
@@ -1340,6 +1609,34 @@ pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &m
 pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.screenshot_available() {
         return false;
+    }
+    if s.output_pending
+        || (s.history_pending != 0 && !matches!(event.key, Key::Command('z' | 'y') | Key::Escape))
+    {
+        return true;
+    }
+    if s.pending_draft.is_some() {
+        if event.key == Key::Escape {
+            s.cancel_pending_output();
+        }
+        return true;
+    }
+    if s.selection_pending || (s.selecting && !s.pending_live_marks.is_empty()) {
+        return true;
+    }
+    if s.gesture_active() && matches!(event.key, Key::Enter | Key::Command('s')) {
+        return true;
+    }
+    if (s.mark_drag.is_some()
+        || s.text_resize_origin.is_some()
+        || s.drawing_annotation
+        || s.dragging_selection)
+        && matches!(
+            event.key,
+            Key::Delete | Key::Left | Key::Up | Key::Down | Key::Right | Key::Text(_)
+        )
+    {
+        return true;
     }
     if s.discard_prompt.is_some() {
         if event.key == Key::Escape {
@@ -1354,8 +1651,22 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
         }
         return true;
     }
+    if s.save_dialog.is_some() {
+        return save::key(s, event, tx);
+    }
+    if s.font_query.is_some() {
+        if event.key == Key::Escape {
+            font::close(s, tx);
+            return true;
+        }
+        return false;
+    }
     if s.draft_rect.is_some() {
+        if s.draft.is_composing() {
+            return false;
+        }
         match event.key {
+            Key::Command('s') => perform(s, EditorCommand::SubmitPng, tx),
             Key::Enter if !event.mods.shift => {
                 tx.instant();
                 s.finish_text(true);
@@ -1394,6 +1705,10 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
         {
             return s.copy_hovered_hex(tx);
         }
+        Key::Escape if s.selected_mark.take().is_some() => {
+            s.pending_style_edit = None;
+            s.tool = EditorTool::Select;
+        }
         Key::Escape if s.show_text_drawer => {
             s.show_text_drawer = false;
         }
@@ -1410,12 +1725,9 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
         Key::Enter if s.selecting => {
             if let Some(rect) = s.crop {
                 if s.intent == CaptureIntent::Translate {
-                    s.queue(EditorCommand::Select(rect));
+                    s.submit_selection(rect);
                 } else {
-                    s.queue(EditorCommand::CommitSelection {
-                        rect,
-                        next: PostSelectAction::CopyPng,
-                    });
+                    s.request_output(Output::Copy, tx);
                 }
             }
             return true;
@@ -1450,6 +1762,14 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
                 _ => (0, step),
             };
             let (width, height) = s.extent();
+            if let Some(id) = s.selected_mark {
+                let next = shift_rect(s.selection, dx, dy, (width, height));
+                if s.selection != next {
+                    s.selection = next;
+                    s.commit_geometry(id, EditorCommand::MoveAnnotation(id, next.x, next.y));
+                }
+                return true;
+            }
             if let Some(rect) = s.crop {
                 let rect = shift_rect(rect, dx, dy, (width, height));
                 s.crop = Some(rect);

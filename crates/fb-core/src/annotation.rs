@@ -138,34 +138,68 @@ impl AnnotationThickness {
 pub struct AnnotationStyle {
     pub color: AnnotationColor,
     pub thickness: AnnotationThickness,
+    /// An installed family from the process font catalog; never user-entered text.
+    pub font_family: Option<&'static str>,
 }
 
 impl AnnotationStyle {
     pub const fn new(color: AnnotationColor, thickness: AnnotationThickness) -> Self {
-        Self { color, thickness }
+        Self {
+            color,
+            thickness,
+            font_family: None,
+        }
     }
 }
 
-/// Strictly irreversible redaction modes. Reversible filters (blur, mosaic, semi-transparent
-/// overlays) are intentionally absent so redacted regions carry zero mutual information with
-/// the original pixels.
+/// Opaque replacement tiles. Never average or sample pixels inside a protected region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MosaicSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl MosaicSize {
+    pub const fn pixels(self) -> u32 {
+        match self {
+            Self::Small => 6,
+            Self::Medium => 12,
+            Self::Large => 20,
+        }
+    }
+
+    /// A shared slate palette keeps the preview identical to the exported mask.
+    pub fn tile(x: u32, y: u32) -> [u8; 4] {
+        const PATTERN: [[u8; 5]; 5] = [
+            [104, 159, 128, 78, 144],
+            [132, 88, 112, 162, 100],
+            [76, 120, 148, 98, 170],
+            [150, 96, 74, 136, 116],
+            [118, 172, 134, 106, 86],
+        ];
+        let v = PATTERN[(y % 5) as usize][(x % 5) as usize];
+        [v, v + 6, v + 12, 255]
+    }
+}
+
+/// Irreversible redaction modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RedactionMode {
     /// Solid opaque fill sampled strictly from pixels outside the redacted rectangle's perimeter.
     #[default]
     BackgroundFill,
-    /// Opaque random noise block generated strictly from runtime entropy with zero dependency
-    /// on the redacted pixels.
-    RandomNoise,
+    Mosaic(MosaicSize),
 }
 
 impl RedactionMode {
-    pub const ALL: [Self; 2] = [Self::BackgroundFill, Self::RandomNoise];
+    pub const ALL: [Self; 2] = [Self::BackgroundFill, Self::Mosaic(MosaicSize::Medium)];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::BackgroundFill => "背景填充",
-            Self::RandomNoise => "随机噪点",
+            Self::Mosaic(_) => "马赛克",
         }
     }
 }

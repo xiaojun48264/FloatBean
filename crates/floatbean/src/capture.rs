@@ -309,6 +309,9 @@ impl FrameSource for RuntimeCaptureFrames {
 
 #[derive(Debug)]
 pub struct CaptureRuntime {
+    pub(crate) processed_request: u64,
+    pub(crate) history_completed: u64,
+    pub(crate) draft_receipt: Option<fb_ui::DraftReceipt>,
     pub(crate) sticker_bridge: Option<DesktopSurfaceBridge>,
     pub(crate) clock: RuntimeClock,
     pub(crate) topology: DisplayTopology,
@@ -396,6 +399,9 @@ impl Default for CaptureRuntime {
             next_capture: 1,
             last_receipt: None,
             frozen_frame: None,
+            processed_request: 0,
+            history_completed: 0,
+            draft_receipt: None,
             capture_intent: fb_ui::CaptureIntent::Screenshot,
             display_id: None,
             display_extent: (0, 0),
@@ -556,6 +562,9 @@ impl CaptureRuntime {
     }
 
     pub fn complete_editor(&mut self) {
+        self.draft_receipt = None;
+        self.processed_request = 0;
+        self.history_completed = 0;
         self.restore_capture_surfaces();
         self.active_capture = None;
         self.last_receipt = None;

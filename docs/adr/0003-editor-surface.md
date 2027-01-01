@@ -21,6 +21,7 @@
 
 ## 输入与输出
 
+- 编辑器从 `EditorSession::preview_background` 接收已遮挡的底图和附加面板。Rune 先画原位译文，再恢复擦除区的遮挡像素，最后绘制手动标注。拖动时只更新标注几何，改字时由输入框接替原文字。导出由 `Composite` 按同样顺序展平。文字框使用 Rune 的字体测量和换行规则，预览与提交共用同一个物理像素矩形。
 - [标注样式](../../crates/fb-core/src/annotation.rs)定义八种颜色、三档粗细。预览和[导出绘制](../../crates/fb-image/src/compose/render.rs)都从 `AnnotationThickness::metrics(scale_percent)` 读取尺寸，避免换 DPI 后线宽或箭头大小不一致。
 - 点空白处结束文字草稿时，按下事件设置 `dismissed_draft_on_down`。抬起或取消时清除标记，避免同一次点击又新建空文本框。
 - [贴图](../../crates/fb-ui/src/sticker.rs)同时支持拖动和双击还原。用 `.on_drag` 检查位移长度，达到 3 pt 后调用 `tx.drag_window()`，避免与双击处理冲突。

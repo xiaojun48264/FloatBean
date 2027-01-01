@@ -128,7 +128,7 @@ pub(crate) const fn pin_safe_placement() -> OverlayPlacement {
 // ---------------------------------------------------------------------------
 // 20x20 Stroke SVG Icon Paths (1.65px, LineCap::Round)
 // ---------------------------------------------------------------------------
-pub(crate) const ICON_SELECT: &str = "M4 3 L14 10 L9.5 11.2 L7.5 16 Z";
+pub(crate) const ICON_ELLIPSE: &str = "M2 10 C2 1.5 18 1.5 18 10 C18 18.5 2 18.5 2 10 Z";
 pub(crate) const ICON_RECT: &str = "M3.5 5.5 H16.5 V14.5 H3.5 Z";
 pub(crate) const ICON_ARROW: &str = "M4 16 L16 4 M9 4 H16 V11";
 pub(crate) const ICON_TEXT: &str = "M4 5 H16 M10 5 V16 M7.5 16 H12.5";

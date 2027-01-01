@@ -364,6 +364,107 @@ fn editor_preview_rebuilds_owned_composite_after_occlusion_and_history() {
 }
 
 #[test]
+fn ocr_copy_ack_finishes_an_annotated_session_without_a_discard_prompt() {
+    let mut runtime = startup();
+    runtime.capture.capture(Revision::new(1)).unwrap();
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Ellipse,
+            rect: RectPx::new(10, 10, 60, 40),
+        },
+    );
+    let preview = build_editor_snapshot(&runtime);
+    assert!(preview.unsaved);
+    assert_eq!(
+        runtime.capture.editor().unwrap().annotations()[0].kind,
+        AnnotationKind::Ellipse
+    );
+    assert_eq!(
+        handle_editor_command(&mut runtime, EditorCommand::FinishOcrCopy),
+        "文字已复制"
+    );
+    assert!(!runtime.capture.capture_active());
+    assert!(!build_editor_snapshot(&runtime).screenshot_available());
+}
+
+#[test]
+fn saving_from_selection_publishes_only_the_crop_and_closes_the_editor() {
+    let mut runtime = startup();
+    runtime.handle_capture_action(ShellAction::CaptureRegion, Ticket::new(1, 1, 7, 1));
+    let path = std::env::temp_dir().join(format!(
+        "浮豆-crop-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let status = handle_editor_command(
+        &mut runtime,
+        EditorCommand::CommitSelection {
+            rect: RectPx::new(10, 10, 110, 60),
+            next: fb_ui::PostSelectAction::SaveTo {
+                path: path.clone(),
+                replace: false,
+            },
+        },
+    );
+    assert_eq!(status, "PNG 已保存");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(&bytes[16..20], &110_u32.to_be_bytes());
+    assert_eq!(&bytes[20..24], &60_u32.to_be_bytes());
+    assert!(runtime.capture.last_composite().is_none());
+    assert!(!runtime.capture.capture_active());
+}
+
+#[cfg(windows)]
+#[test]
+fn text_font_edits_are_rendered_in_the_export_and_undo_history() {
+    let mut runtime = startup();
+    runtime.capture.capture(Revision::new(1)).unwrap();
+    let style = fb_core::AnnotationStyle {
+        font_family: Some("Arial"),
+        ..Default::default()
+    };
+    handle_editor_command(&mut runtime, EditorCommand::SetAnnotationStyle(style));
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::AddText {
+            rect: RectPx::new(2, 2, 150, 80),
+            text: "Wii 浮豆".into(),
+        },
+    );
+    let first = runtime.capture.last_composite().unwrap().rgba8().to_vec();
+    let id = runtime.capture.editor().unwrap().annotations()[0].id;
+    let changed = fb_core::AnnotationStyle {
+        font_family: Some("Consolas"),
+        ..style
+    };
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::UpdateAnnotationStyle { id, style: changed },
+    );
+    let second = runtime.capture.last_composite().unwrap().rgba8().to_vec();
+    assert!(
+        first != second,
+        "font change must affect the composite pixels"
+    );
+    handle_editor_command(&mut runtime, EditorCommand::Undo);
+    assert_eq!(
+        runtime.capture.editor().unwrap().annotations()[0].style,
+        style
+    );
+    assert!(runtime.capture.last_composite().unwrap().rgba8() == first);
+    handle_editor_command(&mut runtime, EditorCommand::Redo);
+    let preview = runtime.capture.last_composite().unwrap();
+    assert!(preview.rgba8() == second);
+    let expected = fb_image::encode_png(&preview.as_masked_crop()).unwrap();
+    assert!(runtime.capture.submit_png(preview.revision()).unwrap() == expected);
+}
+
+#[test]
 fn png_matches_the_plain_annotated_preview_and_saving_preserves_edits() {
     let mut runtime = startup();
     let receipt = runtime.capture.capture(Revision::new(1)).unwrap();
@@ -378,6 +479,12 @@ fn png_matches_the_plain_annotated_preview_and_saving_preserves_edits() {
     let preview = runtime.capture.last_composite().unwrap();
     assert_ne!(preview.revision(), receipt.revision);
     assert!(before != preview.rgba8());
+    let canvas = build_editor_snapshot(&runtime);
+    assert!(
+        canvas.preview_pixels() == before,
+        "the base must not contain a baked-in arrow"
+    );
+    assert_eq!(canvas.preview_annotations().len(), 1);
     let expected = fb_image::encode_png(&preview.as_masked_crop()).unwrap();
     let path =
         std::env::temp_dir().join(format!("floatbean-preview-test-{}.png", std::process::id()));
@@ -730,6 +837,241 @@ fn desktop_handler_captures_region_without_platform_hardware() {
             .iter()
             .any(|status| status == "请拖动框选需要的区域")
     );
+}
+
+#[test]
+fn saturated_worker_never_retries_output_with_a_new_preview() {
+    let mut handler = RuntimeDesktopHandler::new(startup());
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender
+        .try_send((0, RuntimeCommand::Translate(None)))
+        .unwrap();
+    let real = handler.commands.replace(sender);
+    let capture = CaptureId::new(4);
+    handler.current_preview = Some((capture, Revision::new(1), Arc::new(AtomicBool::new(true))));
+    let response = handler.dispatch_editor(EditorCommand::CopyPng);
+    assert!(!response.committed && response.status.contains("重试"));
+    let draft = EditorCommand::CommitDraft(fb_ui::DraftCommit {
+        token: 23,
+        based_on: Revision::new(1),
+        mark: None,
+        crop: None,
+        rect: RectPx::new(1, 2, 40, 40),
+        text: "a".into(),
+        style: Default::default(),
+    });
+    let response = handler.dispatch_editor(draft.clone());
+    assert!(!response.committed && response.status.contains("重试"));
+    let mut updated = fb_ui::EditorSnapshot::new(100, 100, Revision::new(2));
+    updated.capture_id = capture;
+    updated.set_screenshot_available(true);
+    *handler.editor_snapshot.lock().unwrap() = Some(updated);
+    assert_eq!(
+        handler.editor_snapshot().unwrap().revision(),
+        Revision::new(2)
+    );
+    assert!(receiver.try_recv().is_ok());
+    assert!(!handler.dispatch_editor(draft).committed);
+    assert!(handler.editor_snapshot().is_none());
+    assert!(receiver.try_recv().is_err());
+    handler.commands = real;
+}
+
+#[test]
+fn style_after_undo_measures_the_restored_text_without_replacing_it() {
+    let mut runtime = startup();
+    runtime.capture.capture(Revision::new(1)).unwrap();
+    let rect = RectPx::new(1, 1, 100, 50);
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::AddText {
+            rect,
+            text: "A".into(),
+        },
+    );
+    let id = runtime.capture.editor().unwrap().annotations()[0].id;
+    let based_on = runtime.capture.current_revision().unwrap();
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::CommitDraft(fb_ui::DraftCommit {
+            token: 1,
+            based_on,
+            mark: Some(id),
+            crop: None,
+            rect,
+            text: "B".into(),
+            style: Default::default(),
+        }),
+    );
+    assert_eq!(
+        runtime.capture.editor().unwrap().annotations()[0].kind,
+        AnnotationKind::Text("B".into())
+    );
+    handle_editor_command(&mut runtime, EditorCommand::Undo);
+    let style = fb_core::AnnotationStyle {
+        thickness: fb_core::AnnotationThickness::Large,
+        ..Default::default()
+    };
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::UpdateAnnotationStyle { id, style },
+    );
+    let mark = &runtime.capture.editor().unwrap().annotations()[0];
+    assert_eq!(mark.kind, AnnotationKind::Text("A".into()));
+    assert_eq!(
+        mark.rect,
+        fb_ui::fit_annotation_text("A", style, 100, rect, RectPx::new(0, 0, 160, 96))
+    );
+}
+
+#[test]
+fn rapid_nudges_and_style_edits_are_serialized_by_the_real_desktop_handler() {
+    let mut handler = RuntimeDesktopHandler::new(startup());
+    let (wake, ready) = mpsc::channel();
+    handler.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let wait = |handler: &mut RuntimeDesktopHandler| {
+        let end = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            ready
+                .recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+                .expect("worker acknowledgement");
+            while handler.poll().is_some() {}
+            if let Some(snapshot) = handler.editor_snapshot() {
+                return snapshot;
+            }
+        }
+    };
+    handler.dispatch(ShellAction::CaptureRegion);
+    assert!(wait(&mut handler).selecting);
+    handler.dispatch_editor(EditorCommand::CommitSelection {
+        rect: RectPx::new(2, 3, 120, 72),
+        next: fb_ui::PostSelectAction::ApplyAnnotation {
+            tool: EditorTool::Rectangle,
+            rect: RectPx::new(5, 5, 48, 30),
+        },
+    });
+    let snapshot = wait(&mut handler);
+    let id = snapshot.preview_annotations()[0].id();
+    let style = fb_core::AnnotationStyle {
+        color: fb_core::AnnotationColor::BLUE,
+        ..Default::default()
+    };
+    let last = fb_core::AnnotationStyle {
+        thickness: fb_core::AnnotationThickness::Large,
+        ..style
+    };
+    for cmd in [
+        EditorCommand::MoveAnnotation(id, 6, 5),
+        EditorCommand::MoveAnnotation(id, 7, 5),
+        EditorCommand::UpdateAnnotationStyle { id, style },
+        EditorCommand::UpdateAnnotationStyle { id, style: last },
+    ] {
+        assert!(handler.dispatch_editor(cmd).committed);
+    }
+    let latest = wait(&mut handler);
+    assert_eq!(latest.preview_annotations()[0].rect().x, 7);
+    assert_eq!(latest.preview_annotations()[0].style(), last);
+    assert_eq!(latest.revision().value(), snapshot.revision().value() + 4);
+    handler.dispatch_editor(EditorCommand::Undo);
+    let undone = wait(&mut handler);
+    assert_eq!(undone.history_completed, 1);
+    assert_eq!(undone.preview_annotations()[0].style(), style);
+}
+
+#[test]
+fn a_confirmed_empty_draft_removes_the_original_and_undo_restores_it() {
+    let mut rt = startup();
+    rt.capture.capture(Revision::new(1)).unwrap();
+    let rect = RectPx::new(2, 3, 120, 50);
+    handle_editor_command(
+        &mut rt,
+        EditorCommand::AddText {
+            rect,
+            text: "原内容".into(),
+        },
+    );
+    let id = rt.capture.editor().unwrap().annotations()[0].id;
+    let based_on = rt.capture.current_revision().unwrap();
+    let commit = |mark, token| {
+        EditorCommand::CommitDraft(fb_ui::DraftCommit {
+            token,
+            based_on,
+            mark: Some(mark),
+            text: String::new(),
+            rect,
+            crop: None,
+            style: Default::default(),
+        })
+    };
+    handle_editor_command(&mut rt, commit(id + 1, 6));
+    assert_eq!(
+        build_editor_snapshot(&rt).draft_receipt,
+        Some(fb_ui::DraftReceipt {
+            token: 6,
+            committed: None
+        })
+    );
+    handle_editor_command(&mut rt, commit(id, 7));
+    let snapshot = build_editor_snapshot(&rt);
+    assert_eq!(
+        snapshot.draft_receipt,
+        Some(fb_ui::DraftReceipt {
+            token: 7,
+            committed: Some(snapshot.revision())
+        })
+    );
+    assert!(snapshot.preview_annotations().is_empty());
+    handle_editor_command(&mut rt, EditorCommand::Undo);
+    assert!(
+        matches!(&rt.capture.editor().unwrap().annotations()[0].kind,AnnotationKind::Text(text) if text=="原内容")
+    );
+}
+
+#[test]
+fn switching_tools_without_drawing_keeps_the_current_preview_saveable() {
+    let mut handler = RuntimeDesktopHandler::new(startup());
+    let (wake, ready) = mpsc::channel();
+    handler.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let wait_preview = |handler: &mut RuntimeDesktopHandler| {
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            ready
+                .recv_timeout(end.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            while handler.poll().is_some() {}
+            if let Some(snapshot) = handler.editor_snapshot() {
+                return snapshot;
+            }
+        }
+    };
+    handler.dispatch(ShellAction::CaptureRegion);
+    assert!(wait_preview(&mut handler).selecting);
+    handler.dispatch_editor(EditorCommand::Select(RectPx::new(2, 3, 80, 52)));
+    assert!(!wait_preview(&mut handler).selecting);
+    handler.dispatch_editor(EditorCommand::SetTool(EditorTool::Text));
+    let path = std::env::temp_dir().join(format!(
+        "floatbean-change-tool-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    handler.dispatch_editor(EditorCommand::SaveTo {
+        path: path.clone(),
+        replace: false,
+    });
+    assert!(handler.output_in_flight());
+    let snapshot = wait_preview(&mut handler);
+    assert!(!handler.output_in_flight());
+    assert!(!snapshot.screenshot_available());
+    let image = std::fs::read(&path).expect("a tool switch must not revoke PNG export");
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
 }
 
 #[test]

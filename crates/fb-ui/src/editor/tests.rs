@@ -2,6 +2,1331 @@
 
 use super::*;
 
+fn edit_runtime(marks: Vec<PreviewAnnotation>) -> rune::Runtime<EditorSnapshot> {
+    let mut s = EditorSnapshot::new(640, 400, Revision::new(2));
+    s.set_screenshot_available(true);
+    s.display_extent = (900, 680);
+    s.crop_origin = (80, 80);
+    s.set_preview_annotations(marks);
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt
+}
+
+fn press_at(rt: &mut rune::Runtime<EditorSnapshot>, x: f32, y: f32) {
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+}
+
+#[test]
+fn output_holds_canvas_until_failure_or_completion() {
+    let mut rt = edit_runtime(vec![]);
+    click_editor(&mut rt, "editor-tool-text");
+    rt.state.take_commands();
+    rt.update(|s, _| s.queue_save_confirmed("test.png".into(), None, false));
+    rt.frame(0.016);
+    assert!(rt.find("editor-output-pending").is_some());
+    assert!(matches!(
+        rt.state.take_commands().as_slice(),
+        [EditorCommand::SaveTo { .. }]
+    ));
+    press_at(&mut rt, 180., 160.);
+    assert!(rt.state.draft_rect.is_none());
+    assert!(rt.state.take_commands().is_empty());
+    let mut failed = EditorSnapshot::new(640, 400, rt.state.revision());
+    failed.crop_origin = rt.state.crop_origin;
+    failed.display_extent = rt.state.display_extent;
+    failed.set_screenshot_available(true);
+    failed.processed_request = 1;
+    rt.update(|s, tx| s.apply_worker_snapshot(failed, tx));
+    rt.frame(0.016);
+    assert!(!rt.state.output_pending);
+    press_at(&mut rt, 230., 160.);
+    assert!(rt.state.draft_rect.is_some());
+}
+
+#[test]
+fn stale_selection_and_output_are_dropped_without_locking_the_canvas() {
+    for select in [true, false] {
+        let mut rt = edit_runtime(vec![]);
+        if select {
+            rt.state.submit_selection(RectPx::new(1, 1, 12, 12));
+        } else {
+            rt.state.request_output(Output::Copy, &mut Tx::default());
+        }
+        assert!(rt.state.selection_pending || rt.state.output_pending);
+        let mut fresh = EditorSnapshot::new(640, 400, rt.state.revision().next());
+        fresh.crop_origin = rt.state.crop_origin;
+        fresh.display_extent = rt.state.display_extent;
+        fresh.set_screenshot_available(true);
+        fresh.command_queue = rt.state.command_queue.clone();
+        rt.update(|s, tx| s.apply_worker_snapshot(fresh, tx));
+        assert!(rt.state.take_commands().is_empty());
+        assert!(!rt.state.selection_pending && !rt.state.output_pending);
+        key(&mut rt.state, Key::Enter, false);
+        assert_eq!(rt.state.take_commands(), [EditorCommand::CopyPng]);
+    }
+}
+
+#[test]
+fn focused_text_escape_cancels_before_rune_blurs_and_blank_press_cannot_commit() {
+    for replacement in ["", "修改"] {
+        let mut rt = edit_runtime(vec![
+            PreviewAnnotation::text(3, RectPx::new(60, 60, 160, 48))
+                .with_geometry(PreviewGeometry::Text("原文".into())),
+        ]);
+        for _ in 0..2 {
+            press_at(&mut rt, 180., 160.);
+        }
+        rt.frame(0.016);
+        assert!(rt.state.draft.focused);
+        let input = |rt: &mut rune::Runtime<EditorSnapshot>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.016);
+        };
+        rt.update(|s, _| s.draft.set_selection(0, s.draft.text.len()));
+        rt.frame(0.016);
+        if replacement.is_empty() {
+            input(&mut rt, Key::Backspace);
+        } else {
+            input(&mut rt, Key::Text(replacement.into()));
+        }
+        assert_eq!(rt.state.draft.text, replacement);
+        input(&mut rt, Key::Escape);
+        assert!(rt.state.draft_rect.is_none() && rt.state.editing_text.is_none());
+        press_at(&mut rt, 400., 300.);
+        assert!(rt.state.take_commands().is_empty());
+        assert_eq!(
+            rt.state.preview_annotations[0].geometry,
+            PreviewGeometry::Text("原文".into())
+        );
+    }
+}
+
+#[test]
+fn focused_new_text_handles_escape_and_save_through_the_input() {
+    let mut rt = edit_runtime(vec![]);
+    click_editor(&mut rt, "editor-tool-text");
+    rt.state.take_commands();
+    for key in [Key::Escape, Key::Command('s')] {
+        press_at(&mut rt, 240., 190.);
+        rt.key(KeyEvent {
+            key: Key::Text("临时文字".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.draft.text, "临时文字");
+        let save = key != Key::Escape;
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+        if save {
+            assert!(
+                matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitDraft(d)] if d.text=="临时文字")
+            );
+        } else {
+            assert!(rt.state.draft_rect.is_none() && rt.state.take_commands().is_empty());
+        }
+    }
+}
+
+#[test]
+fn undo_prevents_reopening_stale_text_until_history_ack() {
+    let mark = |text: &str| {
+        PreviewAnnotation::text(3, RectPx::new(60, 60, 160, 48))
+            .with_geometry(PreviewGeometry::Text(text.into()))
+    };
+    let mut rt = edit_runtime(vec![mark("B")]);
+    press_at(&mut rt, 180., 160.);
+    key(&mut rt.state, Key::Command('z'), false);
+    key(&mut rt.state, Key::Right, false);
+    key(&mut rt.state, Key::Delete, false);
+    for _ in 0..2 {
+        press_at(&mut rt, 180., 160.);
+    }
+    assert!(rt.state.draft_rect.is_none());
+    assert_eq!(rt.state.take_commands(), [EditorCommand::Undo]);
+    let mut snapshot = EditorSnapshot::new(640, 400, rt.state.revision().next());
+    snapshot.display_extent = rt.state.display_extent;
+    snapshot.crop_origin = rt.state.crop_origin;
+    snapshot.set_screenshot_available(true);
+    snapshot.set_preview_annotations(vec![mark("A")]);
+    rt.update(|s, tx| s.apply_worker_snapshot(snapshot.clone(), tx));
+    assert_eq!(rt.state.history_pending, 1);
+    snapshot.processed_request = 1;
+    snapshot.history_completed = 1;
+    rt.update(|s, tx| s.apply_worker_snapshot(snapshot, tx));
+    rt.frame(0.016);
+    for _ in 0..2 {
+        press_at(&mut rt, 200., 160.);
+    }
+    assert_eq!(rt.state.draft.text, "A");
+    key(&mut rt.state, Key::Enter, false);
+    assert!(rt.state.take_commands().is_empty());
+}
+
+#[test]
+fn intermediate_ack_cannot_unlock_a_second_undo() {
+    let mark = PreviewAnnotation::text(1, RectPx::new(60, 60, 160, 48))
+        .with_geometry(PreviewGeometry::Text("B".into()));
+    let mut rt = edit_runtime(vec![mark.clone()]);
+    key(&mut rt.state, Key::Command('z'), false);
+    click_editor(&mut rt, "editor-tool-arrow");
+    click_editor(&mut rt, "editor-tool-text");
+    key(&mut rt.state, Key::Command('z'), false);
+    assert_eq!(rt.state.history_pending, 2);
+    let mut snap = EditorSnapshot::new(640, 400, Revision::new(3));
+    snap.set_screenshot_available(true);
+    snap.crop_origin = rt.state.crop_origin;
+    snap.display_extent = rt.state.display_extent;
+    snap.set_preview_annotations(vec![mark]);
+    snap.history_completed = 1;
+    for request in [1, 3] {
+        snap.processed_request = request;
+        rt.update(|s, tx| s.apply_worker_snapshot(snap.clone(), tx));
+        rt.frame(0.016);
+        for _ in 0..2 {
+            press_at(&mut rt, 180., 160.);
+        }
+        assert_eq!(rt.state.history_pending, 1);
+        assert!(rt.state.draft_rect.is_none());
+    }
+    snap.processed_request = 4;
+    snap.history_completed = 2;
+    rt.update(|s, tx| s.apply_worker_snapshot(snap, tx));
+    assert_eq!(rt.state.history_pending, 0);
+}
+
+#[test]
+fn pending_translation_selection_cannot_be_replayed_in_crop_coordinates() {
+    let mut rt = crop_runtime();
+    rt.update(|s, _| {
+        s.intent = CaptureIntent::Translate;
+        s.crop = None;
+    });
+    rt.frame(0.016);
+    for (x, y, w, h) in [(230., 170., 310., 200.), (50., 50., 100., 50.)] {
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + w, y + h);
+        rt.pointer_up(x + w, y + h);
+        rt.frame(0.016);
+    }
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::Select(RectPx::new(460, 340, 620, 400))]
+    );
+    assert!(rt.state.selection_pending);
+    assert_eq!(rt.state.crop, Some(RectPx::new(460, 340, 620, 400)));
+}
+
+#[test]
+fn delete_during_drag_and_removed_target_cannot_latch_the_gesture() {
+    let mut rt = edit_runtime(vec![PreviewAnnotation::new(
+        1,
+        RectPx::new(60, 60, 160, 90),
+    )]);
+    rt.pointer_down(200., 140.);
+    rt.pointer_move(230., 150.);
+    rt.frame(0.016);
+    assert!(rt.state.gesture_active());
+    key(&mut rt.state, Key::Delete, false);
+    assert!(rt.state.take_commands().is_empty());
+    let mut snap = EditorSnapshot::new(640, 400, rt.state.revision().next());
+    snap.set_screenshot_available(true);
+    snap.crop_origin = rt.state.crop_origin;
+    snap.display_extent = rt.state.display_extent;
+    rt.update(|s, tx| s.apply_worker_snapshot(snap, tx));
+    rt.pointer_up(230., 150.);
+    rt.frame(0.016);
+    assert!(!rt.state.gesture_active());
+    key(&mut rt.state, Key::Enter, false);
+    assert_eq!(rt.state.take_commands(), [EditorCommand::CopyPng]);
+}
+
+#[test]
+fn text_size_change_never_sends_the_optimistic_string_back_to_the_worker() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(3, RectPx::new(60, 60, 160, 48))
+            .with_geometry(PreviewGeometry::Text("旧快照".into())),
+    ]);
+    press_at(&mut rt, 180., 160.);
+    key(&mut rt.state, Key::Command('z'), false);
+    click_editor(&mut rt, "editor-thickness-2");
+    let (x, y) = rt.find("selected-text-handle-2").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 40., y + 20.);
+    rt.pointer_up(x + 40., y + 20.);
+    rt.frame(0.016);
+    assert_eq!(rt.state.selection(), RectPx::new(60, 60, 160, 48));
+    assert_eq!(rt.state.annotation_style(), AnnotationStyle::default());
+    assert_eq!(rt.state.take_commands(), [EditorCommand::Undo]);
+}
+
+#[test]
+fn ocr_copy_does_not_write_until_the_pending_mark_is_acknowledged() {
+    let board = rune::clipboard::memory();
+    let mut s = EditorSnapshot::new(640, 240, Revision::new(2));
+    s.set_screenshot_available(true);
+    s.set_original(Revision::new(2), "待复制");
+    let mark = LiveAnnotation::Rectangle {
+        rect: RectPx::new(20, 20, 80, 50),
+        style: Default::default(),
+    };
+    s.pending_live_marks.push((s.revision(), mark));
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.use_clipboard(&board);
+    rt.frame(0.);
+    click_editor(&mut rt, "copy-language");
+    rt.frame(0.016);
+    assert!(board.content().is_none());
+    assert!(rt.state.take_commands().is_empty());
+    let mut ack = EditorSnapshot::new(640, 240, Revision::new(3));
+    ack.processed_request = 1;
+    ack.set_original(Revision::new(2), "待复制");
+    ack.set_screenshot_available(true);
+    rt.update(|s, tx| s.apply_worker_snapshot(ack, tx));
+    rt.frame(0.016);
+    click_editor(&mut rt, "copy-language");
+    rt.frame(0.016);
+    assert_eq!(board.content().unwrap().text(), "待复制");
+    assert_eq!(rt.state.take_commands(), [EditorCommand::FinishOcrCopy]);
+}
+
+#[test]
+fn first_redaction_holds_the_selection_until_the_crop_has_been_applied() {
+    let mut rt = crop_runtime();
+    click_editor(&mut rt, "editor-tool-occlusion");
+    rt.state.take_commands();
+    let draw = |rt: &mut rune::Runtime<EditorSnapshot>, x| {
+        rt.pointer_down(x, 180.);
+        rt.pointer_move(x + 65., 230.);
+        rt.frame(0.016);
+        rt.pointer_up(x + 65., 230.);
+        rt.frame(0.016);
+    };
+    draw(&mut rt, 180.);
+    assert!(matches!(
+        rt.state.take_commands().as_slice(),
+        [EditorCommand::CommitSelection {
+            next: PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Occlusion,
+                ..
+            },
+            ..
+        }]
+    ));
+    draw(&mut rt, 360.);
+    assert!(rt.state.take_commands().is_empty());
+    assert_eq!(rt.state.pending_live_marks.len(), 1);
+    assert!(!rt.state.drawing_annotation && rt.state.live_draft.is_none());
+    rt.update(|s, tx| {
+        let crop = s.crop.unwrap();
+        let mut snap = EditorSnapshot::new(crop.width, crop.height, s.revision().next());
+        snap.display_extent = s.extent();
+        snap.crop_origin = (crop.x, crop.y);
+        snap.processed_request = 1;
+        snap.set_screenshot_available(true);
+        s.apply_worker_snapshot(snap, tx);
+    });
+    rt.frame(0.016);
+    draw(&mut rt, 360.);
+    assert!(matches!(
+        rt.state.take_commands().as_slice(),
+        [EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Occlusion,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn history_cannot_remove_a_draft_target_and_a_missing_target_never_exports() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(3, RectPx::new(60, 60, 160, 48))
+            .with_geometry(PreviewGeometry::Text("原文".into())),
+    ]);
+    for _ in 0..2 {
+        press_at(&mut rt, 180., 160.);
+    }
+    rt.state.draft.text = "新内容".into();
+    click_editor(&mut rt, "editor-undo");
+    click_editor(&mut rt, "editor-redo");
+    assert!(rt.state.take_commands().is_empty());
+    rt.state.preview_annotations.clear();
+    for output in [Output::Copy, Output::Sticker, Output::Save] {
+        rt.state.request_output(output, &mut Tx::default());
+        assert!(rt.state.take_commands().is_empty());
+        assert_eq!(rt.state.draft.text, "新内容");
+        assert!(rt.state.save_dialog.is_none());
+    }
+}
+
+#[test]
+fn blank_press_commit_does_not_consume_the_next_gesture() {
+    let mut rt = edit_runtime(vec![]);
+    click_editor(&mut rt, "editor-tool-text");
+    rt.state.take_commands();
+    press_at(&mut rt, 180., 160.);
+    rt.state.draft.text = "输入内容".into();
+    press_at(&mut rt, 360., 240.);
+    let commands = rt.state.take_commands();
+    let [EditorCommand::CommitDraft(d)] = commands.as_slice() else {
+        panic!("missing edit")
+    };
+    assert!(!rt.state.dismissed_draft_on_down);
+    rt.update(|s, tx| {
+        let mut ack = EditorSnapshot::new(640, 400, s.revision().next());
+        ack.display_extent = s.display_extent;
+        ack.crop_origin = s.crop_origin;
+        ack.draft_receipt = Some(DraftReceipt {
+            token: d.token,
+            committed: Some(ack.revision()),
+        });
+        ack.set_screenshot_available(true);
+        s.apply_worker_snapshot(ack, tx);
+    });
+    rt.frame(0.016);
+    press_at(&mut rt, 420., 305.);
+    assert!(rt.state.draft_rect.is_some());
+}
+
+#[test]
+fn unfinished_gestures_block_all_output_including_keyboard_save() {
+    for selecting in [false, true] {
+        let mut rt = if selecting {
+            crop_runtime()
+        } else {
+            edit_runtime(vec![])
+        };
+        click_editor(&mut rt, "editor-tool-occlusion");
+        rt.state.take_commands();
+        rt.pointer_down(200., 190.);
+        rt.pointer_move(320., 260.);
+        rt.frame(0.016);
+        assert!(rt.state.drawing_annotation);
+        key(&mut rt.state, Key::Command('s'), false);
+        key(&mut rt.state, Key::Enter, false);
+        for output in [
+            EditorCommand::SubmitPng,
+            EditorCommand::CopyPng,
+            EditorCommand::CreateSticker,
+        ] {
+            perform(&mut rt.state, output, &mut Tx::default());
+        }
+        assert!(rt.state.take_commands().is_empty() && !rt.state.has_modal());
+        rt.pointer_up(320., 260.);
+        rt.frame(0.016);
+        assert_eq!(rt.state.take_commands().len(), 1);
+        key(&mut rt.state, Key::Command('s'), false);
+        assert!(!rt.state.has_modal());
+    }
+}
+
+#[test]
+fn output_waits_for_the_exact_text_receipt_even_across_translation_snapshots() {
+    let rect = RectPx::new(60, 60, 160, 48);
+    for button in ["editor-copy", "editor-sticker", "editor-submit-png"] {
+        for success in [false, true] {
+            let mark = PreviewAnnotation::text(1, rect)
+                .with_geometry(PreviewGeometry::Text("原文".into()));
+            let mut rt = edit_runtime(vec![mark.clone()]);
+            for _ in 0..2 {
+                press_at(&mut rt, 180., 160.);
+            }
+            rt.update(|s, _| s.draft = rune::TextEdit::new("新文字"));
+            rt.frame(0.016);
+            click_editor(&mut rt, button);
+            let queued = rt.state.take_commands();
+            let [EditorCommand::CommitDraft(d)] = queued.as_slice() else {
+                panic!("expected one text submission");
+            };
+            assert_eq!(d.text, "新文字");
+            let mut translation = EditorSnapshot::new(640, 400, Revision::new(3));
+            translation.crop_origin = rt.state.crop_origin;
+            translation.display_extent = rt.state.display_extent;
+            translation.set_screenshot_available(true);
+            translation.set_preview_annotations(vec![mark]);
+            translation.draft_receipt = Some(DraftReceipt {
+                token: d.token + 1,
+                committed: Some(translation.revision()),
+            });
+            rt.update(|s, tx| s.apply_worker_snapshot(translation.clone(), tx));
+            rt.frame(0.016);
+            assert!(rt.state.pending_draft.is_some() && rt.state.save_dialog.is_none());
+            assert!(rt.state.take_commands().is_empty());
+            assert_eq!(rt.state.draft.text, "新文字");
+            translation.draft_receipt = Some(DraftReceipt {
+                token: d.token,
+                committed: success.then_some(translation.revision()),
+            });
+            if success {
+                translation.set_preview_annotations(vec![
+                    PreviewAnnotation::text(1, d.rect)
+                        .with_geometry(PreviewGeometry::Text(d.text.clone())),
+                ]);
+            }
+            rt.update(|s, tx| s.apply_worker_snapshot(translation, tx));
+            rt.frame(0.016);
+            assert!(rt.state.pending_draft.is_none());
+            if !success {
+                assert!(rt.state.save_dialog.is_none() && rt.state.take_commands().is_empty());
+                assert_eq!(rt.state.draft.text, "新文字");
+            } else {
+                assert!(rt.state.draft_rect.is_none());
+                match button {
+                    "editor-copy" => assert_eq!(rt.state.take_commands(), [EditorCommand::CopyPng]),
+                    "editor-sticker" => {
+                        assert_eq!(rt.state.take_commands(), [EditorCommand::CreateSticker])
+                    }
+                    _ => assert!(rt.state.save_dialog.is_some()),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn blank_existing_text_requests_deletion_while_a_blank_new_draft_is_discarded() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(1, RectPx::new(60, 60, 160, 48))
+            .with_geometry(PreviewGeometry::Text("私密".into())),
+    ]);
+    for _ in 0..2 {
+        press_at(&mut rt, 180., 160.);
+    }
+    rt.state.draft.text.clear();
+    key(&mut rt.state, Key::Command('s'), false);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitDraft(d)] if d.mark==Some(1)&&d.text.is_empty())
+    );
+    assert!(rt.state.save_dialog.is_none());
+    let mut rt = edit_runtime(Vec::new());
+    rt.state
+        .start_text(RectPx::new(1, 1, 0, 0), &mut Tx::default());
+    key(&mut rt.state, Key::Enter, false);
+    assert!(rt.state.take_commands().is_empty() && rt.state.draft_rect.is_none());
+}
+
+#[test]
+fn a_closed_brush_stroke_after_selecting_another_stroke_is_not_a_blank_click() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(1, RectPx::new(40, 50, 100, 1))
+            .with_geometry(PreviewGeometry::Brush(vec![(40, 50), (139, 50)])),
+    ]);
+    press_at(&mut rt, 160., 130.);
+    assert_eq!(rt.state.selected_mark, Some(1));
+    rt.pointer_down(300., 210.);
+    for (x, y) in [(340., 240.), (300., 270.), (260., 240.), (300., 210.)] {
+        rt.pointer_move(x, y);
+        rt.frame(0.016);
+    }
+    rt.pointer_up(300., 210.);
+    rt.frame(0.016);
+    let commands = rt.state.take_commands();
+    assert!(
+        matches!(commands.as_slice(),[EditorCommand::ApplyBrushStroke{points}] if points.len()>=5 && points.first()==points.last())
+    );
+}
+
+#[test]
+fn brush_taps_and_one_pixel_lines_are_committed_and_strokes_are_clipped() {
+    let mut rt = edit_runtime(Vec::new());
+    click_editor(&mut rt, "editor-tool-brush");
+    rt.state.take_commands();
+    press_at(&mut rt, 180., 160.);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ApplyBrushStroke {
+            points: vec![(100, 80)]
+        }]
+    );
+    rt.pointer_down(200., 160.);
+    rt.pointer_up(201., 160.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ApplyBrushStroke {
+            points: vec![(120, 80), (121, 80)]
+        }]
+    );
+    let mut state = EditorSnapshot::new(160, 80, Revision::new(1));
+    state.display_extent = (900, 680);
+    state.crop_origin = (200, 100);
+    state.set_screenshot_available(true);
+    state.set_preview_extent(480, 224);
+    state.set_preview_pixels([20, 30, 40, 255u8].repeat(480 * 224));
+    state.set_preview_annotations(vec![
+        PreviewAnnotation::new(1, RectPx::new(0, 79, 160, 1))
+            .with_geometry(PreviewGeometry::Brush(vec![(0, 79), (159, 79)]))
+            .with_style(AnnotationStyle {
+                thickness: fb_core::AnnotationThickness::Large,
+                ..Default::default()
+            }),
+    ]);
+    let mut rt = rune::Runtime::new(
+        state,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+    let rgba = pixels.rgba();
+    let red = |x: usize, y: usize| rgba[(y * 480 + x) * 4];
+    assert!(red(200, 79) > 150 && red(200, 80) < 60 && red(159, 79) < 60 && red(320, 79) < 60);
+}
+
+#[test]
+fn selection_boxes_use_stroke_centers_and_only_arrows_get_endpoint_guides() {
+    let style = AnnotationStyle {
+        thickness: fb_core::AnnotationThickness::Large,
+        ..Default::default()
+    };
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(1, RectPx::new(40, 40, 200, 100)).with_style(style),
+        PreviewAnnotation::new(2, RectPx::new(330, 40, 200, 100))
+            .with_geometry(PreviewGeometry::Ellipse)
+            .with_style(style),
+        PreviewAnnotation::new(3, RectPx::new(40, 190, 201, 151))
+            .with_geometry(PreviewGeometry::Arrow {
+                start: (40, 190),
+                end: (240, 340),
+            })
+            .with_style(style),
+        PreviewAnnotation::new(4, RectPx::new(330, 190, 201, 151))
+            .with_geometry(PreviewGeometry::Brush(vec![
+                (330, 190),
+                (430, 310),
+                (530, 230),
+            ]))
+            .with_style(style),
+    ]);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.set_preview_pixels([40, 50, 65, 255u8].repeat(640 * 400));
+    });
+    rt.frame(0.016);
+    for (id, x, y) in [
+        (1, 140., 42.),
+        (2, 430., 42.),
+        (3, 140., 265.),
+        (4, 430., 310.),
+    ] {
+        rt.pointer_move(x + 80., y + 80.);
+        rt.frame(0.016);
+        assert!(rt.presented("mark-hover").is_none());
+        press_at(&mut rt, x + 80., y + 80.);
+        assert_eq!(rt.state.selected_mark, Some(id));
+        assert_eq!(rt.presented("mark-selection-path").is_some(), id != 4);
+        assert!(
+            rt.presented("mark-selection-frame").is_none()
+                && rt.presented("selected-stroke").is_none()
+        );
+        let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+        let rgba = pixels.rgba();
+        // A light dash increases the green channel of these red strokes.
+        let bright = |x: usize, y: usize| rgba[(y * 640 + x) * 4 + 1] > 125;
+        match id {
+            1 => {
+                // Sample the line on both sides of the top midpoint grip.
+                let mut edge = (60..130).chain(150..220);
+                let count = edge.clone().filter(|&x| bright(x, 42)).count();
+                assert!(
+                    (30..130).contains(&count),
+                    "expected alternating dashes: {count}"
+                );
+                assert!(edge.all(|x| !bright(x, 39) && !bright(x, 40) && !bright(x, 44)));
+            }
+            2 => {
+                // The 5px stroke has centerlines at 42.5, 137.5, 332.5 and 527.5.
+                // Check the straight segments well away from the ellipse tangents.
+                for y in [42, 137] {
+                    assert!((345..390).any(|x| bright(x, y)));
+                    assert!((345..390).all(|x| !bright(x, y - 2) && !bright(x, y + 2)));
+                }
+                for x in [332, 527] {
+                    assert!((55..78).any(|y| bright(x, y)));
+                    assert!((55..78).all(|y| !bright(x - 2, y) && !bright(x + 2, y)));
+                }
+                let (hx, hy) = rt.find("selected-shape-handle-2").unwrap();
+                assert!((hx - 607.5).abs() < 1. && (hy - 217.5).abs() < 1.);
+                rt.pointer_move(hx, hy);
+                rt.frame(0.016);
+                assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+                rt.pointer_down(hx, hy);
+                rt.pointer_move(hx + 30., hy + 15.);
+                rt.pointer_up(hx + 30., hy + 15.);
+                rt.frame(0.016);
+                assert_eq!(rt.state.selection(), RectPx::new(330, 40, 230, 115));
+            }
+            3 => {
+                assert!((12..40).any(|t| bright(40 + 4 * t, 190 + 3 * t)));
+                assert!((60..220).all(|x| !bright(x, 190)));
+            }
+            4 => assert!(!rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 125)),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn live_and_pending_mosaic_stay_below_the_existing_annotation() {
+    let mut rt = edit_runtime(vec![PreviewAnnotation::new(
+        1,
+        RectPx::new(50, 60, 160, 90),
+    )]);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.set_preview_pixels([230, 230, 230, 255u8].repeat(640 * 400));
+        s.set_tool(EditorTool::Occlusion);
+        s.set_redaction_mode(RedactionMode::Mosaic(fb_core::MosaicSize::Medium));
+    });
+    rt.frame(0.016);
+    rt.pointer_down(160., 110.);
+    rt.pointer_move(250., 200.);
+    for release in [false, true] {
+        if release {
+            rt.pointer_up(250., 200.);
+        }
+        rt.frame(0.016);
+        let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+        let rgba = pixels.rgba();
+        let red = |y| rgba[(y * 640usize + 110) * 4];
+        assert!(
+            red(61) > 220 && red(80) < 190,
+            "release={release}, border={} tile={}",
+            red(61),
+            red(80)
+        );
+    }
+}
+
+#[test]
+fn drag_replaces_the_mark_before_release_and_keeps_it_above_redactions() {
+    let mut rt = edit_runtime(vec![PreviewAnnotation::new(
+        2,
+        RectPx::new(40, 50, 120, 70),
+    )]);
+    rt.update(|s, tx| {
+        tx.instant();
+        let mut base = [28, 40, 60, 255u8].repeat(640 * 400);
+        for y in 40..80 {
+            base[(y * 640 + 260) * 4..(y * 640 + 300) * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .fill([8, 10, 12, 255]);
+        }
+        s.set_preview_pixels(base);
+        s.set_redaction_rects(vec![RectPx::new(260, 40, 40, 40)]);
+    });
+    rt.frame(0.016);
+    let line = |rt: &mut rune::Runtime<EditorSnapshot>| {
+        let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+        let rgba = pixels.rgba();
+        let red = |x: usize| rgba[(51 * 640 + x) * 4];
+        (red(100), red(250), red(280))
+    };
+    let (old, new, masked) = line(&mut rt);
+    assert!(
+        old > 200 && new < 60 && masked == 8,
+        "before: {old},{new},{masked}"
+    );
+    rt.pointer_down(180., 131.);
+    rt.pointer_move(380., 131.);
+    rt.frame(0.016);
+    let (old, new, masked) = line(&mut rt);
+    assert!(
+        old < 60 && new > 180 && masked > 180,
+        "dragging: {old},{new},{masked}"
+    );
+    assert!(rt.state.take_commands().is_empty());
+    rt.pointer_up(380., 131.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::MoveAnnotation(2, 240, 50)]
+    );
+    assert!(line(&mut rt).0 < 60 && line(&mut rt).2 > 180);
+}
+
+#[test]
+fn text_frame_tracks_typing_deletion_line_breaks_and_size_then_commits_that_box() {
+    let mut rt = edit_runtime(vec![]);
+    click_editor(&mut rt, "editor-tool-text");
+    rt.state.take_commands();
+    press_at(&mut rt, 160., 160.);
+    let frame = |rt: &rune::Runtime<EditorSnapshot>| rt.presented("editor-draft-box").unwrap().0;
+    let blank = frame(&rt);
+    assert!(blank[2] < 24., "only caret padding: {blank:?}");
+    let input = |rt: &mut rune::Runtime<EditorSnapshot>, key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+    };
+    input(&mut rt, Key::Text("浮豆".into()));
+    let short = frame(&rt);
+    input(&mut rt, Key::Text("实时标注".into()));
+    let long = frame(&rt);
+    assert!(
+        long[2] > short[2] && short[2] > blank[2],
+        "{blank:?} {short:?} {long:?}"
+    );
+    input(&mut rt, Key::Backspace);
+    assert!(frame(&rt)[2] < long[2]);
+    rt.update(|s, _| s.draft = rune::TextEdit::new("浮豆\n标注"));
+    rt.frame(0.016);
+    let multi = frame(&rt);
+    assert!(multi[2] <= short[2] + 1. && multi[3] > short[3]);
+    click_editor(&mut rt, "editor-thickness-2");
+    let large = frame(&rt);
+    assert!(large[2] > multi[2] && large[3] > multi[3]);
+    rt.state.take_commands();
+    key(&mut rt.state, Key::Enter, false);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitDraft(d)]
+        if d.rect.width==large[2] as u32 && d.rect.height==large[3] as u32)
+    );
+}
+
+#[test]
+fn ime_draft_replaces_committed_text_without_changing_it_on_cancel() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(5, RectPx::new(50, 60, 54, 37))
+            .with_geometry(PreviewGeometry::Text("原文".to_owned())),
+    ]);
+    assert!(rt.presented("editor-mark-5").is_some());
+    for _ in 0..2 {
+        press_at(&mut rt, 155., 158.);
+    }
+    assert!(rt.presented("editor-mark-5").is_none());
+    let initial = rt.presented("editor-draft-box").unwrap().0;
+    rt.ime(rune::Ime::Preedit(
+        "shurufa".into(),
+        Some((7, 7)),
+        Vec::new(),
+    ));
+    rt.frame(0.016);
+    let composing = rt.presented("editor-draft-box").unwrap().0;
+    assert!(composing[2] > initial[2], "{composing:?} vs {initial:?}");
+    rt.ime(rune::Ime::Commit("输入法".into()));
+    rt.frame(0.016);
+    assert!(rt.state.draft.text.contains("输入法"));
+    rt.update(|s, tx| {
+        editor_key(
+            s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            },
+            tx,
+        );
+    });
+    rt.frame(0.016);
+    assert!(rt.presented("editor-draft-box").is_none());
+    assert!(rt.presented("editor-mark-5").is_some());
+    assert!(rt.state.take_commands().is_empty());
+}
+
+#[test]
+fn arrow_tip_tracks_pointer_with_no_ghost_or_early_commit() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(5, RectPx::new(60, 60, 201, 1)).with_geometry(
+            PreviewGeometry::Arrow {
+                start: (60, 60),
+                end: (260, 60),
+            },
+        ),
+    ]);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.set_preview_pixels([20, 25, 30, 255u8].repeat(640 * 400));
+    });
+    rt.frame(0.016);
+    press_at(&mut rt, 220., 140.);
+    rt.pointer_down(340., 140.);
+    rt.pointer_move(140., 340.);
+    rt.frame(0.016);
+    let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+    let rgba = pixels.rgba();
+    assert!(rgba[(60 * 640 + 210) * 4] < 60, "old shaft still visible");
+    assert!(rgba[(210 * 640 + 60) * 4] > 180, "new shaft missing");
+    assert!(rt.state.take_commands().is_empty());
+    rt.pointer_up(140., 340.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::EditArrow {
+            id: 5,
+            start: (60, 60),
+            end: (60, 260)
+        }]
+    );
+}
+
+#[test]
+fn multiline_draft_wraps_inside_crop_and_commits_in_crop_coordinates() {
+    let mut rt = crop_runtime();
+    click_editor(&mut rt, "editor-tool-text");
+    press_at(&mut rt, 560., 310.);
+    rt.update(|s, _| s.draft = rune::TextEdit::new("很长的一段中文和没有空格的abcdefghijklmnop"));
+    rt.frame(0.016);
+    let crop = rt.state.crop.unwrap();
+    let fitted = rt.state.fitted_draft().unwrap();
+    assert!(fitted.height > 50);
+    assert!(fitted.x + fitted.width as i32 <= crop.x + crop.width as i32);
+    assert!(fitted.y + fitted.height as i32 <= crop.y + crop.height as i32);
+    key(&mut rt.state, Key::Enter, false);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitDraft(d)]
+        if d.crop==Some(crop) && d.rect==RectPx::new(fitted.x-crop.x,fitted.y-crop.y,fitted.width,fitted.height))
+    );
+}
+
+#[test]
+fn offline_copy_only_finishes_on_clipboard_ack() {
+    for denied in [true, false] {
+        let board = rune::clipboard::memory();
+        if denied {
+            board.fail_writes(Some("busy"));
+        }
+        let mut s = EditorSnapshot::new(640, 240, Revision::new(2));
+        s.set_screenshot_available(true);
+        s.set_original(Revision::new(2), "识别结果");
+        s.correction.text = "修正文字".into();
+        let mut rt = rune::Runtime::new(
+            s,
+            editor_overlay_view,
+            (900., 680.),
+            rune::Env::new(false, 1.),
+        );
+        rt.use_clipboard(&board);
+        rt.frame(0.);
+        click_editor(&mut rt, "copy-language");
+        rt.frame(0.016);
+        if denied {
+            assert!(rt.state.take_commands().is_empty());
+            assert!(rt.state.status().contains("未复制"));
+        } else {
+            assert_eq!(board.content().unwrap().text(), "修正文字");
+            assert_eq!(rt.state.take_commands(), [EditorCommand::FinishOcrCopy]);
+        }
+    }
+}
+
+#[test]
+fn pick_through_a_rectangle_and_edit_text_in_place() {
+    let rect = RectPx::new(60, 60, 160, 48);
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(1, rect).with_geometry(PreviewGeometry::Text("原标注".into())),
+        PreviewAnnotation::new(2, RectPx::new(30, 30, 260, 140)),
+    ]);
+    assert!(rt.find("editor-tool-select").is_none());
+    click_editor(&mut rt, "editor-tool-brush");
+    rt.state.take_commands();
+    press_at(&mut rt, 180., 160.);
+    assert_eq!(rt.state.tool(), EditorTool::Text);
+    assert_eq!(rt.state.selected_mark, Some(1));
+    assert!(rt.state.draft_rect.is_none());
+    press_at(&mut rt, 180., 160.);
+    assert_eq!(rt.state.draft.text, "原标注");
+    assert!(rt.state.take_commands().is_empty());
+    rt.state.draft.text = "修正".into();
+    let fitted = rt.state.fitted_draft().unwrap();
+    assert!(fitted.width < rect.width);
+    assert_eq!((fitted.x, fitted.y), (rect.x, rect.y));
+    key(&mut rt.state, Key::Enter, false);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitDraft(d)] if d.mark==Some(1) && d.rect==fitted && d.text=="修正" && d.style==AnnotationStyle::default())
+    );
+}
+
+#[test]
+fn editing_text_escape_restores_the_original_and_unchanged_save_does_not_wait() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::text(3, RectPx::new(60, 60, 160, 48))
+            .with_geometry(PreviewGeometry::Text("原文".into())),
+    ]);
+    for _ in 0..2 {
+        press_at(&mut rt, 180., 160.);
+    }
+    rt.state.draft.text = "更改".into();
+    rt.state.apply_style_selection(AnnotationStyle {
+        font_family: Some("Arial"),
+        ..Default::default()
+    });
+    key(&mut rt.state, Key::Escape, false);
+    assert_eq!(rt.state.annotation_style(), AnnotationStyle::default());
+    assert!(rt.state.take_commands().is_empty());
+    assert_eq!(
+        rt.state.preview_annotations[0].geometry,
+        PreviewGeometry::Text("原文".into())
+    );
+    rt.update(|s, tx| {
+        s.start_text(s.selection, tx);
+        s.editing_text = Some(3);
+        s.draft = rune::TextEdit::new("原文");
+    });
+    rt.frame(0.016);
+    click_editor(&mut rt, "editor-submit-png");
+    assert!(rt.state.save_dialog.is_some() && rt.state.pending_draft.is_none());
+    assert!(rt.state.take_commands().is_empty());
+}
+
+#[test]
+fn ellipse_and_freehand_pick_only_visible_strokes_and_switch_tools() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(1, RectPx::new(60, 60, 160, 100))
+            .with_geometry(PreviewGeometry::Ellipse),
+        PreviewAnnotation::new(2, RectPx::new(60, 60, 161, 101)).with_geometry(
+            PreviewGeometry::Brush(vec![(60, 60), (220, 60), (220, 160)]),
+        ),
+    ]);
+    press_at(&mut rt, 220., 190.);
+    assert!(rt.state.selected_mark.is_none());
+    press_at(&mut rt, 220., 239.);
+    assert_eq!(rt.state.tool(), EditorTool::Ellipse);
+    assert_eq!(rt.state.selected_mark, Some(1));
+    // The right midpoint belongs to the selected ellipse even where the
+    // brush crosses it. Pick the same brush farther down its vertical stroke.
+    rt.pointer_move(300., 190.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::ResizeEw);
+    let pixels = rt.capture_subtree_pixels("editor-pixel-grid").unwrap();
+    assert!(pixels.rgba()[(110 * 640 + 219) * 4 + 1] > 180);
+    press_at(&mut rt, 300., 215.);
+    assert_eq!(rt.state.tool(), EditorTool::Brush);
+    assert_eq!(rt.state.selected_mark, Some(2));
+    press_at(&mut rt, 220., 190.);
+    assert_eq!(rt.state.selected_mark, None);
+    assert!(rt.state.take_commands().is_empty());
+}
+
+#[test]
+fn shape_midpoints_resize_only_their_edge_and_commit_once() {
+    let original = RectPx::new(60, 60, 201, 101);
+    for geometry in [PreviewGeometry::Rectangle, PreviewGeometry::Ellipse] {
+        for (index, cursor, center, expected) in [
+            (
+                4,
+                Cursor::ResizeNs,
+                (240.5, 141.5),
+                RectPx::new(60, 72, 201, 89),
+            ),
+            (
+                5,
+                Cursor::ResizeEw,
+                (339.5, 190.5),
+                RectPx::new(60, 60, 224, 101),
+            ),
+            (
+                6,
+                Cursor::ResizeNs,
+                (240.5, 239.5),
+                RectPx::new(60, 60, 201, 113),
+            ),
+            (
+                7,
+                Cursor::ResizeEw,
+                (141.5, 190.5),
+                RectPx::new(83, 60, 178, 101),
+            ),
+        ] {
+            let mut rt = edit_runtime(vec![
+                PreviewAnnotation::new(8, original).with_geometry(geometry.clone()),
+            ]);
+            let (x, y) = center;
+            // An unselected outline still moves the whole mark. Its new grips
+            // only intercept a press once the selection box is visible.
+            rt.pointer_move(x, y);
+            rt.frame(0.016);
+            assert_eq!(rt.cursor(), Cursor::Move);
+            press_at(&mut rt, x, y);
+            for i in 0..8 {
+                assert!(rt.find(&format!("selected-shape-handle-{i}")).is_some());
+            }
+            let (hx, hy) = rt.find(&format!("selected-shape-handle-{index}")).unwrap();
+            assert!((hx - x).abs() < 1. && (hy - y).abs() < 1.);
+            rt.pointer_move(hx, hy);
+            rt.frame(0.016);
+            assert_eq!(rt.cursor(), cursor);
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+                shift: true,
+                ..Default::default()
+            }));
+            rt.pointer_down(hx, hy);
+            rt.pointer_move(hx + 23., hy + 12.);
+            rt.frame(0.016);
+            assert_eq!(rt.state.selection(), expected);
+            assert_eq!(rt.cursor(), cursor);
+            assert!(rt.state.take_commands().is_empty());
+            rt.pointer_up(hx + 23., hy + 12.);
+            rt.frame(0.016);
+            assert_eq!(
+                rt.state.take_commands(),
+                [EditorCommand::ResizeAnnotation(8, expected)]
+            );
+        }
+    }
+}
+
+#[test]
+fn rectangle_drag_commits_once_and_keyboard_uses_physical_pixels() {
+    let r = RectPx::new(60, 60, 160, 90);
+    let mut rt = edit_runtime(vec![PreviewAnnotation::new(7, r)]);
+    rt.pointer_move(200., 140.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::Move);
+    rt.pointer_down(200., 140.);
+    for i in 1..=3 {
+        rt.pointer_move(200. + i as f32 * 10., 140.);
+        rt.frame(0.016);
+        assert!(rt.state.take_commands().is_empty());
+    }
+    rt.pointer_up(230., 140.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::MoveAnnotation(7, 90, 60)]
+    );
+    assert_eq!(rt.state.tool(), EditorTool::Rectangle);
+    key(&mut rt.state, Key::Down, true);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::MoveAnnotation(7, 90, 70)]
+    );
+    let mut rt = edit_runtime(vec![PreviewAnnotation::new(7, r)]);
+    rt.pointer_move(300., 230.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_down(300., 230.);
+    rt.pointer_move(330., 240.);
+    rt.pointer_up(330., 240.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ResizeAnnotation(
+            7,
+            RectPx::new(60, 60, 190, 100)
+        )]
+    );
+}
+
+#[test]
+fn arrow_endpoints_move_independently_and_snap_diagonally() {
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(4, RectPx::new(40, 40, 161, 161)).with_geometry(
+            PreviewGeometry::Arrow {
+                start: (40, 40),
+                end: (200, 200),
+            },
+        ),
+    ]);
+    press_at(&mut rt, 120., 270.);
+    assert_eq!(rt.state.selected_mark, None);
+    press_at(&mut rt, 200., 200.);
+    assert_eq!(rt.state.tool(), EditorTool::Arrow);
+    for idx in 0..=1 {
+        assert!(rt.find(&format!("selected-arrow-handle-{idx}")).is_some());
+    }
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    rt.pointer_down(280., 280.);
+    rt.pointer_move(310., 260.);
+    rt.pointer_up(310., 260.);
+    rt.frame(0.016);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::EditArrow{id:4,start:(40,40),end:(x,y)}] if x==y && *x>200)
+    );
+}
+
+#[test]
+fn shift_constrains_first_ellipse_and_subsequent_rectangle() {
+    let mut rt = crop_runtime();
+    click_editor(&mut rt, "editor-tool-ellipse");
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    rt.pointer_down(200., 150.);
+    rt.pointer_move(258., 233.);
+    rt.pointer_up(258., 233.);
+    rt.frame(0.016);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitSelection{next:PostSelectAction::ApplyAnnotation{tool:EditorTool::Ellipse,rect},..}] if rect.width==rect.height && rect.width>100)
+    );
+    let mut rt = edit_runtime(vec![]);
+    click_editor(&mut rt, "editor-tool-rectangle");
+    rt.state.take_commands();
+    rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
+        shift: true,
+        ..Default::default()
+    }));
+    rt.pointer_down(240., 220.);
+    rt.pointer_move(114., 160.);
+    rt.pointer_up(114., 160.);
+    rt.frame(0.016);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::ApplyAnnotation{tool:EditorTool::Rectangle,rect}] if rect.width==rect.height && rect.width>100)
+    );
+}
+
+pub(super) fn crop_runtime() -> rune::Runtime<EditorSnapshot> {
+    let mut s = EditorSnapshot::new(1800, 1360, Revision::new(3));
+    s.set_screenshot_available(true);
+    s.selecting = true;
+    s.crop = Some(RectPx::new(200, 200, 1040, 480));
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 2.),
+    );
+    rt.frame(0.);
+    rt
+}
+
+pub(super) fn click_editor(rt: &mut rune::Runtime<EditorSnapshot>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.016);
+}
+
+#[test]
+fn crop_hover_matches_drag_direction_at_double_scale() {
+    let mut rt = crop_runtime();
+    for (i, expected) in [
+        Cursor::ResizeNwse,
+        Cursor::ResizeNs,
+        Cursor::ResizeNesw,
+        Cursor::ResizeEw,
+        Cursor::ResizeNwse,
+        Cursor::ResizeNs,
+        Cursor::ResizeNesw,
+        Cursor::ResizeEw,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (x, y) = rt.find(&format!("crop-grip-{i}")).unwrap();
+        rt.pointer_move(x + 5., y);
+        rt.frame(0.016);
+        assert_eq!(rt.cursor(), expected, "grip {i}");
+    }
+    rt.pointer_move(300., 220.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::Move);
+    rt.pointer_down(100., 100.);
+    rt.pointer_move(260., 210.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::ResizeNwse);
+    rt.pointer_up(260., 210.);
+    rt.pointer_move(50., 50.);
+    rt.frame(0.016);
+    assert_eq!(rt.cursor(), Cursor::Crosshair);
+}
+
+#[test]
+fn toolbar_help_is_delayed_and_names_tools_and_shortcuts() {
+    let mut rt = crop_runtime();
+    for (id, expected) in [
+        ("editor-tool-arrow", "箭头"),
+        ("editor-submit-png", "Ctrl+S"),
+    ] {
+        let (x, y) = rt.find(id).unwrap();
+        rt.pointer_move(x, y);
+        if id == "editor-tool-arrow" {
+            assert!(rt.help_tooltip().is_none());
+        }
+        for _ in 0..40 {
+            rt.frame(0.016);
+        }
+        let (label, _) = rt.help_tooltip().expect("visible help");
+        assert!(label.contains(expected), "{label}");
+    }
+    rt.pointer_move(30., 30.);
+    rt.frame(0.016);
+    assert!(rt.help_tooltip().is_none());
+}
+
+#[test]
+fn font_menu_updates_text_without_committing_a_draft() {
+    let mut rt = crop_runtime();
+    click_editor(&mut rt, "editor-tool-text");
+    rt.update(|s, tx| {
+        s.start_text(RectPx::new(250, 250, 300, 60), tx);
+        s.draft = rune::TextEdit::new("测试 ABC");
+    });
+    rt.frame(0.016);
+    click_editor(&mut rt, "editor-font");
+    assert!(rt.find("editor-font-search").is_some());
+    click_editor(&mut rt, "editor-font-option-1");
+    assert!(rt.state.font_query.is_none());
+    assert!(rt.state.annotation_style().font_family.is_some());
+    assert_eq!(rt.state.draft.text, "测试 ABC");
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::SetAnnotationStyle(
+            rt.state.annotation_style()
+        )]
+    );
+}
+
+#[test]
+fn existing_text_can_switch_back_to_default_font_without_changing_other_marks() {
+    let mut s = EditorSnapshot::new(440, 250, Revision::new(5));
+    s.set_screenshot_available(true);
+    let style = AnnotationStyle {
+        font_family: Some("Arial"),
+        ..Default::default()
+    };
+    s.set_annotation_style(style);
+    s.set_preview_annotations(vec![
+        PreviewAnnotation::text(10, RectPx::new(20, 20, 120, 48)).with_style(style),
+        PreviewAnnotation::text(11, RectPx::new(20, 80, 120, 48)).with_style(style),
+    ]);
+    s.selected_mark = Some(11);
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    click_editor(&mut rt, "editor-font");
+    click_editor(&mut rt, "editor-font-option-0");
+    assert_eq!(rt.state.preview_annotations()[0].style(), style);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::UpdateAnnotationStyle {
+            id: 11,
+            style: AnnotationStyle::default()
+        }]
+    );
+}
+
 fn key(s: &mut EditorSnapshot, key: Key, shift: bool) {
     let event = KeyEvent {
         key,
@@ -175,14 +1500,21 @@ fn enter_commits_a_text_draft_once_and_escape_only_discards_the_draft() {
     s.start_text(rect, &mut Tx::default());
     assert!(host.has_draft());
     s.draft.text = "文字".into();
+    let fitted = s.fitted_draft().unwrap();
+    assert!(fitted.width > rect.width && fitted.height > rect.height);
     key(&mut s, Key::Enter, false);
-    assert_eq!(
-        s.take_commands(),
-        [EditorCommand::AddText {
-            rect,
-            text: "文字".into()
-        }]
-    );
+    let commands = s.take_commands();
+    let [EditorCommand::CommitDraft(d)] = commands.as_slice() else {
+        panic!("missing text edit")
+    };
+    assert!(d.mark.is_none() && d.rect == fitted && d.text == "文字");
+    let mut next = EditorSnapshot::new(100, 50, s.revision().next());
+    next.set_screenshot_available(true);
+    next.draft_receipt = Some(DraftReceipt {
+        token: d.token,
+        committed: Some(next.revision()),
+    });
+    s.apply_worker_snapshot(next, &mut Tx::default());
     s.start_text(rect, &mut Tx::default());
     key(&mut s, Key::Escape, false);
     assert!(!host.has_draft());
@@ -348,13 +1680,12 @@ fn style_and_redaction_subbars_update_new_and_selected_annotations() {
     rt.frame(0.);
     assert!(rt.find("editor-style-subbar").is_none());
     assert!(rt.find("editor-redaction-subbar").is_some());
-    rt.update(|state, _| {
-        state.apply_redaction_mode(RedactionMode::RandomNoise);
-    });
-    assert_eq!(rt.state.redaction_mode(), RedactionMode::RandomNoise);
+    let mosaic = RedactionMode::Mosaic(fb_core::MosaicSize::Medium);
+    click_editor(&mut rt, "editor-redaction-mosaic");
+    assert_eq!(rt.state.redaction_mode(), mosaic);
     assert_eq!(
         rt.state.take_commands(),
-        vec![EditorCommand::SetRedactionMode(RedactionMode::RandomNoise)]
+        vec![EditorCommand::SetRedactionMode(mosaic)]
     );
 }
 

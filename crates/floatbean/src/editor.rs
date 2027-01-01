@@ -37,6 +37,9 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.display_scale_percent = runtime.capture.display_scale_percent;
         snapshot.crop_origin = runtime.capture.crop_origin;
         snapshot.selecting = true;
+        snapshot.processed_request = runtime.capture.processed_request;
+        snapshot.history_completed = runtime.capture.history_completed;
+        snapshot.draft_receipt = runtime.capture.draft_receipt;
         snapshot.set_annotation_style(runtime.capture.annotation_style);
         snapshot.set_redaction_mode(runtime.capture.redaction_mode);
         snapshot.set_screenshot_available(true);
@@ -48,6 +51,9 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
     };
     let extent = editor.extent();
     let mut snapshot = EditorSnapshot::new(extent.width, extent.height, editor.revision());
+    snapshot.processed_request = runtime.capture.processed_request;
+    snapshot.history_completed = runtime.capture.history_completed;
+    snapshot.draft_receipt = runtime.capture.draft_receipt;
     snapshot.capture_id = runtime.capture.active_capture.expect("active editor");
     snapshot.intent = runtime.capture.capture_intent;
     snapshot.display_id = runtime.capture.display_id;
@@ -86,26 +92,38 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
     snapshot.set_screenshot_available(true);
     snapshot.set_status("编辑中");
     snapshot.restore_text(runtime.capture.text_input());
-    if let Some(composite) = runtime.capture.last_composite() {
+    if let Some(composite) = runtime.capture.last_composite()
+        && let Some(background) = editor.preview_background(composite)
+    {
         snapshot.set_preview_extent(composite.extent().width, composite.extent().height);
-        snapshot.set_preview_pixels(composite.rgba8());
+        snapshot.set_preview_pixels(background);
+        snapshot.set_redaction_rects(editor.redaction_rects().collect());
     }
     let annotations = editor
-        .masked_crop()
-        .map(|crop| {
-            crop.annotations()
-                .iter()
-                .map(|annotation| {
-                    let base = if matches!(annotation.kind, AnnotationKind::Text(_)) {
-                        PreviewAnnotation::text(annotation.id, annotation.rect)
-                    } else {
-                        PreviewAnnotation::new(annotation.id, annotation.rect)
-                    };
-                    base.with_style(annotation.style)
-                })
-                .collect::<Vec<_>>()
+        .annotations()
+        .iter()
+        .map(|annotation| {
+            use fb_ui::PreviewGeometry as G;
+            let r = annotation.rect;
+            let start = (r.x, r.y);
+            let end = (r.x + r.width as i32 - 1, r.y + r.height as i32 - 1);
+            let geometry = match &annotation.kind {
+                AnnotationKind::Rectangle => G::Rectangle,
+                AnnotationKind::Ellipse => G::Ellipse,
+                AnnotationKind::Text(text) => G::Text(text.clone()),
+                AnnotationKind::Arrow => G::Arrow { start, end },
+                AnnotationKind::DirectedArrow { start, end } => G::Arrow {
+                    start: *start,
+                    end: *end,
+                },
+                AnnotationKind::Brush => G::Brush(vec![start, end]),
+                AnnotationKind::Freehand(points) => G::Brush(points.clone()),
+            };
+            PreviewAnnotation::new(annotation.id, r)
+                .with_geometry(geometry)
+                .with_style(annotation.style)
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
     snapshot.set_preview_annotations(annotations);
     if let Some(actual) = runtime.capture.stale_translation_revision() {
         snapshot.mark_stale(actual);
@@ -265,6 +283,7 @@ fn apply_annotation(
     let kind = match tool {
         EditorTool::Arrow => Some(AnnotationKind::Arrow),
         EditorTool::Rectangle => Some(AnnotationKind::Rectangle),
+        EditorTool::Ellipse => Some(AnnotationKind::Ellipse),
         EditorTool::Brush => Some(AnnotationKind::Brush),
         EditorTool::Text => Some(AnnotationKind::Text(
             text.unwrap_or_else(|| capture.text_input().to_owned()),
@@ -302,6 +321,64 @@ pub(super) fn handle_editor_command(runtime: &mut Runtime, command: EditorComman
     handle_editor_command_with_auth(runtime, command, None)
 }
 
+fn commit_draft(
+    capture: &mut CaptureRuntime,
+    revision: Revision,
+    mut draft: fb_ui::DraftCommit,
+) -> Result<Revision, fb_image::EditError> {
+    if draft.based_on != revision {
+        return Err(fb_image::EditError::StaleRevision {
+            expected: draft.based_on,
+            actual: revision,
+        });
+    }
+    let deleting = draft.text.trim().is_empty();
+    if deleting && draft.mark.is_none() {
+        return Err(fb_image::EditError::EmptyText);
+    }
+    if let Some(crop) = draft.crop {
+        if capture.frozen_frame.is_none()
+            || draft.mark.is_some()
+            || draft.rect.width == 0
+            || draft.rect.height == 0
+            || draft.rect.x < 0
+            || draft.rect.y < 0
+            || draft.rect.x as u64 + draft.rect.width as u64 > crop.width as u64
+            || draft.rect.y as u64 + draft.rect.height as u64 > crop.height as u64
+        {
+            return Err(fb_image::EditError::OutOfBounds);
+        }
+        capture.select(revision, crop)?;
+        capture.translate_after_selection = None;
+    }
+    let editor = capture.editor_mut().ok_or(fb_image::EditError::Cancelled)?;
+    if let Some(id) = draft.mark {
+        if deleting {
+            if !editor
+                .annotations()
+                .iter()
+                .any(|m| m.id == id && matches!(m.kind, AnnotationKind::Text(_)))
+            {
+                return Err(fb_image::EditError::OutOfBounds);
+            }
+            editor.remove_annotation(id)?;
+        } else {
+            editor.edit_text(id, draft.rect, std::mem::take(&mut draft.text), draft.style)?;
+        }
+    } else {
+        editor.add_annotation_with_style(
+            AnnotationKind::Text(std::mem::take(&mut draft.text)),
+            draft.rect,
+            draft.style,
+        )?;
+    }
+    let next = editor.revision();
+    capture.annotation_style = draft.style;
+    capture.rebuild_composite(next)?;
+    capture.submit = Some(fb_image::SubmissionProtocol::new(next));
+    Ok(next)
+}
+
 pub(super) fn handle_editor_command_with_auth(
     runtime: &mut Runtime,
     command: EditorCommand,
@@ -318,6 +395,7 @@ pub(super) fn handle_editor_command_with_auth(
         && !matches!(
             command,
             EditorCommand::Select(_)
+                | EditorCommand::CommitDraft(_)
                 | EditorCommand::CommitSelection { .. }
                 | EditorCommand::Cancel
                 | EditorCommand::SetAnnotationStyle(_)
@@ -327,7 +405,20 @@ pub(super) fn handle_editor_command_with_auth(
         return "请先框选需要的区域".into();
     }
     match command {
+        EditorCommand::CommitDraft(draft) => {
+            let token = draft.token;
+            let committed = commit_draft(&mut runtime.capture, revision, draft).ok();
+            runtime.capture.draft_receipt = Some(fb_ui::DraftReceipt { token, committed });
+            if committed.is_some() {
+                "文字已应用".into()
+            } else {
+                "文字未应用，请重试".into()
+            }
+        }
         EditorCommand::CommitSelection { rect, next } => {
+            if runtime.capture.frozen_frame.is_none() {
+                return "选区已更改，请核对预览后重试".into();
+            }
             if rect.width == 0 || rect.height == 0 {
                 return "选区为空".to_owned();
             }
@@ -480,6 +571,7 @@ pub(super) fn handle_editor_command_with_auth(
             }
         }
         EditorCommand::MoveAnnotation(id, _, _)
+        | EditorCommand::EditArrow { id, .. }
         | EditorCommand::ResizeAnnotation(id, _)
         | EditorCommand::UpdateAnnotationStyle { id, .. }
         | EditorCommand::DeleteAnnotation(id) => {
@@ -487,14 +579,34 @@ pub(super) fn handle_editor_command_with_auth(
                 EditorCommand::UpdateAnnotationStyle { style, .. } => Some(*style),
                 _ => None,
             };
+            let scale = runtime.capture.display_scale_percent;
             let Some(editor) = runtime.capture.editor_mut() else {
                 return "编辑器未打开".into();
             };
             let edit = match command {
                 EditorCommand::MoveAnnotation(_, x, y) => editor.move_annotation(id, x, y),
                 EditorCommand::ResizeAnnotation(_, rect) => editor.resize_annotation(id, rect),
+                EditorCommand::EditArrow { start, end, .. } => editor.edit_arrow(id, start, end),
                 EditorCommand::UpdateAnnotationStyle { style, .. } => {
-                    editor.update_annotation_style(id, style)
+                    // The displayed string may predate a queued undo. Measure
+                    // only the worker's current text when applying a new font.
+                    if let Some(mark) = editor.annotations().iter().find(|m| m.id == id)
+                        && let AnnotationKind::Text(value) = &mark.kind
+                        && (mark.style.thickness != style.thickness
+                            || mark.style.font_family != style.font_family)
+                    {
+                        let extent = editor.extent();
+                        let rect = fb_ui::fit_annotation_text(
+                            value,
+                            style,
+                            scale,
+                            mark.rect,
+                            RectPx::new(0, 0, extent.width, extent.height),
+                        );
+                        editor.edit_text(id, rect, value.clone(), style)
+                    } else {
+                        editor.update_annotation_style(id, style)
+                    }
                 }
                 _ => editor.remove_annotation(id),
             };
@@ -562,20 +674,26 @@ pub(super) fn handle_editor_command_with_auth(
             runtime.capture.cancel_editor();
             "编辑器已取消".to_owned()
         }
+        EditorCommand::FinishOcrCopy => {
+            if preview_auth
+                .as_ref()
+                .is_some_and(|valid| !valid.load(Ordering::Acquire))
+            {
+                return "画面已更新，请核对识别结果".into();
+            }
+            runtime.cancel_pending_capture();
+            runtime.capture.complete_editor();
+            "文字已复制".into()
+        }
         EditorCommand::SubmitPng => "请先选择保存位置".into(),
         EditorCommand::SaveTo { path, replace } => {
-            let had_unbaked = runtime
-                .capture
-                .editor()
-                .is_some_and(fb_image::EditorSession::has_unbaked_redactions);
             match runtime
                 .capture
                 .export_file_with_replace(revision, path, replace)
             {
                 Ok(_) => {
-                    if had_unbaked {
-                        runtime.cancel_pending_capture();
-                    }
+                    runtime.cancel_pending_capture();
+                    runtime.capture.complete_editor();
                     "PNG 已保存".to_owned()
                 }
                 Err(fb_image::SubmitError::Cancelled) => "已取消保存，图片仍在".into(),

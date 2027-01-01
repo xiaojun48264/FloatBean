@@ -40,10 +40,12 @@ fn selecting_inside_an_annotated_crop_preserves_visible_marks_and_masks() {
             .iter()
             .any(|p| *p != [255; 4] && *p != [0, 0, 0, 255])
     );
-    assert_eq!(
-        crop.rgba8().as_chunks::<4>().0[15 * 20 + 15],
-        [0, 0, 0, 255]
+    let pixels = crop.rgba8().as_chunks::<4>().0;
+    assert!(
+        pixels[15 * 20 + 15][0] > 0,
+        "arrow remains visible over the mask"
     );
+    assert_eq!(pixels[18 * 20 + 18], [0, 0, 0, 255]);
     assert!(editor.has_edits());
 }
 
@@ -122,6 +124,112 @@ fn moving_an_annotation_keeps_its_id_and_undo_history() {
     assert_eq!(editor.annotations()[0].id, id);
     editor.undo().unwrap();
     assert_eq!(editor.annotations()[0].rect.x, 0);
+}
+
+#[test]
+fn editing_background_preserves_panel_insets_and_masks_without_baking_marks() {
+    let mut editor = EditorSession::new(
+        PixelExtent::new(51, 24),
+        [140, 150, 160, 255u8].repeat(51 * 24),
+        RectPx::new(0, 0, 51, 24),
+        Revision::new(1),
+    )
+    .unwrap();
+    editor
+        .add_annotation(AnnotationKind::Rectangle, RectPx::new(0, 0, 40, 15))
+        .unwrap();
+    editor
+        .add_occlusion(RectPx::new(45, 20, 6, 4), MaskColor::new(1, 2, 3))
+        .unwrap();
+    let result = fb_image::CompositeRequest::new(editor.masked_crop().unwrap(), editor.revision())
+        .unwrap()
+        .with_translation("attachment")
+        .unwrap()
+        .render()
+        .unwrap();
+    let pixels = editor.preview_background(&result).unwrap();
+    let width = result.extent().width as usize;
+    let x = (width - 51) / 2;
+    assert!(x > 0);
+    assert_eq!(&pixels[x * 4..][..4], &[140, 150, 160, 255]);
+    assert_ne!(&pixels[x * 4..][..4], &result.rgba8()[x * 4..][..4]);
+    assert_eq!(&pixels[(23 * width + x + 50) * 4..][..4], &[1, 2, 3, 255]);
+    assert_eq!(&pixels[24 * width * 4..], &result.rgba8()[24 * width * 4..]);
+}
+
+#[test]
+fn changing_arrow_direction_and_text_keeps_ids_and_one_step_per_edit() {
+    let mut editor = session();
+    let r = RectPx::new(0, 0, 2, 2);
+    let arrow = editor
+        .add_annotation(
+            AnnotationKind::DirectedArrow {
+                start: (0, 0),
+                end: (1, 1),
+            },
+            r,
+        )
+        .unwrap();
+    let text = editor
+        .add_annotation(AnnotationKind::Text("旧文字".into()), r)
+        .unwrap();
+    let before = editor.annotations().to_vec();
+    assert!(editor.edit_arrow(arrow, (0, 0), (2, 2)).is_err());
+    assert!(editor.edit_arrow(text, (0, 0), (1, 1)).is_err());
+    editor.edit_arrow(arrow, (1, 0), (1, 1)).unwrap();
+    let moved = editor.annotations().to_vec();
+    assert_eq!(moved[0].rect, RectPx::new(1, 0, 1, 2));
+    assert_eq!(moved[0].id, arrow);
+    let style = fb_core::AnnotationStyle {
+        font_family: Some("Arial"),
+        ..Default::default()
+    };
+    editor
+        .edit_text(text, RectPx::new(1, 0, 1, 2), "新文字".into(), style)
+        .unwrap();
+    let after = editor.annotations().to_vec();
+    assert_eq!(after[1].id, text);
+    assert_eq!(after[1].style, style);
+    assert_eq!(after[1].kind, AnnotationKind::Text("新文字".into()));
+    editor.undo().unwrap();
+    assert_eq!(editor.annotations(), moved);
+    editor.undo().unwrap();
+    assert_eq!(editor.annotations(), before);
+    editor.redo().unwrap();
+    editor.redo().unwrap();
+    assert_eq!(editor.annotations(), after);
+}
+
+#[test]
+fn every_mosaic_size_hides_all_source_channels_including_partial_tiles() {
+    use fb_core::{MosaicSize, RedactionMode};
+    let r = RectPx::new(0, 0, 43, 27);
+    for size in [MosaicSize::Small, MosaicSize::Medium, MosaicSize::Large] {
+        let mask = |v| {
+            let mut editor = EditorSession::new(
+                PixelExtent::new(43, 27),
+                vec![v; 43 * 27 * 4],
+                r,
+                Revision::new(1),
+            )
+            .unwrap();
+            editor
+                .add_redaction(r, RedactionMode::Mosaic(size))
+                .unwrap();
+            editor.masked_crop().unwrap()
+        };
+        let a = mask(0);
+        assert_eq!(a.rgba8(), mask(255).rgba8());
+        for (i, px) in a.rgba8().as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                *px,
+                MosaicSize::tile(
+                    (i as u32 % 43) / size.pixels(),
+                    (i as u32 / 43) / size.pixels()
+                )
+            );
+        }
+    }
 }
 
 #[test]
@@ -335,34 +443,37 @@ fn strict_redaction_background_fill_has_zero_interior_leakage_and_destructive_co
         &[30, 120, 200, 255]
     );
 
-    // Random noise mode produces opaque, varied pixels with no residual secret bytes.
-    let mut ed_noise = EditorSession::new(
+    // The four 6px tiles cover the entire secret, including alpha.
+    let mut mosaic = EditorSession::new(
         PixelExtent::new(24, 24),
         make_buf([255, 0, 255, 128]),
         RectPx::new(0, 0, 24, 24),
         Revision::new(1),
     )
     .unwrap();
-    ed_noise
-        .add_redaction(RectPx::new(6, 6, 12, 12), RedactionMode::RandomNoise)
+    mosaic
+        .add_redaction(
+            RectPx::new(6, 6, 12, 12),
+            RedactionMode::Mosaic(fb_core::MosaicSize::Small),
+        )
         .unwrap();
-    let noise_crop = ed_noise.masked_crop().unwrap();
+    let mosaic_crop = mosaic.masked_crop().unwrap();
     let mut distinct = std::collections::BTreeSet::new();
     for y in 6..18 {
         for x in 6..18 {
             let idx = (y * 24 + x) * 4;
-            let px = &noise_crop.rgba8()[idx..idx + 4];
-            assert_eq!(px[3], 255, "redacted noise pixel must be opaque");
+            let px = &mosaic_crop.rgba8()[idx..idx + 4];
+            assert_eq!(
+                px,
+                fb_core::MosaicSize::tile((x as u32 - 6) / 6, (y as u32 - 6) / 6)
+            );
             distinct.insert([px[0], px[1], px[2]]);
         }
     }
-    assert!(
-        distinct.len() > 2,
-        "noise block should contain varied cells"
-    );
+    assert!(distinct.len() > 2, "mosaic should contain varied cells");
 
     // Exported PNG contains strictly IHDR, IDAT, IEND chunks (zero metadata/ancillary chunks).
-    let png = encode_png(&noise_crop).unwrap();
+    let png = encode_png(&mosaic_crop).unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     let mut pos = 8usize;
     let mut chunks = Vec::new();

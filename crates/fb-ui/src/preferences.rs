@@ -770,7 +770,7 @@ fn island<H: DesktopCommandHandler>(ui: &PreferencesUi, reduced: bool) -> El {
         .child(update_card::<H>(ui, reduced))
 }
 
-mod general;
+pub(crate) mod general;
 pub(crate) use general::apply_interface_font;
 mod hotkeys;
 mod select;

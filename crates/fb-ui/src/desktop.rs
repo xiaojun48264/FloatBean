@@ -148,6 +148,9 @@ pub trait DesktopCommandHandler: 'static {
     }
     /// Dispatch a command from the visible screenshot editor. Runtime handlers can translate
     /// these into `EditorSession` operations. The default keeps older handlers source-compatible.
+    fn output_in_flight(&self) -> bool {
+        false
+    }
     fn dispatch_editor(&mut self, _command: EditorCommand) -> DesktopDispatch {
         DesktopDispatch {
             status: "编辑器命令未接入".into(),
@@ -901,7 +904,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     }
                     self.apply_status("可继续创建新贴图".into());
                 }
-                return true;
+                changed = true;
+                continue;
             }
             if matches!(
                 command,
@@ -915,7 +919,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.choose_sticker_to_close(self.stickers.ids());
                 }
-                return true;
+                changed = true;
+                continue;
             }
             if command == EditorCommand::PinTranslation {
                 if let Some(s) = self.editor_snapshot()
@@ -946,7 +951,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     self.panel.open = true;
                     self.restore();
                 }
-                return true;
+                changed = true;
+                continue;
             }
             if matches!(
                 command,
@@ -962,6 +968,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     | EditorCommand::Redo
                     | EditorCommand::MoveAnnotation(..)
                     | EditorCommand::ResizeAnnotation(..)
+                    | EditorCommand::EditArrow { .. }
+                    | EditorCommand::CommitDraft(_)
                     | EditorCommand::DeleteAnnotation(_)
                     | EditorCommand::ApplyAnnotation {
                         tool: crate::EditorTool::Occlusion,
@@ -997,7 +1005,39 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 self.close_editor();
                 return true;
             }
+            let token = if let EditorCommand::CommitDraft(d) = &command {
+                Some(d.token)
+            } else {
+                None
+            };
+            let history = matches!(command, EditorCommand::Undo | EditorCommand::Redo);
+            let selection = matches!(command, EditorCommand::Select(_));
+            let output = command.is_output();
             let dispatch = self.handler.dispatch_editor(command);
+            if output
+                && !self.handler.output_in_flight()
+                && let Some(editor) = &self.editor
+            {
+                editor.reject_output();
+            }
+            if selection
+                && !dispatch.committed
+                && let Some(editor) = &self.editor
+            {
+                editor.reject_selection();
+            }
+            if history
+                && !dispatch.committed
+                && let Some(editor) = &self.editor
+            {
+                editor.reject_history();
+            }
+            if !dispatch.committed
+                && let Some(token) = token
+                && let Some(editor) = &self.editor
+            {
+                editor.reject_draft(token);
+            }
             self.apply_status(dispatch.status);
             changed = true;
         }
@@ -1038,6 +1078,9 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     editor.show();
                 }
             } else {
+                if editor.is_visible() {
+                    self.handler.overlay_focus(OverlayFocus::Return);
+                }
                 editor.clear();
                 self.shell.blur();
             }

@@ -62,6 +62,10 @@ pub(crate) struct RuntimeDesktopHandler {
     pub(crate) commands: Option<SyncSender<(u64, RuntimeCommand)>>,
     pub(crate) privacy_epoch: Arc<AtomicU64>,
     pub(crate) current_preview: Option<(CaptureId, Revision, Arc<AtomicBool>)>,
+    editor_queue: VecDeque<EditorCommand>,
+    next_request: u64,
+    in_flight: Option<u64>,
+    output_in_flight: bool,
     pub(crate) closed_through: CaptureId,
     pub(crate) unsaved: bool,
     pub(crate) results: Receiver<(u64, Result<String, fb_ui::CaptureFailure>)>,
@@ -134,6 +138,10 @@ impl RuntimeDesktopHandler {
             monitor,
             update,
             current_preview: None,
+            editor_queue: VecDeque::new(),
+            next_request: 1,
+            in_flight: None,
+            output_in_flight: false,
             closed_through: CaptureId::default(),
             unsaved: false,
             results,
@@ -143,6 +151,70 @@ impl RuntimeDesktopHandler {
             editor_snapshot,
             capture_surface_bridge,
         }
+    }
+    // Enqueue the next mutation only after the worker published the preceding
+    // request's result. Translations can publish snapshots between the two.
+    fn pump_editor(&mut self) -> bool {
+        let Some((capture, revision, valid)) = self.current_preview.clone() else {
+            return false;
+        };
+        while self.in_flight.is_none() {
+            let Some(command) = self.editor_queue.pop_front() else {
+                break;
+            };
+            let wait = !tool_setting(&command);
+            let cancel = matches!(
+                command,
+                EditorCommand::Cancel | EditorCommand::ConfirmDiscard { .. }
+            );
+            let request = self.next_request;
+            let message = RuntimeCommand::Editor {
+                request,
+                command,
+                capture,
+                revision,
+                valid: valid.clone(),
+            };
+            match self
+                .commands
+                .as_ref()
+                .expect("active worker")
+                .try_send((self.privacy_epoch.load(Ordering::Acquire), message))
+            {
+                Ok(()) => {
+                    self.next_request += 1;
+                    if cancel {
+                        self.closed_through = capture;
+                        self.current_preview = None;
+                        self.unsaved = false;
+                        break;
+                    }
+                    if wait {
+                        self.in_flight = Some(request);
+                    }
+                }
+                Err(mpsc::TrySendError::Full((_, RuntimeCommand::Editor { command, .. }))) => {
+                    // Only edits can be replayed against the next acknowledged
+                    // revision. An output must keep its original authorization.
+                    if command.is_output()
+                        || matches!(
+                            command,
+                            EditorCommand::CommitDraft(_) | EditorCommand::Select(_)
+                        )
+                    {
+                        return false;
+                    }
+                    // Each drained worker message wakes the desktop for a retry.
+                    self.editor_queue.push_front(command);
+                    break;
+                }
+                Err(_) => {
+                    self.editor_queue.clear();
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -161,6 +233,15 @@ impl Drop for RuntimeDesktopHandler {
             let _ = worker.join();
         }
     }
+}
+
+fn tool_setting(command: &EditorCommand) -> bool {
+    matches!(
+        command,
+        EditorCommand::SetTool(_)
+            | EditorCommand::SetAnnotationStyle(_)
+            | EditorCommand::SetRedactionMode(_)
+    )
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -308,6 +389,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
     }
 
     fn session_locked(&mut self) {
+        self.output_in_flight = false;
+        self.editor_queue.clear();
+        self.in_flight = None;
         self.privacy_epoch.fetch_add(1, Ordering::AcqRel);
         self.monitor.clear();
         {
@@ -393,8 +477,12 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         }
     }
 
+    fn output_in_flight(&self) -> bool {
+        self.output_in_flight
+    }
+
     fn dispatch_editor(&mut self, command: EditorCommand) -> DesktopDispatch {
-        let Some((capture, revision, valid)) = self.current_preview.clone() else {
+        let Some((_, revision, valid)) = self.current_preview.clone() else {
             return DesktopDispatch {
                 status: "编辑器未打开".into(),
                 committed: false,
@@ -407,11 +495,13 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         let dirty = matches!(
             command,
             EditorCommand::ToggleLanguage(_)
+                | EditorCommand::CommitDraft(_)
                 | EditorCommand::ApplyAnnotation { .. }
                 | EditorCommand::ApplyDirectedArrow { .. }
                 | EditorCommand::ApplyBrushStroke { .. }
                 | EditorCommand::MoveAnnotation(..)
                 | EditorCommand::ResizeAnnotation(..)
+                | EditorCommand::EditArrow { .. }
                 | EditorCommand::UpdateAnnotationStyle { .. }
                 | EditorCommand::DeleteAnnotation(_)
                 | EditorCommand::AddText { .. }
@@ -426,68 +516,67 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                     ..
                 }
         );
-        let terminal_submission = matches!(
-            &command,
-            EditorCommand::SubmitPng
-                | EditorCommand::SaveTo { .. }
-                | EditorCommand::CopyPng
-                | EditorCommand::CreateSticker
-                | EditorCommand::CommitSelection {
-                    next: fb_ui::PostSelectAction::CopyPng
-                        | fb_ui::PostSelectAction::SaveTo { .. }
-                        | fb_ui::PostSelectAction::CreateSticker,
-                    ..
-                }
-        );
-        let keep_preview_valid = terminal_submission
-            || matches!(
-                &command,
-                EditorCommand::SetAnnotationStyle(_) | EditorCommand::SetRedactionMode(_)
-            );
-        if !keep_preview_valid {
+        let terminal_submission = command.is_output();
+        let selection = matches!(command, EditorCommand::Select(_));
+        let draft = matches!(command, EditorCommand::CommitDraft(_));
+        if let EditorCommand::CommitDraft(d) = &command
+            && d.based_on != revision
+        {
+            return DesktopDispatch {
+                status: "截图已更新，请核对文字后重试".into(),
+                committed: false,
+            };
+        }
+        if cancel {
+            self.editor_queue.clear();
+            self.in_flight = None;
+            self.output_in_flight = false;
+        } else if ((terminal_submission || draft || selection)
+            && (self.in_flight.is_some()
+                || !self.editor_queue.is_empty()
+                || !valid.load(Ordering::Acquire)))
+            || self.editor_queue.len() >= 128
+        {
+            return DesktopDispatch {
+                status: "正在应用修改，请核对预览后重试".into(),
+                committed: false,
+            };
+        }
+        // Tool changes do not redraw or publish a replacement preview. Revoking
+        // this one would cancel every subsequent export until the next edit.
+        let keep_preview_valid = terminal_submission || tool_setting(&command);
+        // Absolute pointer/keyboard targets supersede earlier unsent targets.
+        if matches!((self.editor_queue.back(),&command),
+            (Some(EditorCommand::MoveAnnotation(a,..)),EditorCommand::MoveAnnotation(b,..)) if a==b)
+        {
+            self.editor_queue.pop_back();
+        }
+        self.editor_queue.push_back(command);
+        self.unsaved |= dirty;
+        let sent = self.pump_editor();
+        if sent && terminal_submission {
+            self.output_in_flight = true;
+        }
+        if sent && !keep_preview_valid {
             valid.store(false, Ordering::Release);
         }
-        match self
-            .commands
-            .as_ref()
-            .expect("runtime worker sender exists")
-            .try_send((
-                self.privacy_epoch.load(Ordering::Acquire),
-                RuntimeCommand::Editor {
-                    command,
-                    capture,
-                    revision,
-                    valid: valid.clone(),
-                },
-            )) {
-            Ok(()) => {
-                if dirty {
-                    self.unsaved = true;
-                }
-                if cancel {
-                    self.closed_through = capture;
-                    self.current_preview = None;
-                    self.unsaved = false;
-                }
-                DesktopDispatch {
-                    status: "正在更新截图编辑器".to_owned(),
-                    // Terminal submissions commit on the worker thread. Keeping this false prevents
-                    // the UI from hiding the editor before the OS/file adapter reports success.
-                    committed: !terminal_submission,
-                }
+        DesktopDispatch {
+            status: if sent {
+                "正在更新截图编辑器"
+            } else if terminal_submission || draft || selection {
+                "未输出，请核对预览后重试"
+            } else {
+                "桌面运行时已停止"
             }
-            Err(mpsc::TrySendError::Full(_)) => DesktopDispatch {
-                status: "编辑器操作繁忙，请稍后再试".to_owned(),
-                committed: false,
-            },
-            Err(mpsc::TrySendError::Disconnected(_)) => DesktopDispatch {
-                status: "桌面运行时已停止".to_owned(),
-                committed: false,
-            },
+            .into(),
+            committed: sent && !terminal_submission,
         }
     }
 
     fn editor_snapshot(&mut self) -> Option<EditorSnapshot> {
+        if self.in_flight.is_none() && !self.editor_queue.is_empty() {
+            self.pump_editor();
+        }
         let snapshot = self
             .editor_snapshot
             .lock()
@@ -496,6 +585,20 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
         if snapshot.screenshot_available() && snapshot.capture_id <= self.closed_through {
             return None;
         }
+        if !snapshot.screenshot_available()
+            || self
+                .current_preview
+                .as_ref()
+                .is_none_or(|(id, _, _)| *id != snapshot.capture_id)
+        {
+            self.editor_queue.clear();
+        } else if let Some(request) = self.in_flight
+            && request != snapshot.processed_request
+        {
+            return None;
+        }
+        self.in_flight = None;
+        self.output_in_flight = false;
         if let Some((_, _, valid)) = self.current_preview.take() {
             valid.store(false, Ordering::Release);
         }
@@ -506,6 +609,13 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
                 snapshot.revision(),
                 Arc::new(AtomicBool::new(true)),
             ));
+            if !self.editor_queue.is_empty() {
+                self.pump_editor();
+                if self.in_flight.is_some() {
+                    self.unsaved = true;
+                    return None;
+                }
+            }
         }
         Some(snapshot)
     }
@@ -582,15 +692,7 @@ pub(crate) fn runtime_worker(
                     suspended = false;
                 }
                 let mut failed_action = None;
-                let skip_snapshot = matches!(
-                    &command,
-                    RuntimeCommand::Editor {
-                        command: EditorCommand::SetTool(_)
-                            | EditorCommand::SetAnnotationStyle(_)
-                            | EditorCommand::SetRedactionMode(_),
-                        ..
-                    }
-                );
+                let skip_snapshot = matches!(&command, RuntimeCommand::Editor { command, .. } if tool_setting(command));
                 let status = match command {
                     RuntimeCommand::Translate(input) => {
                         runtime.cancel_panel();
@@ -684,6 +786,7 @@ pub(crate) fn runtime_worker(
                         }
                     }
                     RuntimeCommand::Editor {
+                        request,
                         command,
                         capture,
                         revision,
@@ -692,9 +795,22 @@ pub(crate) fn runtime_worker(
                         if runtime.capture.active_capture != Some(capture) {
                             continue;
                         }
+                        if !skip_snapshot {
+                            runtime.capture.processed_request = request;
+                        }
+                        if matches!(command, EditorCommand::Undo | EditorCommand::Redo) {
+                            runtime.capture.history_completed += 1;
+                        }
                         if command != EditorCommand::Cancel
+                            && !skip_snapshot
                             && runtime.capture.current_revision() != Some(revision)
                         {
+                            if let EditorCommand::CommitDraft(draft) = &command {
+                                runtime.capture.draft_receipt = Some(fb_ui::DraftReceipt {
+                                    token: draft.token,
+                                    committed: None,
+                                });
+                            }
                             "截图已更改，请核对预览后重试".into()
                         } else {
                             if let Some(protocol) = runtime.capture.submit.as_mut() {

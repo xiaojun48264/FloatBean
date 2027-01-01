@@ -466,12 +466,17 @@ fn stickers_wait_for_editor_exit_and_lock_cancels_restoration() {
 }
 
 #[test]
-fn saving_never_closes_the_editor_even_on_success() {
+fn saving_waits_for_the_completed_session_before_closing() {
     #[derive(Default)]
     struct SubmitHandler {
         next_status: Option<String>,
+        completed: bool,
     }
     impl DesktopCommandHandler for SubmitHandler {
+        fn editor_snapshot(&mut self) -> Option<EditorSnapshot> {
+            std::mem::take(&mut self.completed)
+                .then(|| EditorSnapshot::new(0, 0, fb_core::Revision::new(0)))
+        }
         fn dispatch(&mut self, _action: ShellAction) -> String {
             String::new()
         }
@@ -517,6 +522,9 @@ fn saving_never_closes_the_editor_even_on_success() {
     state.handler.next_status = Some("PNG 已保存".to_owned());
     state.drain_commands();
     assert!(state.editor_visible());
+    state.handler.completed = true;
+    state.drain_commands();
+    assert!(!state.editor_visible());
 }
 
 #[test]

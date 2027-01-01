@@ -53,7 +53,7 @@ pub(crate) fn apply_interface_font(interface_font: Option<&str>, tx: &mut Tx) {
     tx.set_font_families(resolved_sans_family(interface_font), DEFAULT_MONO_FAMILY);
 }
 
-pub(super) fn font_alias(family: &str) -> Option<&'static str> {
+pub(crate) fn font_alias(family: &str) -> Option<&'static str> {
     match family.to_ascii_lowercase().as_str() {
         "microsoft yahei ui" => Some("微软雅黑 UI"),
         "microsoft yahei" => Some("微软雅黑"),
@@ -133,7 +133,7 @@ pub(super) fn collect_font_catalog(installed: impl IntoIterator<Item = String>) 
     ordered
 }
 
-pub(super) fn system_font_catalog() -> Vec<String> {
+pub(crate) fn system_font_catalog() -> Vec<String> {
     collect_font_catalog(
         rune::text::installed_families()
             .iter()
@@ -151,11 +151,11 @@ fn matches_font_query(family: &str, query_lower: &str) -> bool {
     font_alias(family).is_some_and(|alias| alias.to_ascii_lowercase().contains(query_lower))
 }
 
-pub(super) fn filter_fonts(
-    catalog: &[String],
-    current: Option<&str>,
+pub(crate) fn filter_fonts<'a>(
+    catalog: &'a [String],
+    current: Option<&'a str>,
     query: &str,
-) -> (bool, Vec<String>, bool) {
+) -> (bool, Vec<&'a str>, bool) {
     let q = query.trim().to_ascii_lowercase();
     let include_default = q.is_empty()
         || "系统默认".contains(&q)
@@ -168,7 +168,7 @@ pub(super) fn filter_fonts(
         && !catalog.iter().any(|f| f.eq_ignore_ascii_case(active))
         && matches_font_query(active, &q)
     {
-        matched.push(active.to_owned());
+        matched.push(active);
     }
 
     for family in catalog {
@@ -177,7 +177,10 @@ pub(super) fn filter_fonts(
             continue;
         }
         if matches_font_query(family, &q) {
-            matched.push(family.clone());
+            matched.push(family.as_str());
+            if matched.len() > MAX_VISIBLE_FONT_OPTIONS {
+                break;
+            }
         }
     }
 

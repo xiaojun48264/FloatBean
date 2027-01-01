@@ -282,6 +282,7 @@ fn searchable_font_popover<H: DesktopCommandHandler>(ui: &PreferencesUi) -> El {
         ));
     }
     for (i, family) in fonts.into_iter().enumerate() {
+        let family = family.to_owned();
         row_count += 1;
         let selected = current.is_some_and(|c| c.eq_ignore_ascii_case(&family));
         let (primary, secondary) = match general::font_alias(&family) {

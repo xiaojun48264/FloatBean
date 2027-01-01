@@ -1,7 +1,4 @@
 use fb_core::{AnnotationStyle, RectPx, RedactionMode, Revision};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{zeroize_string, zeroize_vec};
 
@@ -45,8 +42,7 @@ pub struct Annotation {
 pub(crate) enum OcclusionFill {
     /// Opaque solid colour (explicit colour or exterior-perimeter sampled background).
     Solid(MaskColor),
-    /// Opaque cryptographically-independent random noise block (zero correlation with source pixels).
-    RandomNoise { seed: u64 },
+    Mosaic(fb_core::MosaicSize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +290,41 @@ impl EditorSession {
         self.flattened_edits || !self.annotations.is_empty() || !self.occlusions.is_empty()
     }
 
+    /// The interactive canvas draws annotations and translated blocks separately.
+    /// Only the appended panels and margins come from the flattened export.
+    /// Mask the crop before handing the sole preview buffer to the UI.
+    pub fn preview_background(&self, composite: &crate::Composite) -> Option<std::sync::Arc<[u8]>> {
+        let size = composite.extent();
+        if composite.revision() != self.revision
+            || size.width < self.extent.width
+            || size.height < self.extent.height
+        {
+            return None;
+        }
+        let pixels = self.pixels.as_deref()?;
+        let inset = (size.width - self.extent.width) as usize / 2 * 4;
+        let mut image: std::sync::Arc<[u8]> = if size == self.extent {
+            pixels.into()
+        } else {
+            composite.rgba8().into()
+        };
+        let output = &mut std::sync::Arc::get_mut(&mut image)?[inset..];
+        if size != self.extent {
+            for (dst, src) in output
+                .chunks_mut(size.width as usize * 4)
+                .zip(pixels.chunks_exact(self.extent.width as usize * 4))
+            {
+                dst[..src.len()].copy_from_slice(src);
+            }
+        }
+        apply_masks(output, size, &self.occlusions);
+        Some(image)
+    }
+
+    pub fn redaction_rects(&self) -> impl Iterator<Item = RectPx> + '_ {
+        self.occlusions.iter().map(|o| o.rect)
+    }
+
     pub fn invalidation_reason(&self) -> Option<InvalidationReason> {
         self.invalidation
     }
@@ -372,7 +403,7 @@ impl EditorSession {
     }
 
     /// Add a strictly non-reversible redaction using either exterior-perimeter background
-    /// sampling (never reading interior pixels) or entropy-seeded opaque random noise.
+    /// sampling (never reading interior pixels) or source-independent mosaic tiles.
     pub fn add_redaction(&mut self, rect: RectPx, mode: RedactionMode) -> Result<(), EditError> {
         self.ensure_active()?;
         if rect.width == 0 || rect.height == 0 {
@@ -388,9 +419,7 @@ impl EditorSession {
                     sample_exterior_background_color(pixels, self.extent, rect, &self.occlusions);
                 OcclusionFill::Solid(color)
             }
-            RedactionMode::RandomNoise => OcclusionFill::RandomNoise {
-                seed: generate_redaction_seed(),
-            },
+            RedactionMode::Mosaic(size) => OcclusionFill::Mosaic(size),
         };
         self.occlusions.push(Occlusion { rect, fill });
         self.unbaked_redactions = true;
@@ -400,7 +429,7 @@ impl EditorSession {
 
     /// Destructively bakes all active redactions directly into the owned pixel buffer and
     /// discards any undo history that could resurrect pre-redaction pixels, while keeping
-    /// the redaction layer pinned on top of annotations for subsequent redraws. Returns `true`
+    /// the redaction below manual annotations for subsequent redraws. Returns `true`
     /// when one or more unbaked redactions were committed.
     pub fn commit_redactions_destructively(&mut self) -> bool {
         if !self.unbaked_redactions || self.occlusions.is_empty() {
@@ -471,6 +500,78 @@ impl EditorSession {
             .find(|a| a.id == id)
             .ok_or(EditError::OutOfBounds)?;
         if mark.rect != rect {
+            mark.rect = rect;
+            self.commit_edit(InvalidationReason::AnnotationChanged);
+        }
+        Ok(())
+    }
+
+    pub fn edit_arrow(
+        &mut self,
+        id: u64,
+        start: (i32, i32),
+        end: (i32, i32),
+    ) -> Result<(), EditError> {
+        self.ensure_active()?;
+        if start == end {
+            return Err(EditError::ZeroAreaSelection);
+        }
+        if [start, end].iter().any(|&(x, y)| {
+            x < 0 || y < 0 || x as u32 >= self.extent.width || y as u32 >= self.extent.height
+        }) {
+            return Err(EditError::OutOfBounds);
+        }
+        let mark = self
+            .annotations
+            .iter_mut()
+            .find(|a| {
+                a.id == id
+                    && matches!(
+                        a.kind,
+                        AnnotationKind::Arrow | AnnotationKind::DirectedArrow { .. }
+                    )
+            })
+            .ok_or(EditError::OutOfBounds)?;
+        let kind = AnnotationKind::DirectedArrow { start, end };
+        if mark.kind != kind {
+            mark.rect = RectPx::new(
+                start.0.min(end.0),
+                start.1.min(end.1),
+                start.0.abs_diff(end.0) + 1,
+                start.1.abs_diff(end.1) + 1,
+            );
+            mark.kind = kind;
+            self.commit_edit(InvalidationReason::AnnotationChanged);
+        }
+        Ok(())
+    }
+
+    pub fn edit_text(
+        &mut self,
+        id: u64,
+        rect: RectPx,
+        text: String,
+        style: AnnotationStyle,
+    ) -> Result<(), EditError> {
+        self.ensure_active()?;
+        if text.trim().is_empty() {
+            return Err(EditError::EmptyText);
+        }
+        if rect.width == 0 || rect.height == 0 || !rect_within_extent(rect, self.extent) {
+            return Err(EditError::OutOfBounds);
+        }
+        let mark = self
+            .annotations
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or(EditError::OutOfBounds)?;
+        let AnnotationKind::Text(previous) = &mut mark.kind else {
+            return Err(EditError::OutOfBounds);
+        };
+        if *previous != text || mark.style != style || mark.rect != rect {
+            zeroize_string(previous);
+            *previous = text;
+            mark.style = style;
             mark.rect = rect;
             self.commit_edit(InvalidationReason::AnnotationChanged);
         }
@@ -720,42 +821,6 @@ fn sample_exterior_background_color(
     MaskColor::new(reds[mid], greens[mid], blues[mid])
 }
 
-/// Generates an unpredictable 64-bit seed solely from OS-backed `RandomState` entropy and a
-/// monotonic counter, completely independent of any screenshot pixels.
-fn generate_redaction_seed() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let state = RandomState::new();
-    let mut hasher = state.build_hasher();
-    hasher.write_u64(seq);
-    hasher.write_u32(std::process::id());
-    if let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        hasher.write_u128(elapsed.as_nanos());
-    }
-    hasher.finish()
-}
-
-/// Pure SplitMix64 mixing function for opaque, source-independent noise blocks.
-fn noise_block_rgba(seed: u64, bx: u32, by: u32) -> [u8; 4] {
-    let mut z = seed
-        ^ (u64::from(bx).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        ^ (u64::from(by).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    // Neutral monochrome-slate opaque noise with slight tonal variation: unmistakably
-    // redacted, visually clean, and completely uncorrelated with underlying pixels.
-    let base = 36u8.wrapping_add(((z & 0xFF) as u16 * 176 / 255) as u8);
-    let tint_r = ((z >> 8) & 0x07) as u8;
-    let tint_b = ((z >> 11) & 0x07) as u8;
-    [
-        base.saturating_add(tint_r).min(228),
-        base,
-        base.saturating_add(tint_b).min(228),
-        255,
-    ]
-}
-
 fn rect_within_extent(rect: RectPx, extent: crate::PixelExtent) -> bool {
     let right = i64::from(rect.x).saturating_add(i64::from(rect.width));
     let bottom = i64::from(rect.y).saturating_add(i64::from(rect.height));
@@ -766,7 +831,6 @@ fn rect_within_extent(rect: RectPx, extent: crate::PixelExtent) -> bool {
 }
 
 fn apply_masks(output: &mut [u8], extent: crate::PixelExtent, masks: &[Occlusion]) {
-    const NOISE_CELL: u32 = 4;
     let stride = extent.width as usize;
     for mask in masks {
         let rect = mask.rect;
@@ -783,19 +847,18 @@ fn apply_masks(output: &mut [u8], extent: crate::PixelExtent, masks: &[Occlusion
                     }
                 }
             }
-            OcclusionFill::RandomNoise { seed } => {
+            OcclusionFill::Mosaic(size) => {
                 for ly in 0..rect.height {
                     let y = rect.y as usize + ly as usize;
-                    let by = ly / NOISE_CELL;
+                    let by = ly / size.pixels();
                     let start = (y * stride + rect.x as usize) * 4;
-                    for (lx, pixel) in output[start..start + rect.width as usize * 4]
+                    for (bx, pixels) in output[start..start + rect.width as usize * 4]
                         .as_chunks_mut::<4>()
                         .0
-                        .iter_mut()
+                        .chunks_mut(size.pixels() as usize)
                         .enumerate()
                     {
-                        let bx = (lx as u32) / NOISE_CELL;
-                        pixel.copy_from_slice(&noise_block_rgba(seed, bx, by));
+                        pixels.fill(fb_core::MosaicSize::tile(bx as u32, by));
                     }
                 }
             }

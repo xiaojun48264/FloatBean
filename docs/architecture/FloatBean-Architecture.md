@@ -336,7 +336,7 @@ DXGI 帧按显示方向校正旋转，WGC 帧已是桌面方向。按行跨度�
 
 ### 擦除与缓冲区清理
 
-[图像服务](../../crates/fb-image/src/editor.rs)不从擦除框内部取样。`BackgroundFill` 只在框外 2 px 边界环采样，排除越界和已有遮挡，分别取 RGB 中位数。`RandomNoise` 使用独立于截图内容的种子生成噪声。两种模式都将 `alpha` 设为 255。绘制译文和标注后，[合成器](../../crates/fb-image/src/compose.rs)再调用 `seal_masks`，确保遮挡位于最上层。
+[图像服务](../../crates/fb-image/src/editor.rs)不从擦除框内部取样。`BackgroundFill` 只在框外 2 px 边界环采样，排除越界和已有遮挡，分别取 RGB 中位数。`Mosaic` 按方格坐标使用独立于截图的固定色板。两种模式都将 `alpha` 设为 255。[合成器](../../crates/fb-image/src/compose.rs)先绘制原位译文，再调用 `seal_masks` 覆盖擦除区，最后绘制手动标注。编辑器按相同顺序绘制拖动中的预览和已提交的标注。
 
 同一会话、同一框选状态下，尺寸和内容均相同的预览才能复用同一份 `Arc`。全屏框选转编辑时即使像素完全相同，也要分开管理，避免清理旧帧时误清编辑预览。清理时先释放旧镜像的引用，用 `Pixels::set_shared` 解绑渲染树中的图像，再对可独占的缓冲区执行[易失写入和编译器屏障](../../crates/fb-core/src/lib.rs)。`Arc::get_mut` 失败时无法原地覆写。引用释放本身不能证明清零成功。
 
@@ -350,7 +350,7 @@ DXGI 帧按显示方向校正旋转，WGC 帧已是桌面方向。按行跨度�
 
 [PNG 编码器](../../crates/fb-image/src/submit.rs)从展平像素生成新文件，所有像素完全不透明，只写 `IHDR`、`IDAT` 和 `IEND`，末块后不留旧数据。
 
-成功输出前允许撤销遮挡。带擦除的结果成功输出后，[取景会话](../../crates/floatbean/src/capture.rs)调用 `commit_redactions_destructively`，将填充写入底图并重置撤销历史。保存后清除旧语言缓存和冻结背景，重建预览。复制或贴图成功后关闭编辑器。输出失败时保留编辑状态以便重试。
+成功输出前允许撤销遮挡。带擦除的结果成功输出后，[取景会话](../../crates/floatbean/src/capture.rs)调用 `commit_redactions_destructively`，将填充写入底图并重置撤销历史。保存、复制图片或贴图成功后结束取景并清除预览。离线原文复制经 `Tx::copy_then` 确认且会话与版本仍匹配时结束取景。失败时保留编辑状态以便重试。
 
 > 输出只用设备通用编号，排除机器名、路径和网卡地址等附加信息。遮挡变化作废旧识别、译文、授权和预览。外部副本无法撤回。
 

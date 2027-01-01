@@ -279,7 +279,7 @@ fn editor_view_exposes_tools_history_submission_and_status() {
         "editor-surface",
         "editor-canvas",
         "editor-toolbar",
-        "editor-tool-select",
+        "editor-tool-ellipse",
         "editor-tool-arrow",
         "editor-tool-text",
         "editor-tool-brush",

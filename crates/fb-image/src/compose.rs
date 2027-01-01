@@ -17,6 +17,14 @@ pub fn install_sized_glyph_rasterizer(render: SizedGlyphRasterizer) {
     let _ = SIZED_GLYPHS.set(render);
 }
 
+/// Lay out an annotation in its physical text box, including font fallback and wrapping.
+pub type AnnotationRasterizer =
+    fn(&str, u32, u32, fb_core::AnnotationStyle, u32) -> Option<(u32, u32, Vec<u8>)>;
+static ANNOTATION_GLYPHS: std::sync::OnceLock<AnnotationRasterizer> = std::sync::OnceLock::new();
+pub fn install_annotation_rasterizer(render: AnnotationRasterizer) {
+    let _ = ANNOTATION_GLYPHS.set(render);
+}
+
 const MAX_TEXT_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -469,6 +477,9 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
     if !request.overlay_blocks.is_empty() {
         draw_overlay_blocks(&mut base, base_row, base_extent, &request.overlay_blocks);
     }
+    // Seal derived content before drawing manual marks. Even antialiased strokes
+    // blend only with the opaque replacement, never the original pixels.
+    request.base.seal_masks(&mut base);
     let rendered_annotations = draw_annotations(
         &mut base,
         base_row,
@@ -476,7 +487,6 @@ pub fn compose(request: CompositeRequest) -> Result<Composite, ComposeError> {
         request.base.annotations(),
         request.annotation_scale_percent,
     );
-    request.base.seal_masks(&mut base);
     let inset = (output_width - base_extent.width) as usize / 2 * 4;
     if output_width != base_extent.width {
         for pixel in out.as_chunks_mut::<4>().0 {

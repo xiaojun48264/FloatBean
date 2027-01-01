@@ -11,7 +11,7 @@ use super::preview::{
 use super::*;
 
 #[derive(Clone, Copy)]
-enum PillStyle {
+pub(super) enum PillStyle {
     Primary,
     Elevated,
     Ghost,
@@ -19,7 +19,7 @@ enum PillStyle {
     Danger,
 }
 
-fn bar_button(
+pub(super) fn bar_button(
     key: &'static str,
     title: &str,
     a11y_label: &str,
@@ -76,6 +76,8 @@ fn bar_button(
         .key(key)
         .role("button")
         .label(a11y_label.to_owned())
+        .help(a11y_label)
+        .focusable(true)
         .size(width, height)
         .radius(8.0)
         .center()
@@ -106,6 +108,14 @@ fn tool_icon_button(
     };
     el().key(key)
         .role("button")
+        .help(match tool {
+            EditorTool::Rectangle => "矩形 · 按住 Shift 绘制正方形",
+            EditorTool::Ellipse => "椭圆 · 按住 Shift 绘制正圆",
+            EditorTool::Arrow => "箭头 · 按住 Shift 按 45° 对齐",
+            EditorTool::Text => "文字 · 双击已有文字重新编辑",
+            _ => title,
+        })
+        .focusable(true)
         .label(if active {
             format!("{title}，已选中")
         } else {
@@ -128,12 +138,18 @@ fn tool_icon_button(
         .hit()
         .child(theme::stroke_icon(icon, ink, 15.5))
         .on_press(move |state: &mut EditorOverlayState, _tx: &mut Tx| {
-            // Toggle back to Select if clicking an already-active drawing tool during selection.
-            let next = if selecting && state.tool() == tool {
+            if state.canvas_locked() || state.gesture_active() {
+                return;
+            }
+            if state.draft_rect.is_some() {
+                state.finish_text(true);
+            }
+            let next = if state.tool() == tool && state.selected_mark.is_none() {
                 EditorTool::Select
             } else {
                 tool
             };
+            state.selected_mark = None;
             state.set_tool(next);
             if !selecting {
                 state.queue(EditorCommand::SetTool(next));
@@ -151,6 +167,8 @@ fn icon_action(
     el().key(key)
         .role("button")
         .label(title)
+        .help(title)
+        .focusable(true)
         .size(30., 30.)
         .radius(8.)
         .center()
@@ -251,26 +269,18 @@ fn build_floating_toolbar(
         .child(el().w(6.));
     let mut width = 12.0_f32;
 
-    // Keep Select, Undo, and Redo mounted across selecting -> editing so the floating toolbar
-    // never changes width or jumps horizontally when the first annotation commits.
-    bar = bar
-        .child(tool_icon_button(
-            state.tool(),
-            selecting_crop.is_some(),
-            "editor-tool-select",
-            "选择",
-            theme::ICON_SELECT,
-            EditorTool::Select,
-        ))
-        .child(el().w(2.));
-    width += 32.0;
-
     for (key, title, icon, tool) in [
         (
             "editor-tool-rectangle",
             "矩形",
             theme::ICON_RECT,
             EditorTool::Rectangle,
+        ),
+        (
+            "editor-tool-ellipse",
+            "椭圆",
+            theme::ICON_ELLIPSE,
+            EditorTool::Ellipse,
         ),
         (
             "editor-tool-arrow",
@@ -310,18 +320,19 @@ fn build_floating_toolbar(
         width += 32.0;
     }
 
-    let history_tint = if selecting_crop.is_some() {
-        theme::hud_ink_secondary().alpha(0.38)
-    } else {
-        theme::hud_ink_secondary()
-    };
+    let history_tint =
+        if selecting_crop.is_some() || state.draft_rect.is_some() || state.gesture_active() {
+            theme::hud_ink_secondary().alpha(0.38)
+        } else {
+            theme::hud_ink_secondary()
+        };
     bar = bar
         .child(el().w(3.))
         .child(el().size(1., 16.).fill(Color::WHITE.alpha(0.16)))
         .child(el().w(3.))
         .child(icon_action(
             "editor-undo",
-            "撤销",
+            "撤销（Ctrl+Z）",
             theme::ICON_UNDO,
             history_tint,
             EditorCommand::Undo,
@@ -329,22 +340,21 @@ fn build_floating_toolbar(
         .child(el().w(2.))
         .child(icon_action(
             "editor-redo",
-            "重做",
+            "重做（Ctrl+Y）",
             theme::ICON_REDO,
             history_tint,
             EditorCommand::Redo,
         ));
     width += 69.0;
     if selecting_crop.is_none()
-        && let Some(id) = state
-            .selected_mark
-            .filter(|_| state.tool() == EditorTool::Select)
+        && state.draft_rect.is_none()
+        && let Some(id) = state.selected_mark
     {
         bar = bar.child(el().w(4.)).child(
             bar_button(
                 "delete-mark",
                 "删",
-                "删除标注",
+                "删除标注（Delete）",
                 32.,
                 30.,
                 None,
@@ -438,8 +448,6 @@ fn build_floating_toolbar(
     width += 9.0;
 
     // Output cluster (Pin Sticker, Save PNG, Cancel, Copy)
-    let crop_sticker = selecting_crop;
-    let crop_copy_btn = selecting_crop;
     let submit = row()
         .key("editor-submit")
         .center_y()
@@ -455,21 +463,14 @@ fn build_floating_toolbar(
                 PillStyle::Elevated,
             )
             .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
-                if let Some(rect) = crop_sticker {
-                    s.queue(EditorCommand::CommitSelection {
-                        rect,
-                        next: PostSelectAction::CreateSticker,
-                    });
-                } else {
-                    perform(s, EditorCommand::CreateSticker, tx);
-                }
+                perform(s, EditorCommand::CreateSticker, tx);
             }),
         )
         .child(
             bar_button(
                 "editor-submit-png",
                 "保存",
-                "保存为 PNG",
+                "保存为 PNG（Ctrl+S）",
                 54.,
                 30.,
                 Some(theme::ICON_SAVE),
@@ -497,14 +498,7 @@ fn build_floating_toolbar(
                 PillStyle::Primary,
             )
             .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
-                if let Some(rect) = crop_copy_btn {
-                    s.queue(EditorCommand::CommitSelection {
-                        rect,
-                        next: PostSelectAction::CopyPng,
-                    });
-                } else {
-                    perform(s, EditorCommand::CopyPng, tx);
-                }
+                perform(s, EditorCommand::CopyPng, tx);
             }),
         );
     bar = bar.child(submit).child(el().w(6.));
@@ -525,6 +519,10 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
         .center_y()
         .child(el().w(8.0));
     let mut width = 16.0_f32;
+    if is_text_context {
+        bar = bar.child(font::trigger(style)).child(el().w(6.));
+        width += 122.;
+    }
 
     for (idx, thickness) in fb_core::AnnotationThickness::ALL.into_iter().enumerate() {
         let active = style.thickness == thickness;
@@ -554,15 +552,17 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
                 .radius(dot_size * 0.5)
                 .fill(if active { Color::BLACK } else { Color::WHITE })
         };
+        let description = format!(
+            "{}{label_text}",
+            if is_text_context { "字号" } else { "粗细" }
+        );
         bar = bar
             .child(
                 el().key(format!("editor-thickness-{idx}"))
                     .role("button")
-                    .label(format!(
-                        "{}{}",
-                        if is_text_context { "字号" } else { "粗细" },
-                        label_text
-                    ))
+                    .label(description.clone())
+                    .help(description)
+                    .focusable(true)
                     .size(26.0, 26.0)
                     .radius(7.0)
                     .center()
@@ -603,6 +603,8 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
             .child(
                 el().key(format!("editor-color-{idx}"))
                     .role("button")
+                    .help(color.label())
+                    .focusable(true)
                     .label(if active {
                         format!("{}，已选中", color.label())
                     } else {
@@ -661,14 +663,14 @@ fn build_redaction_subbar(state: &EditorSnapshot) -> (El, f32) {
         .child(el().w(8.0));
     let mut width = 16.0_f32;
     for (idx, candidate) in fb_core::RedactionMode::ALL.into_iter().enumerate() {
-        let active = mode == candidate;
+        let active = std::mem::discriminant(&mode) == std::mem::discriminant(&candidate);
         bar = bar
             .child(
                 bar_button(
                     if idx == 0 {
                         "editor-redaction-bg"
                     } else {
-                        "editor-redaction-noise"
+                        "editor-redaction-mosaic"
                     },
                     candidate.label(),
                     candidate.label(),
@@ -689,11 +691,41 @@ fn build_redaction_subbar(state: &EditorSnapshot) -> (El, f32) {
             .child(el().w(4.0));
         width += 78.0;
     }
+    if let RedactionMode::Mosaic(current) = mode {
+        use fb_core::MosaicSize::*;
+        for (size, key, label) in [
+            (Small, "mosaic-small", "小"),
+            (Medium, "mosaic-medium", "中"),
+            (Large, "mosaic-large", "大"),
+        ] {
+            let help = format!("马赛克颗粒：{label}（{} px）", size.pixels());
+            bar = bar.child(
+                bar_button(
+                    key,
+                    label,
+                    &help,
+                    28.,
+                    26.,
+                    None,
+                    if current == size {
+                        PillStyle::ActiveAccent
+                    } else {
+                        PillStyle::Ghost
+                    },
+                )
+                .on_press(move |s: &mut EditorSnapshot, tx: &mut Tx| {
+                    tx.instant();
+                    s.apply_redaction_mode(RedactionMode::Mosaic(size));
+                }),
+            );
+            width += 28.;
+        }
+    }
     bar = bar
         .child(el().size(1.0, 14.0).fill(Color::WHITE.alpha(0.16)))
         .child(el().w(8.0))
         .child(theme::label(
-            "不可逆像素覆写 · 导出即销毁原像素",
+            "擦除底图，手动标注仍会显示",
             11.0,
             500.,
             theme::hud_ink_secondary(),
@@ -1004,7 +1036,7 @@ fn build_replace_dialog(
                             text(body)
                                 .font(TextStyle::new(12.5, 450.))
                                 .color(theme::hud_ink_secondary())
-                                .wrap()
+                                .wrap_anywhere()
                                 .w_full(),
                         ),
                 ),
@@ -1042,6 +1074,7 @@ fn build_replace_dialog(
                     )
                     .on_press(move |s: &mut EditorOverlayState, _: &mut Tx| {
                         s.replace_prompt = None;
+                        s.save_dialog = None;
                         s.queue_save_confirmed(path_for_confirm.clone(), commit_crop, true);
                     }),
                 ),
@@ -1057,6 +1090,18 @@ fn build_replace_dialog(
 
 /// PixPin-style fullscreen 1:1 frozen-desktop selection and in-place translation overlay view.
 pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlayState>) -> El {
+    cx.help_look(
+        rune::HelpLook::system(true)
+            .fill(theme::hud_surface())
+            .radius(7.)
+            .padding(9., 5.)
+            .side(rune::Side::Top)
+            .margin(6.)
+            .delay(0.4)
+            .skip_delay(0.3)
+            .on_focus(true)
+            .fade(0.1, 0., 1.),
+    );
     if !state.screenshot_available() && state.extent() == (0, 0) {
         return el().key("editor-surface").w_full().h_full();
     }
@@ -1212,7 +1257,9 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         let (toolbar, bar_w) =
             build_floating_toolbar(state, selecting_crop, has_overlay_or_translation);
         let (bx, by) = anchor_floating_bar(sel, bar_w, 40.0, (vw, vh));
-        placed_above = by < sel[1];
+        // A fullscreen crop puts the toolbar inside its bottom edge. Leave
+        // room for the style row above instead of covering the controls.
+        placed_above = by < sel[1] || (by + 88. > vh && by >= 48.);
         stack_y = if placed_above { by - 6.0 } else { by + 46.0 };
         root = root.child(toolbar.absolute(bx, by));
     }
@@ -1232,18 +1279,21 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
     };
 
     if show_main_toolbar {
-        let selected_mark = if !state.selecting && state.tool() == EditorTool::Select {
+        let selected_mark = if !state.selecting {
             state
                 .preview_annotations()
                 .iter()
-                .copied()
                 .find(|m| Some(m.id()) == state.selected_mark)
         } else {
             None
         };
         let show_style_bar = matches!(
             state.tool(),
-            EditorTool::Rectangle | EditorTool::Arrow | EditorTool::Brush | EditorTool::Text
+            EditorTool::Rectangle
+                | EditorTool::Ellipse
+                | EditorTool::Arrow
+                | EditorTool::Brush
+                | EditorTool::Text
         ) || selected_mark.is_some();
         if show_style_bar {
             let is_text_context = state.tool() == EditorTool::Text
@@ -1308,6 +1358,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
                 el().key(format!("sticker-close-{id}"))
                     .role("button")
                     .label(format!("关闭贴图 #{id}"))
+                    .help(format!("关闭贴图 #{id}"))
                     .size(54., 28.)
                     .radius(14.)
                     .center()
@@ -1439,6 +1490,49 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         root = root.child(build_discard_dialog(prompt, (vw, vh)));
     } else if let Some((path, crop)) = &state.replace_prompt {
         root = root.child(build_replace_dialog(path, *crop, (vw, vh)));
+    } else if let Some(dialog) = &state.save_dialog {
+        root = root.child(save::view(dialog, (vw, vh)));
+    } else if state.output_pending {
+        root = root.child(
+            el().key("editor-output-pending")
+                .absolute(0., 0.)
+                .size(vw, vh)
+                .hit()
+                .center()
+                .modal_trap()
+                .child(
+                    el().padding(12.)
+                        .radius(10.)
+                        .fill(theme::hud_surface())
+                        .child(theme::label("正在输出…", 13., 500., Color::WHITE)),
+                ),
+        );
+    } else if state.pending_draft.is_some() {
+        root = root.child(
+            el().key("editor-applying-text")
+                .absolute(0., 0.)
+                .size(vw, vh)
+                .hit()
+                .center()
+                .modal(false, |s: &mut EditorSnapshot| s.cancel_pending_output())
+                .child(
+                    el().padding(12.)
+                        .radius(10.)
+                        .fill(theme::hud_surface())
+                        .child(theme::label("正在应用文字…", 13., 500., Color::WHITE)),
+                ),
+        );
+    } else if state.canvas_locked() {
+        // Include independent text handles, style controls and the OCR drawer.
+        root = root.child(
+            el().key("editor-awaiting-snapshot")
+                .absolute(0., 0.)
+                .size(vw, vh)
+                .hit()
+                .instant_changes(),
+        );
+    } else if let Some(query) = &state.font_query {
+        root = font::menu(root, query, state.annotation_style());
     }
 
     root

@@ -56,8 +56,78 @@ fn recognize_result(
     engine.RecognizeAsync(&bitmap)?.join()
 }
 fn recognize(engine: &OcrEngine, w: u32, h: u32, rgba: &[u8]) -> windows::core::Result<String> {
-    Ok(recognize_result(engine, w, h, rgba)?.Text()?.to_string())
+    Ok(recognize_lines(engine, w, h, rgba)?
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
+
+struct Word {
+    text: String,
+    left: f32,
+    right: f32,
+    height: f32,
+}
+
+fn cjk(ch: char) -> bool {
+    matches!(ch, '\u{3000}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{ff01}'..='\u{ff60}' | '\u{20000}'..='\u{323af}')
+}
+
+// Windows may insert a space between every recognized word, even when its
+// Chinese recognizer reports individual glyphs. Only remove separators that
+// align with the word boxes; keep the original for ambiguous or RTL layouts.
+fn joined_line(raw: &str, words: &[Word]) -> String {
+    let mut rest = raw;
+    let mut out = String::with_capacity(raw.len());
+    for (i, word) in words.iter().enumerate() {
+        let tail = rest.trim_start_matches(' ');
+        let Some(next) = tail.strip_prefix(&word.text) else {
+            return raw.to_owned();
+        };
+        let separator = &rest[..rest.len() - tail.len()];
+        if i > 0
+            && separator.is_empty()
+            && word.left - words[i - 1].right > 0.65 * words[i - 1].height.max(word.height)
+        {
+            // A clear column gap may have no separator in Windows' text.
+            out.push(' ');
+        } else if i == 0 || separator != " " || !touching(&words[i - 1], word) {
+            out.push_str(separator);
+        }
+        out.push_str(&word.text);
+        rest = next;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn touching(left: &Word, right: &Word) -> bool {
+    let (Some(a), Some(b)) = (left.text.chars().next_back(), right.text.chars().next()) else {
+        return false;
+    };
+    let gap = right.left - left.right;
+    let em = left.height.max(right.height);
+    if right.left < left.left || gap < -0.25 * em || em <= 0. {
+        return false;
+    }
+    let ratio = match (cjk(a), cjk(b)) {
+        (true, true) => 0.3,
+        (true, false) | (false, true) => 0.2,
+        // Preserve normal Latin word boundaries, even in a condensed font.
+        _ if left.text.len() == 1
+            && right.text.len() == 1
+            && a.is_ascii_alphanumeric()
+            && b.is_ascii_alphanumeric() =>
+        {
+            0.16
+        }
+        _ => return false,
+    };
+    gap <= em * ratio
+}
+
 fn recognize_lines(
     engine: &OcrEngine,
     w: u32,
@@ -76,7 +146,7 @@ fn recognize_lines(
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut has_word = false;
+        let mut words = Vec::new();
         for word in line.Words()? {
             let rect = word.BoundingRect()?;
             if !rect.X.is_finite()
@@ -90,9 +160,14 @@ fn recognize_lines(
             min_y = min_y.min(rect.Y);
             max_x = max_x.max(rect.X + rect.Width);
             max_y = max_y.max(rect.Y + rect.Height);
-            has_word = true;
+            words.push(Word {
+                text: word.Text()?.to_string(),
+                left: rect.X,
+                right: rect.X + rect.Width,
+                height: rect.Height,
+            });
         }
-        if !has_word {
+        if words.is_empty() {
             continue;
         }
         let x0 = (min_x.floor() as i64).clamp(0, w as i64) as i32;
@@ -107,7 +182,7 @@ fn recognize_lines(
             y: y0,
             width: (x1 - x0) as u32,
             height: (y1 - y0) as u32,
-            text,
+            text: joined_line(&text, &words),
         });
     }
     Ok(out)
@@ -229,6 +304,59 @@ pub unsafe extern "C" fn floatbean_ocr_layout_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_tight_characters_without_flattening_word_or_column_gaps() {
+        let line = |raw: &str, gaps: &[f32]| {
+            let mut x = 0.;
+            let words = raw
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, text)| {
+                    let left = x;
+                    let right = x + 18.;
+                    x = right + gaps.get(i).copied().unwrap_or(2.);
+                    Word {
+                        text: text.into(),
+                        left,
+                        right,
+                        height: 20.,
+                    }
+                })
+                .collect::<Vec<_>>();
+            joined_line(raw, &words)
+        };
+        assert_eq!(line("浮 豆 截 图 ， 测 试", &[]), "浮豆截图，测试");
+        assert_eq!(
+            line("C P U 使 用 率 50%", &[2., 2., 9., 2., 2., 9.]),
+            "CPU 使用率 50%"
+        );
+        assert_eq!(
+            line("H e l l o W o r l d", &[2., 2., 2., 2., 9.]),
+            "Hello World"
+        );
+        assert_eq!(line("列 一 列 二", &[2., 30.]), "列一 列二");
+        assert_eq!(
+            line("Windows 11 Hello World", &[]),
+            "Windows 11 Hello World"
+        );
+        assert_eq!(line("浮  豆", &[]), "浮  豆");
+        let words = [
+            Word {
+                text: "日期".into(),
+                left: 0.,
+                right: 40.,
+                height: 20.,
+            },
+            Word {
+                text: "时间".into(),
+                left: 80.,
+                right: 120.,
+                height: 20.,
+            },
+        ];
+        assert_eq!(joined_line("日期时间", &words), "日期 时间");
+    }
 
     struct WinRtGuard;
     impl Drop for WinRtGuard {

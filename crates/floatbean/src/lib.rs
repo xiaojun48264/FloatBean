@@ -54,6 +54,7 @@ pub(crate) enum RuntimeCommand {
     StickerExport(fb_ui::StickerExport),
     Shell(ShellAction, u64, Option<fb_win::SelectionFocus>),
     Editor {
+        request: u64,
         command: EditorCommand,
         capture: CaptureId,
         revision: Revision,
@@ -693,6 +694,7 @@ pub fn startup() -> Runtime {
     {
         fb_image::install_glyph_rasterizer(fb_win::glyphs::rasterize);
         fb_image::install_sized_glyph_rasterizer(fb_win::glyphs::rasterize_sized);
+        fb_image::install_annotation_rasterizer(fb_ui::rasterize_annotation);
     }
     let capture = {
         #[cfg(all(windows, not(test)))]

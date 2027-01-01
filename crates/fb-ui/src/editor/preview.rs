@@ -4,6 +4,8 @@
 use super::language_card::has_language_drawer;
 use super::*;
 use rune::{LineCap, LineJoin, Path, Shape, StrokeStyle, canvas};
+mod marks;
+pub(super) use marks::MarkDrag;
 
 pub(super) fn shift_rect(r: RectPx, dx: i32, dy: i32, size: (u32, u32)) -> RectPx {
     RectPx::new(
@@ -47,6 +49,42 @@ pub(super) const GRIPS: [(i32, i32); 8] = [
     (-1, 1),
     (-1, 0),
 ];
+
+// Keep the hit radius in logical points. In very small selections several
+// handles can overlap; choose the nearest one for both hover and press.
+fn grip_at(r: RectPx, (x, y): (f32, f32), sx: f32, sy: f32) -> Option<(i32, i32)> {
+    GRIPS
+        .into_iter()
+        .filter_map(|(a, b)| {
+            let dx = x - (r.x as f32 + r.width as f32 * (a + 1) as f32 / 2.) * sx;
+            let dy = y - (r.y as f32 + r.height as f32 * (b + 1) as f32 / 2.) * sy;
+            (dx.abs() <= 8. && dy.abs() <= 8.).then_some((dx * dx + dy * dy, (a, b)))
+        })
+        .min_by(|p, q| p.0.total_cmp(&q.0))
+        .map(|(_, grip)| grip)
+}
+
+fn crop_cursor(state: &EditorSnapshot, scale: f32) -> Cursor {
+    let grip = state.grab.map(|(_, a, b)| (a, b)).or_else(|| {
+        if state.dragging_selection || state.drawing_annotation || state.draft_rect.is_some() {
+            return None;
+        }
+        let r = state.crop?;
+        grip_at(r, state.pointer_local?, scale, scale).or_else(|| {
+            let (x, y) = state.pointer_px?;
+            (state.tool() == EditorTool::Select && contains(r, x, y)).then_some((0, 0))
+        })
+    });
+    match grip {
+        Some((0, 0)) => Cursor::Move,
+        Some((0, _)) => Cursor::ResizeNs,
+        Some((_, 0)) => Cursor::ResizeEw,
+        Some((a, b)) if a == b => Cursor::ResizeNwse,
+        Some(_) => Cursor::ResizeNesw,
+        None if state.crop.is_some() && state.tool() == EditorTool::Text => Cursor::Text,
+        None => Cursor::Crosshair,
+    }
+}
 
 /// Computed geometry of the preview canvas and active selection inside the overlay viewport.
 #[derive(Debug, Clone, Copy)]
@@ -305,7 +343,7 @@ const TEXT_CORNERS: [(i32, i32, Cursor); 4] = [
     (-1, 1, Cursor::ResizeNesw),
 ];
 
-fn resize_rect_corner(
+fn resize_rect(
     origin: RectPx,
     dir: (i32, i32),
     delta: (i32, i32),
@@ -323,14 +361,18 @@ fn resize_rect_corner(
     let eff_min_h = min_h.min(bounds.height).max(1) as i32;
     let orig_right = origin.x.saturating_add(origin.width as i32);
     let orig_bottom = origin.y.saturating_add(origin.height as i32);
-    let (left, right) = if dir_x < 0 {
+    let (left, right) = if dir_x == 0 {
+        (origin.x, orig_right)
+    } else if dir_x < 0 {
         let max_left = orig_right.saturating_sub(eff_min_w).max(b_left);
         ((origin.x + dx).clamp(b_left, max_left), orig_right)
     } else {
         let min_right = origin.x.saturating_add(eff_min_w).min(b_right);
         (origin.x, (orig_right + dx).clamp(min_right, b_right))
     };
-    let (top, bottom) = if dir_y < 0 {
+    let (top, bottom) = if dir_y == 0 {
+        (origin.y, orig_bottom)
+    } else if dir_y < 0 {
         let max_top = orig_bottom.saturating_sub(eff_min_h).max(b_top);
         ((origin.y + dy).clamp(b_top, max_top), orig_bottom)
     } else {
@@ -460,28 +502,85 @@ fn tapered_arrow_polygon(
     ])
 }
 
+// Rune places rectangle borders inside their box. The ellipse is stroked
+// about its path. Keep both guide paths half a rendered stroke from the edge.
+fn outline_width(rect: RectPx, style: AnnotationStyle, dpi: u32, scale: f32, ellipse: bool) -> f32 {
+    (style.thickness.metrics(dpi).rect_border_px * scale)
+        .max(if ellipse { 1. } else { 1.5 })
+        .min(rect.width.min(rect.height) as f32 * scale)
+}
+
+fn ellipse_path(w: f32, h: f32, stroke: f32) -> Vec<[f32; 2]> {
+    (0..128)
+        .map(|i| {
+            let theta = i as f32 * std::f32::consts::TAU / 128.;
+            [
+                w * 0.5 + (w - stroke) * 0.5 * theta.cos(),
+                h * 0.5 + (h - stroke) * 0.5 * theta.sin(),
+            ]
+        })
+        .collect()
+}
+
+/// Stroke caps and arrowheads extend past their control points. Clip only
+/// the ink to the source crop, leaving the grips independently hittable.
 fn render_live_annotation(
     mark: &LiveAnnotation,
     inset_x: f32,
-    scale: f32,
-    display_scale_percent: u32,
-    grid_w: f32,
-    grid_h: f32,
+    layout: CanvasLayout,
+    state: &EditorSnapshot,
     key: String,
 ) -> El {
+    let scale = layout.scale;
+    let display_scale_percent = state.display_scale_percent;
+    let (grid_w, grid_h) = (layout.grid_w, layout.grid_h);
+    let stroke_canvas = |shape: Shape, key: String| {
+        let bounds = state
+            .crop
+            .filter(|_| state.selecting)
+            .unwrap_or(RectPx::new(0, 0, state.extent_width, state.extent_height));
+        let x = inset_x + bounds.x as f32 * scale;
+        let y = bounds.y as f32 * scale;
+        el().key(key)
+            .absolute(x, y)
+            .size(bounds.width as f32 * scale, bounds.height as f32 * scale)
+            .clip_rounded(0.)
+            .child(
+                canvas(shape.view_box(grid_w.max(1.), grid_h.max(1.)))
+                    .absolute(-x, -y)
+                    .size(grid_w, grid_h),
+            )
+    };
     let dpi = (display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let color_of = |c: fb_core::AnnotationColor| Color::srgba_u8(c.red, c.green, c.blue, 255);
     match mark {
+        LiveAnnotation::Ellipse { rect, style } => {
+            let w = rect.width as f32 * scale;
+            let h = rect.height as f32 * scale;
+            let stroke = outline_width(*rect, *style, display_scale_percent, scale, true);
+            let points = ellipse_path(w, h, stroke);
+            let shape = Shape::new().stroke_with(
+                points,
+                true,
+                stroke,
+                LineCap::Round,
+                color_of(style.color),
+            );
+            canvas(shape.view_box(w, h))
+                .key(key)
+                .absolute(inset_x + rect.x as f32 * scale, rect.y as f32 * scale)
+                .size(w, h)
+        }
         LiveAnnotation::Rectangle { rect: r, style } => {
-            let m = style.thickness.metrics(display_scale_percent);
+            let stroke = outline_width(*r, *style, display_scale_percent, scale, false);
             let x = inset_x + r.x as f32 * scale;
             let y = r.y as f32 * scale;
-            let w = (r.width as f32 * scale).max(2.0);
-            let h = (r.height as f32 * scale).max(2.0);
+            let w = r.width as f32 * scale;
+            let h = r.height as f32 * scale;
             el().key(key)
                 .absolute(x, y)
                 .size(w, h)
-                .border((m.rect_border_px * scale).max(1.5), color_of(style.color))
+                .border(stroke, color_of(style.color))
         }
         LiveAnnotation::Occlusion {
             rect: r,
@@ -501,29 +600,27 @@ fn render_live_annotation(
                         .fill(Color::srgba_u8(cr, cg, cb, 255))
                         .border(1.0, Color::WHITE.alpha(0.28))
                 }
-                fb_core::RedactionMode::RandomNoise => {
-                    // Render an opaque deterministic noise preview pattern while dragging.
-                    let cols = ((w / 6.0).ceil() as usize).clamp(1, 32);
-                    let rows = ((h / 6.0).ceil() as usize).clamp(1, 32);
-                    let mut buf = vec![0u8; cols * rows * 4];
+                fb_core::RedactionMode::Mosaic(size) => {
+                    let cols = r.width.div_ceil(size.pixels()).max(1);
+                    let rows = r.height.div_ceil(size.pixels()).max(1);
+                    let mut buf = Vec::with_capacity((cols * rows * 4) as usize);
                     for ry in 0..rows {
                         for rx in 0..cols {
-                            let mut z = (rx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ (ry as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                                ^ 0xA076_1D64_78BD_642F;
-                            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                            z ^= z >> 27;
-                            let shade = 40u8.wrapping_add(((z & 0xFF) as u16 * 170 / 255) as u8);
-                            let idx = (ry * cols + rx) * 4;
-                            buf[idx..idx + 4].copy_from_slice(&[shade, shade, shade, 255]);
+                            buf.extend_from_slice(&fb_core::MosaicSize::tile(rx, ry));
                         }
                     }
-                    let pixels = rune::Pixels::from_rgba(cols as u32, rows as u32, buf);
+                    let pixels = rune::Pixels::from_rgba(cols, rows, buf);
+                    let cell = size.pixels() as f32 * scale;
                     el().key(key)
                         .absolute(x, y)
                         .size(w, h)
-                        .pixels(&pixels)
-                        .border(1.0, Color::WHITE.alpha(0.24))
+                        .clip_rounded(0.)
+                        .child(
+                            el().absolute(0., 0.)
+                                .size(cols as f32 * cell, rows as f32 * cell)
+                                .pixels(&pixels)
+                                .image_filter(rune::ImageFilter::Nearest),
+                        )
                 }
             }
         }
@@ -545,10 +642,7 @@ fn render_live_annotation(
                 .map(|[px, py]| [inset_x + px * scale, py * scale])
                 .collect();
             let shape = Shape::new().fill(pts, color_of(style.color));
-            canvas(shape.view_box(grid_w.max(1.0), grid_h.max(1.0)))
-                .key(key)
-                .absolute(0.0, 0.0)
-                .size(grid_w, grid_h)
+            stroke_canvas(shape, key)
         }
         LiveAnnotation::Brush { points, style } => {
             if points.is_empty() {
@@ -573,10 +667,7 @@ fn render_live_annotation(
                 }
                 Shape::new().stroke_path(&path, stroke_vp, LineCap::Round, ink)
             };
-            canvas(shape.view_box(grid_w.max(1.0), grid_h.max(1.0)))
-                .key(key)
-                .absolute(0.0, 0.0)
-                .size(grid_w, grid_h)
+            stroke_canvas(shape, key)
         }
         LiveAnnotation::Text {
             rect,
@@ -586,18 +677,19 @@ fn render_live_annotation(
             let m = style.thickness.metrics(display_scale_percent);
             let x = inset_x + rect.x as f32 * scale;
             let y = rect.y as f32 * scale;
-            let w = (rect.width as f32 * scale).max(24.0);
-            let h = (rect.height as f32 * scale).max(20.0);
-            let font_vp = (m.font_px * scale).clamp(11.0, 72.0);
+            let w = rect.width as f32 * scale;
+            let h = rect.height as f32 * scale;
+            let font_vp = m.font_px * scale;
             el().key(key)
                 .absolute(x, y)
                 .size(w, h)
-                .padding((6.0 * dpi * scale).max(2.0))
+                .padding(font::padding(display_scale_percent) as f32 * scale)
+                .clip_rounded(0.)
                 .child(
                     text(value)
-                        .font(TextStyle::new(font_vp, 500.))
+                        .font(font::text_style(*style, font_vp))
                         .color(color_of(style.color))
-                        .wrap()
+                        .wrap_anywhere()
                         .w_full(),
                 )
         }
@@ -626,6 +718,10 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
             RectPx::new(lx, ly, lw, lh)
         };
         let next = match draft {
+            LiveAnnotation::Ellipse { rect, .. } => PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Ellipse,
+                rect: to_local_rect(rect),
+            },
             LiveAnnotation::Rectangle { rect: r, .. } => {
                 let lr = to_local_rect(r);
                 if lr.width == 0 || lr.height == 0 {
@@ -667,6 +763,10 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
     }
 
     match draft {
+        LiveAnnotation::Ellipse { rect, .. } => s.queue(EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Ellipse,
+            rect,
+        }),
         LiveAnnotation::Rectangle { rect, .. } => {
             if rect.width > 0 && rect.height > 0 {
                 s.queue(EditorCommand::ApplyAnnotation {
@@ -704,12 +804,21 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
     let inset_px = (width.saturating_sub(source.0) / 2) as i32;
     let inset_x = inset_px as f32 * scale;
     let valid_text = state.text_valid.load(Ordering::Acquire);
+    let hover = if !state.selecting
+        && !state.drawing_annotation
+        && state.draft_rect.is_none()
+        && state.tool() != EditorTool::Occlusion
+    {
+        state
+            .pointer_local
+            .and_then(|(x, y)| marks::pick(state, (x / scale - inset_px as f32, y / scale), scale))
+    } else {
+        None
+    };
     let cursor = if state.selecting {
-        if state.crop.is_some() && state.tool() == EditorTool::Text {
-            Cursor::Text
-        } else {
-            Cursor::Crosshair
-        }
+        crop_cursor(state, scale)
+    } else if let Some(hit) = state.mark_drag.or(hover) {
+        hit.cursor()
     } else if state.tool() == EditorTool::Select {
         Cursor::Default
     } else if state.tool() == EditorTool::Text {
@@ -731,13 +840,23 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
     grid = grid
         .cursor(cursor)
         .hit()
-        .on_pointer_move_local(move |s: &mut EditorOverlayState, ev, _: &mut Tx| {
-            if s.has_modal()
-                || !s.selecting
-                || !s.screenshot_available()
-                || ev.w <= 0.0
-                || ev.h <= 0.0
-            {
+        .on_hover_change(|s: &mut EditorSnapshot, inside, _| {
+            if !inside && !s.selecting {
+                s.pointer_local = None;
+            }
+        })
+        .on_pointer_move_local(move |s: &mut EditorOverlayState, ev, tx: &mut Tx| {
+            if s.has_modal() || !s.screenshot_available() || ev.w <= 0.0 || ev.h <= 0.0 {
+                return;
+            }
+            s.pointer_local = Some((ev.x, ev.y));
+            if !s.selecting {
+                if s.preview_annotations.is_empty()
+                    && !s.drawing_annotation
+                    && s.draft_rect.is_none()
+                {
+                    tx.live_only();
+                }
                 return;
             }
             let px = ((ev.x / ev.w) * width as f32)
@@ -750,7 +869,11 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             s.cursor = (px, py);
         })
         .on_secondary_press(|s: &mut EditorOverlayState, _, _: &mut Tx| {
-            if !s.screenshot_available() {
+            if !s.screenshot_available()
+                || s.output_pending
+                || s.pending_draft.is_some()
+                || (s.selecting && !s.pending_live_marks.is_empty())
+            {
                 return;
             }
             if s.discard_prompt.is_some() {
@@ -782,37 +905,33 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             }
         })
         .on_double_press(|s: &mut EditorOverlayState, tx: &mut Tx| {
-            if !s.screenshot_available() || s.has_modal() || s.draft_rect.is_some() {
+            if !s.screenshot_available() || s.canvas_locked() || s.draft_rect.is_some() {
                 return;
             }
             if s.selecting {
-                if s.tool() == EditorTool::Select
-                    && let Some(rect) = s.crop
-                {
-                    s.queue(EditorCommand::CommitSelection {
-                        rect,
-                        next: PostSelectAction::CopyPng,
-                    });
+                if s.tool() == EditorTool::Select && s.crop.is_some() {
+                    s.request_output(Output::Copy, tx);
                 }
+            } else if s.selected_mark.is_some() {
+                marks::edit_selected_text(s, tx);
             } else if s.tool() == EditorTool::Select {
                 perform(s, EditorCommand::CopyPng, tx);
             }
         })
         .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
-            if !s.screenshot_available() || s.has_modal() {
-                return;
-            }
             if s.dismissed_draft_on_down {
                 if drag.cancelled() || matches!(drag.phase, rune::Phase::Up) {
                     s.dismissed_draft_on_down = false;
                 }
                 return;
             }
+            if !s.screenshot_available() || s.canvas_locked() {
+                return;
+            }
             if s.draft_rect.is_some() {
                 if matches!(drag.phase, rune::Phase::Down) {
                     tx.instant();
-                    let has_text = !s.draft.text.trim().is_empty();
-                    s.finish_text(has_text);
+                    s.finish_text(true);
                     s.dismissed_draft_on_down = true;
                 }
                 return;
@@ -823,6 +942,9 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 tx.instant();
             }
             if drag.cancelled() {
+                if let Some(active) = s.mark_drag.take() {
+                    s.selection = active.origin;
+                }
                 s.dragging_selection = false;
                 s.drawing_annotation = false;
                 s.live_draft = None;
@@ -848,6 +970,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             };
             let start_pt = to_src(drag.start_x, drag.start_y);
             let cur_pt = to_src(drag.x, drag.y);
+            s.pointer_local = Some((drag.x, drag.y));
             if s.selecting {
                 let px = (drag.x / sx)
                     .floor()
@@ -865,113 +988,50 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 s.live_draft = None;
                 s.drawing_annotation = false;
                 s.down_had_crop = s.crop.is_some();
+                s.clearing_mark = false;
 
                 if s.selecting {
                     if let Some(r) = s.crop {
-                        let grip = GRIPS.into_iter().find(|&(a, b)| {
-                            let gx = (r.x as f32 + r.width as f32 * (a + 1) as f32 / 2.0) * sx;
-                            let gy = (r.y as f32 + r.height as f32 * (b + 1) as f32 / 2.0) * sy;
-                            (drag.start_x - gx).abs() <= 8.0 && (drag.start_y - gy).abs() <= 8.0
-                        });
+                        let grip = grip_at(r, (drag.start_x, drag.start_y), sx, sy);
                         if let Some((a, b)) = grip {
                             s.grab = Some((r, a, b));
                             s.dragging_selection = true;
                             return;
                         }
-                        if contains(r, start_pt.0, start_pt.1) {
-                            if s.tool() == EditorTool::Select {
-                                s.grab = Some((r, 0, 0));
-                                s.dragging_selection = true;
-                                return;
-                            }
-                            // Drawing directly on top of the frozen selection with zero reload
-                            if s.tool() == EditorTool::Text {
-                                let dpi = (s.display_scale_percent.max(100) as f32 / 100.0)
-                                    .clamp(1.0, 4.0);
-                                let default_w = (120.0 * dpi).round() as u32;
-                                let default_h = (48.0 * dpi).round() as u32;
-                                let avail_w = r.width.saturating_sub((start_pt.0 - r.x) as u32);
-                                let avail_h = r.height.saturating_sub((start_pt.1 - r.y) as u32);
-                                let w = default_w.min(avail_w).max(24.min(avail_w).max(1));
-                                let h = default_h.min(avail_h).max(24.min(avail_h).max(1));
-                                s.start_text(RectPx::new(start_pt.0, start_pt.1, w, h), tx);
-                                return;
-                            }
-                            s.drawing_annotation = true;
-                            let p = clamp_point(start_pt, r);
-                            let style = s.annotation_style();
-                            let mode = s.redaction_mode();
-                            let initial_rect = RectPx::new(p.0, p.1, 1, 1);
-                            s.live_draft = Some(match s.tool() {
-                                EditorTool::Rectangle => LiveAnnotation::Rectangle {
-                                    rect: initial_rect,
-                                    style,
-                                },
-                                EditorTool::Occlusion => {
-                                    let preview_rgb =
-                                        if mode == fb_core::RedactionMode::BackgroundFill {
-                                            preview_exterior_rgb(s, initial_rect)
-                                        } else {
-                                            [18, 20, 24]
-                                        };
-                                    LiveAnnotation::Occlusion {
-                                        rect: initial_rect,
-                                        mode,
-                                        preview_rgb,
-                                    }
-                                }
-                                EditorTool::Arrow => LiveAnnotation::Arrow {
-                                    start: p,
-                                    end: p,
-                                    style,
-                                },
-                                EditorTool::Brush => LiveAnnotation::Brush {
-                                    points: vec![p],
-                                    style,
-                                },
-                                EditorTool::Select | EditorTool::Text => unreachable!(),
-                            });
+                        if contains(r, start_pt.0, start_pt.1) && s.tool() == EditorTool::Select {
+                            s.grab = Some((r, 0, 0));
+                            s.dragging_selection = true;
                             return;
                         }
                     }
-                    s.dragging_selection = true;
-                    return;
-                }
-
-                // Editing mode (`selecting == false`)
-                if s.tool() == EditorTool::Select {
-                    s.selected_mark = s
-                        .preview_annotations
-                        .iter()
-                        .rev()
-                        .find(|m| contains(m.rect, start_pt.0, start_pt.1))
-                        .map(|m| m.id);
-                    if let Some(mark) = s
-                        .preview_annotations
-                        .iter()
-                        .copied()
-                        .find(|m| Some(m.id) == s.selected_mark)
-                    {
-                        s.selection = mark.rect;
-                        s.pending_style_edit = None;
-                        if s.annotation_style() != mark.style() {
-                            s.set_annotation_style(mark.style());
-                            s.queue(EditorCommand::SetAnnotationStyle(mark.style()));
-                        }
-                    } else {
-                        s.pending_style_edit = None;
+                    if !s.crop.is_some_and(|r| contains(r, start_pt.0, start_pt.1)) {
+                        s.dragging_selection = true;
+                        return;
                     }
-                    return;
+                } else {
+                    s.mark_drag = None;
+                    let point = (drag.start_x / sx - inset_px as f32, drag.start_y / sy);
+                    // When redacting, a drag may start on a mark. Only resolve
+                    // the click if the pointer is released without dragging.
+                    if s.tool() != EditorTool::Occlusion
+                        && let Some(hit) = marks::pick(s, point, scale)
+                    {
+                        marks::select(s, hit);
+                        s.mark_drag = Some(hit);
+                        if drag.clicks == 2 {
+                            marks::edit_selected_text(s, tx);
+                        }
+                        return;
+                    }
+                    let cleared = s.selected_mark.take().is_some();
+                    s.clearing_mark = cleared;
+                    s.pending_style_edit = None;
+                    if s.tool() == EditorTool::Select || (cleared && s.tool() == EditorTool::Text) {
+                        return;
+                    }
                 }
                 if s.tool() == EditorTool::Text {
-                    let dpi = (s.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-                    let default_w = (120.0 * dpi).round() as u32;
-                    let default_h = (48.0 * dpi).round() as u32;
-                    let avail_w = source.0.saturating_sub(start_pt.0 as u32);
-                    let avail_h = source.1.saturating_sub(start_pt.1 as u32);
-                    let w = default_w.min(avail_w).max(24.min(avail_w).max(1));
-                    let h = default_h.min(avail_h).max(24.min(avail_h).max(1));
-                    s.start_text(RectPx::new(start_pt.0, start_pt.1, w, h), tx);
+                    s.start_text(RectPx::new(start_pt.0, start_pt.1, 0, 0), tx);
                     return;
                 }
                 s.drawing_annotation = true;
@@ -979,6 +1039,10 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 let mode = s.redaction_mode();
                 let initial_rect = RectPx::new(start_pt.0, start_pt.1, 1, 1);
                 s.live_draft = Some(match s.tool() {
+                    EditorTool::Ellipse => LiveAnnotation::Ellipse {
+                        rect: initial_rect,
+                        style,
+                    },
                     EditorTool::Rectangle => LiveAnnotation::Rectangle {
                         rect: initial_rect,
                         style,
@@ -1009,6 +1073,17 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 return;
             }
 
+            if let Some(active) = s.mark_drag {
+                tx.instant();
+                marks::drag(
+                    s,
+                    active,
+                    (dx, dy),
+                    tx.mods().shift,
+                    matches!(drag.phase, rune::Phase::Up),
+                );
+                return;
+            }
             // Live annotation drawing (works identically in Selecting-with-tool and Editing)
             if s.drawing_annotation {
                 let bounds = if s.selecting {
@@ -1038,7 +1113,11 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     u32::try_from(right.saturating_sub(left)).unwrap_or(0),
                     u32::try_from(bottom.saturating_sub(top)).unwrap_or(0),
                 );
-                let next_rect = if clamped_rect.width > 0 && clamped_rect.height > 0 {
+                let next_rect = if tx.mods().shift
+                    && matches!(s.tool(), EditorTool::Rectangle | EditorTool::Ellipse)
+                {
+                    marks::square(start_pt, clamped_cur, bounds)
+                } else if clamped_rect.width > 0 && clamped_rect.height > 0 {
                     clamped_rect
                 } else {
                     rect_from_points(clamp_point(start_pt, bounds), clamped_cur)
@@ -1052,7 +1131,10 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 )
                 .then(|| preview_exterior_rgb(s, next_rect));
                 match s.live_draft.as_mut() {
-                    Some(LiveAnnotation::Rectangle { rect: r, .. }) => {
+                    Some(
+                        LiveAnnotation::Rectangle { rect: r, .. }
+                        | LiveAnnotation::Ellipse { rect: r, .. },
+                    ) => {
                         *r = next_rect;
                     }
                     Some(LiveAnnotation::Occlusion {
@@ -1065,12 +1147,19 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             *preview_rgb = rgb;
                         }
                     }
-                    Some(LiveAnnotation::Arrow { end, .. }) => {
-                        *end = clamped_cur;
+                    Some(LiveAnnotation::Arrow { start, end, .. }) => {
+                        *end = if tx.mods().shift {
+                            marks::snapped(*start, clamped_cur, bounds)
+                        } else {
+                            clamped_cur
+                        };
                     }
                     Some(LiveAnnotation::Brush { points, .. })
                         if points.last().is_none_or(|last| {
-                            (last.0 - clamped_cur.0).abs() + (last.1 - clamped_cur.1).abs() >= 2
+                            let distance =
+                                (last.0 - clamped_cur.0).abs() + (last.1 - clamped_cur.1).abs();
+                            distance >= 2
+                                || (distance != 0 && matches!(drag.phase, rune::Phase::Up))
                         }) && points.len() < 1024 =>
                     {
                         points.push(clamped_cur);
@@ -1080,13 +1169,30 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 if matches!(drag.phase, rune::Phase::Up) {
                     s.drawing_annotation = false;
                     if let Some(draft) = s.live_draft.take() {
+                        if !s.selecting
+                            && matches!(draft, LiveAnnotation::Occlusion { .. })
+                            && drag.dx.hypot(drag.dy) < 2.
+                            && let Some(hit) = marks::pick(
+                                s,
+                                (drag.start_x / sx - inset_px as f32, drag.start_y / sy),
+                                scale,
+                            )
+                        {
+                            marks::select(s, hit);
+                            return;
+                        }
                         let meaningful = match &draft {
                             LiveAnnotation::Rectangle { rect: r, .. }
+                            | LiveAnnotation::Ellipse { rect: r, .. }
                             | LiveAnnotation::Occlusion { rect: r, .. } => {
-                                r.width > 0 && r.height > 0
+                                r.width > 0 && r.height > 0 && drag.dx.hypot(drag.dy) >= 2.
                             }
                             LiveAnnotation::Arrow { start, end, .. } => start != end,
-                            LiveAnnotation::Brush { points: pts, .. } => !pts.is_empty(),
+                            LiveAnnotation::Brush { points, .. } => {
+                                // A loop ends where it began. Sampling already filters
+                                // repeated points, so only a single point is a click.
+                                !points.is_empty() && (!s.clearing_mark || points.len() > 1)
+                            }
                             LiveAnnotation::Text { text, .. } => !text.trim().is_empty(),
                         };
                         if meaningful {
@@ -1128,19 +1234,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 return;
             }
 
-            if let Some(mark) = s
-                .preview_annotations
-                .iter()
-                .copied()
-                .find(|m| Some(m.id) == s.selected_mark)
-                && s.tool() == EditorTool::Select
-            {
-                let rect = shift_rect(mark.rect, dx, dy, source);
-                s.selection = rect;
-                s.set_status("已选中标注，拖动移动，按 Delete 删除");
-                if matches!(drag.phase, rune::Phase::Up) && rect != mark.rect {
-                    s.queue(EditorCommand::MoveAnnotation(mark.id, rect.x, rect.y));
-                }
+            if !s.selecting {
                 return;
             }
 
@@ -1162,40 +1256,33 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 }
                 return;
             }
-            if s.selecting {
-                let is_up = matches!(drag.phase, rune::Phase::Up);
-                if is_up {
-                    s.dragging_selection = false;
-                    // Single click before any selection immediately selects the entire screen.
-                    if !s.down_had_crop
-                        && drag.dx.hypot(drag.dy) <= 4.0
-                        && source.0 > 0
-                        && source.1 > 0
-                    {
-                        let full = RectPx::new(0, 0, source.0, source.1);
-                        s.apply_rect(full, tx);
-                        s.set_status(format!(
-                            "已选全屏 {} × {} px · Enter 复制，右键取消",
-                            source.0, source.1
-                        ));
-                        if s.intent == CaptureIntent::Translate {
-                            s.queue(EditorCommand::Select(full));
-                        }
-                        return;
+            let is_up = matches!(drag.phase, rune::Phase::Up);
+            if is_up {
+                s.dragging_selection = false;
+                // Single click before any selection immediately selects the entire screen.
+                if !s.down_had_crop && drag.dx.hypot(drag.dy) <= 4.0 && source.0 > 0 && source.1 > 0
+                {
+                    let full = RectPx::new(0, 0, source.0, source.1);
+                    s.apply_rect(full, tx);
+                    s.set_status(format!(
+                        "已选全屏 {} × {} px · Enter 复制，右键取消",
+                        source.0, source.1
+                    ));
+                    if s.intent == CaptureIntent::Translate {
+                        s.submit_selection(full);
                     }
+                    return;
                 }
-                if rect.width > 0 && rect.height > 0 {
-                    s.apply_rect(rect, tx);
-                    if is_up
-                        && s.intent == CaptureIntent::Translate
-                        && rect.width >= 4
-                        && rect.height >= 4
-                    {
-                        s.queue(EditorCommand::Select(rect));
-                    }
-                }
-            } else if matches!(drag.phase, rune::Phase::Up) {
+            }
+            if rect.width > 0 && rect.height > 0 {
                 s.apply_rect(rect, tx);
+                if is_up
+                    && s.intent == CaptureIntent::Translate
+                    && rect.width >= 4
+                    && rect.height >= 4
+                {
+                    s.submit_selection(rect);
+                }
             }
         });
 
@@ -1212,28 +1299,32 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             .child(el().absolute(cx, 0.0).size(1.0, layout.grid_h).fill(guide));
     }
 
-    // Selected annotation highlight in editing mode (text annotations use the reference
-    // dashed bounding box with 4 circular corner resize handles; other marks keep the mint frame).
+    if !state.selecting {
+        grid = translations(grid, state, inset_x, scale, source, valid_text);
+        // The background is already masked. Only translated blocks can need
+        // resealing. Keep all manual marks above both committed and live masks.
+        if valid_text && state.show_translation_overlay && !state.overlay_blocks.is_empty() {
+            grid = seal_translations(grid, state, layout, inset_x);
+        }
+    }
+    grid = transient_marks(grid, state, layout, inset_x, true);
+    if !state.selecting {
+        grid = marks::render(grid, state, hover, layout, inset_x);
+    }
     if !state.selecting
-        && state.tool() == EditorTool::Select
+        && state.draft_rect.is_none()
         && let Some(mark) = state
             .preview_annotations
             .iter()
-            .copied()
-            .find(|m| Some(m.id) == state.selected_mark)
+            .find(|m| Some(m.id) == state.selected_mark && m.is_text())
     {
         let r = state.selection;
         let x = inset_x + r.x as f32 * scale;
         let y = r.y as f32 * scale;
-        let (w, h) = (
-            (r.width as f32 * scale).max(16.0),
-            (r.height as f32 * scale).max(16.0),
-        );
-        if mark.is_text() {
-            let dpi = (state.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-            let min_w = (44.0 * dpi).round() as u32;
-            let min_h = (28.0 * dpi).round() as u32;
+        let (w, h) = (r.width as f32 * scale, r.height as f32 * scale);
+        {
             let bounds = RectPx::new(0, 0, source.0, source.1);
+            let min_size = font::minimum_size(mark.style, state.display_scale_percent, bounds);
             grid = grid.child(
                 el().key("selected-text-box")
                     .absolute(x, y)
@@ -1256,6 +1347,9 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                         .cursor(handle_cursor)
                         .hit()
                         .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
+                            if s.canvas_locked() {
+                                return;
+                            }
                             tx.instant();
                             if drag.cancelled() {
                                 if let Some(origin) = s.text_resize_origin.take() {
@@ -1270,74 +1364,43 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             let origin = s.text_resize_origin.unwrap_or(mark_rect);
                             let dx_px = (drag.dx / scale.max(1e-3)).round() as i32;
                             let dy_px = (drag.dy / scale.max(1e-3)).round() as i32;
-                            let next = resize_rect_corner(
+                            let next = resize_rect(
                                 origin,
                                 (dir_x, dir_y),
                                 (dx_px, dy_px),
                                 bounds,
-                                (min_w, min_h),
+                                min_size,
                             );
                             s.selection = next;
                             if matches!(drag.phase, rune::Phase::Up) {
                                 s.text_resize_origin = None;
                                 if next != mark_rect {
-                                    s.queue(EditorCommand::ResizeAnnotation(mark_id, next));
+                                    s.commit_geometry(
+                                        mark_id,
+                                        EditorCommand::ResizeAnnotation(mark_id, next),
+                                    );
                                 }
                             }
                         }),
                 );
             }
-        } else {
-            for (left, top, a, b) in [
-                (x, y, w, 2.),
-                (x, y + h - 2., w, 2.),
-                (x, y, 2., h),
-                (x + w - 2., y, 2., h),
-            ] {
-                grid = grid.child(el().absolute(left, top).size(a, b).fill(theme::hud_mint()));
-            }
         }
     }
 
-    // Optimistic pending marks (bridging worker rasterization so zero frames flash)
-    for (idx, (_, mark)) in state.pending_live_marks.iter().enumerate() {
-        grid = grid.child(render_live_annotation(
-            mark,
-            inset_x,
-            scale,
-            state.display_scale_percent,
-            layout.grid_w,
-            layout.grid_h,
-            format!("pending-annotation-{idx}"),
-        ));
-    }
-
-    // Active 60fps live vector preview while dragging
-    if let Some(draft) = &state.live_draft {
-        grid = grid.child(render_live_annotation(
-            draft,
-            inset_x,
-            scale,
-            state.display_scale_percent,
-            layout.grid_w,
-            layout.grid_h,
-            "live-annotation-draft".to_owned(),
-        ));
-    }
+    grid = transient_marks(grid, state, layout, inset_x, false);
 
     // Inline on-canvas transparent dashed text editor with 4 circular corner resize handles.
-    if let Some(rect) = state.draft_rect {
+    if let Some(rect) = state.fitted_draft() {
         let style = state.annotation_style();
         let m = style.thickness.metrics(state.display_scale_percent);
-        let dpi = (state.display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
-        let font_vp = (m.font_px * scale).clamp(11.0, 72.0);
+        let font_vp = m.font_px * scale;
         let draft_color =
             Color::srgba_u8(style.color.red, style.color.green, style.color.blue, 255);
-        let box_w = (rect.width as f32 * scale).clamp(24.0, (layout.grid_w - 8.0).max(24.0));
-        let box_h = (rect.height as f32 * scale).clamp(20.0, (layout.grid_h - 8.0).max(20.0));
-        let bx = (inset_x + rect.x as f32 * scale).clamp(0.0, (layout.grid_w - box_w).max(0.0));
-        let by = (rect.y as f32 * scale).clamp(0.0, (layout.grid_h - box_h).max(0.0));
-        let pad_vp = (6.0 * dpi * scale).max(2.0);
+        let box_w = rect.width as f32 * scale;
+        let box_h = rect.height as f32 * scale;
+        let bx = inset_x + rect.x as f32 * scale;
+        let by = rect.y as f32 * scale;
+        let pad_vp = font::padding(state.display_scale_percent) as f32 * scale;
         let bounds = if state.selecting {
             state
                 .draft_crop
@@ -1346,26 +1409,51 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
         } else {
             RectPx::new(0, 0, source.0, source.1)
         };
-        let min_w = (44.0 * dpi).round() as u32;
-        let min_h = (28.0 * dpi).round() as u32;
+        let min_size = font::minimum_size(style, state.display_scale_percent, bounds);
         grid = grid.child(
             el().key("editor-draft-box")
                 .absolute(bx, by)
                 .size(box_w, box_h)
+                .instant_changes()
                 .child(dashed_box_outline(
                     "editor-draft-border".to_owned(),
                     box_w,
                     box_h,
                 ))
                 .child(
-                    rune::text_input(&state.draft, TextStyle::new(font_vp, 500.))
+                    rune::text_input(&state.draft, font::text_style(style, font_vp))
                         .key("editor-draft")
                         .label("标注文字")
+                        .wrap_anywhere()
                         .w_full()
                         .h_full()
                         .padding(pad_vp)
                         .color(draft_color)
                         .on_edit(|s: &mut EditorSnapshot| &mut s.draft)
+                        .on_input_key(|s: &mut EditorSnapshot, event, tx| {
+                            // Rune normally consumes Escape to blur the field. Cancel
+                            // the annotation here, before a later canvas press commits it.
+                            if s.draft.is_composing() {
+                                return false;
+                            }
+                            match event.key {
+                                Key::Escape => {
+                                    tx.instant();
+                                    tx.blur();
+                                    s.finish_text(false);
+                                    true
+                                }
+                                Key::Command('s') => {
+                                    s.request_output(Output::Save, tx);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        })
+                        .on_input_change(|s: &mut EditorSnapshot, tx| {
+                            s.draft_manual_size = false;
+                            tx.instant();
+                        })
                         .on_submit(|s: &mut EditorSnapshot, tx: &mut Tx| {
                             tx.instant();
                             s.finish_text(true);
@@ -1394,6 +1482,9 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     .cursor(handle_cursor)
                     .hit()
                     .on_drag(move |s: &mut EditorOverlayState, drag, tx: &mut Tx| {
+                        if s.canvas_locked() {
+                            return;
+                        }
                         tx.instant();
                         if drag.cancelled() {
                             if let Some(origin) = s.text_resize_origin.take() {
@@ -1402,7 +1493,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             return;
                         }
                         if matches!(drag.phase, rune::Phase::Down) {
-                            s.text_resize_origin = s.draft_rect;
+                            s.text_resize_origin = s.fitted_draft();
                             return;
                         }
                         let Some(origin) = s.text_resize_origin.or(s.draft_rect) else {
@@ -1410,12 +1501,13 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                         };
                         let dx_px = (drag.dx / scale.max(1e-3)).round() as i32;
                         let dy_px = (drag.dy / scale.max(1e-3)).round() as i32;
-                        s.draft_rect = Some(resize_rect_corner(
+                        s.draft_manual_size = true;
+                        s.draft_rect = Some(resize_rect(
                             origin,
                             (dir_x, dir_y),
                             (dx_px, dy_px),
                             bounds,
-                            (min_w, min_h),
+                            min_size,
                         ));
                         if matches!(drag.phase, rune::Phase::Up) {
                             s.text_resize_origin = None;
@@ -1425,6 +1517,68 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
         }
     }
 
+    progress(grid, state, layout)
+}
+
+fn transient_marks(
+    mut grid: El,
+    state: &EditorSnapshot,
+    layout: CanvasLayout,
+    inset_x: f32,
+    redactions: bool,
+) -> El {
+    let belongs =
+        |mark: &LiveAnnotation| matches!(mark, LiveAnnotation::Occlusion { .. }) == redactions;
+    let draw =
+        |mark: &LiveAnnotation, key| render_live_annotation(mark, inset_x, layout, state, key);
+    for (idx, (_, mark)) in state.pending_live_marks.iter().enumerate() {
+        if belongs(mark) {
+            grid = grid.child(draw(mark, format!("pending-annotation-{idx}")));
+        }
+    }
+    if state.drawing_annotation
+        && let Some(draft) = &state.live_draft
+        && belongs(draft)
+    {
+        grid = grid.child(draw(draft, "live-annotation-draft".to_owned()));
+    }
+    grid
+}
+
+fn seal_translations(
+    mut grid: El,
+    state: &EditorSnapshot,
+    layout: CanvasLayout,
+    inset_x: f32,
+) -> El {
+    let scale = layout.scale;
+    for (i, rect) in state.redaction_rects.iter().enumerate() {
+        let x = inset_x + rect.x as f32 * scale;
+        let y = rect.y as f32 * scale;
+        grid = grid.child(
+            el().key(format!("editor-mask-{i}"))
+                .absolute(x, y)
+                .size(rect.width as f32 * scale, rect.height as f32 * scale)
+                .clip_rounded(0.)
+                .instant_changes()
+                .child(
+                    el().absolute(-x, -y)
+                        .size(layout.grid_w, layout.grid_h)
+                        .pixels(&state.preview_image),
+                ),
+        );
+    }
+    grid
+}
+
+fn translations(
+    mut grid: El,
+    state: &EditorSnapshot,
+    inset_x: f32,
+    scale: f32,
+    source: (u32, u32),
+    valid_text: bool,
+) -> El {
     // In-place translated text block overlays painted right over original text bounding boxes
     if !state.selecting
         && state.show_translation_overlay
@@ -1482,6 +1636,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     card = card
                         .role("button")
                         .label(format!("复制译文：{translated}"))
+                        .help("复制该区域译文")
                         .cursor(Cursor::Pointer)
                         .hit()
                         .on_press(move |s: &mut EditorOverlayState, tx: &mut Tx| {
@@ -1496,6 +1651,10 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
         }
     }
 
+    grid
+}
+
+fn progress(mut grid: El, state: &EditorSnapshot, layout: CanvasLayout) -> El {
     // Translating spinner pill while OCR is running before blocks arrive
     if !state.selecting && state.recognizing && state.overlay_blocks.is_empty() {
         let pill_w = 224.0_f32.min((layout.grid_w - 16.0).max(150.0));
@@ -1525,6 +1684,9 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     el().key("editor-stop")
                         .role("button")
                         .label("取消识别")
+                        .help("取消识别（Esc）")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
                         .size(24.0, 24.0)
                         .radius(12.0)
                         .center()
