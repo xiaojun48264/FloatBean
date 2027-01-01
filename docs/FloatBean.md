@@ -292,19 +292,29 @@ GPU 取值参考微软对[最忙引擎的说明](https://devblogs.microsoft.com/
 
 独立标志采用原动效导出的豆形路径。保留豆形上扬的轮廓、内部透明弧线及右上方独立圆点。界面版颜色为薄荷绿 #98F6A1，使用透明背景。桌面图标版使用深色渐变圆角底板和细边框，豆形为银白渐变，右上角的薄荷绿圆点带有微光。
 
-> 图示说明：原始 SVG · 独立图标与常驻尺寸对照（见 [FloatBean.svg](../assets/brand/FloatBean.svg)）
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/brand/FloatBean-lockup-dark.svg">
+  <img alt="浮豆 FloatBean 横版标志" src="../assets/brand/FloatBean-lockup-light.svg" width="390">
+</picture>
+
+[品牌资产目录](../assets/brand/)中的 `mark` 和 `lockup` 供网站、文档及宣传材料使用。深色背景用银白豆形与绿点，浅色背景用近黑豆形与绿点。界面内继续使用原始 `FloatBean.svg`。
 
 | 正式文件 | 核验规格 | 使用位置 |
 | --- | --- | --- |
 | FloatBean.svg | 原始 viewBox 为 −3.25 −9.25 54 54。保留挖空路径与圆点，等比缩放。 | 界面、开发资源与矢量预览的母版。 |
 | FloatBean.png | 2048 × 2048，透明背景。 | 需要位图的产品展示和高分辨率场景。 |
 | FloatBean.ico | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。透明背景。 | 界面内需要位图的场景。 |
+| [FloatBean-mark.svg](../assets/brand/FloatBean-mark.svg) / [FloatBean-mark-light.svg](../assets/brand/FloatBean-mark-light.svg) | 512 × 512，透明背景。 | 依次用于深色、浅色背景。 |
+| [FloatBean-mark-mono.svg](../assets/brand/FloatBean-mark-mono.svg) | 512 × 512，豆形与圆点均使用 `currentColor`。 | 单色印刷或内联 SVG 随文字变色。 |
+| [FloatBean-lockup-dark.svg](../assets/brand/FloatBean-lockup-dark.svg) / [FloatBean-lockup-light.svg](../assets/brand/FloatBean-lockup-light.svg) | 520 × 180，英文名使用矢量路径，无需安装字体。 | 深色、浅色背景上的横版图文组合。 |
 | FloatBean-app.svg / FloatBean-app.png | 沿用原始豆形路径，搭配深色圆角底板。PNG 为 2048 × 2048。 | 桌面图标素材和深色预览。 |
-| FloatBean-app.ico | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。深色圆角底板。 | Windows 应用、窗口和托盘图标。 |
+| `icon-{尺寸}.png` | 16、32、64、128、256、512、1024 像素。前五档直接取自桌面 ICO，后两档由 2048 像素桌面 PNG 缩放。 | 网站及需要指定尺寸的应用图标。 |
+| [FloatBean-app.ico](../assets/brand/FloatBean-app.ico) / [FloatBean.rc](../assets/brand/FloatBean.rc) | 16、20、24、32、40、48、64、96、128、256 像素，共 10 档。深色圆角底板。 | Windows 应用、窗口、托盘及安装程序。RC 以资源 ID 1 嵌入应用图标。 |
+| [FloatBean.icns](../assets/brand/FloatBean.icns) | 复用上述 7 档 PNG，含标准和 Retina 分辨率，共 11 个条目。 | macOS 应用图标素材。 |
 
 ### 已有画面如何使用
 
-常驻胶囊中，标志在 CPU 左侧，读数用白色，CPU 标签为绿色，GPU 标签为蓝色。总览左上方并列显示标志与「浮豆」，右下方用薄荷绿突出「截图翻译」。原稿第 4 页的蓝色标志只保留在该场景，独立 Logo 始终使用正式绿色文件。
+常驻胶囊中，标志在 CPU 左侧，读数用白色，CPU 标签为绿色，GPU 标签为蓝色。总览左上方并列显示标志与「浮豆」，右下方用薄荷绿突出「截图翻译」。原稿第 4 页的蓝色标志只保留在该场景，界面内独立 Logo 沿用正式绿色文件。
 
 设置页保留浅色圆角面板、壁纸预览、细分隔线、绿色滑块和开关。截图翻译沿用蓝色选区、白色结果卡和蓝色复制按钮。原图与原片均按原比例展示，新增说明置于画面外。
 

@@ -8,7 +8,7 @@
 - [系统架构设计](docs/architecture/FloatBean-Architecture.md)（进程边界、Crate 依赖与状态机）
 - [截图与翻译 UI 规范](docs/architecture/Screenshot-Translation-UI.md)
 - [26 项产品验收矩阵](docs/development/regression-matrix.csv)
-- 品牌资产：[FloatBean.svg](assets/brand/FloatBean.svg)、[FloatBean.png](assets/brand/FloatBean.png)、[FloatBean-app.ico](assets/brand/FloatBean-app.ico)
+- [品牌资产](assets/brand/)：[界面标志](assets/brand/FloatBean.svg)、[横版标志](assets/brand/FloatBean-lockup-light.svg)、[Windows ICO](assets/brand/FloatBean-app.ico)、[macOS ICNS](assets/brand/FloatBean.icns) · [规格与选用说明](docs/FloatBean.md#12-正式-logo-与视觉规则)
 
 ## 目录结构
 

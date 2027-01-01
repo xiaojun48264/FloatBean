@@ -33,15 +33,17 @@ fn main() {
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
         println!("cargo::rustc-link-arg-bin=floatbean=/STACK:16777216");
-        println!("cargo::rerun-if-changed=floatbean.rc");
-        println!("cargo::rerun-if-changed=../../assets/brand/FloatBean-app.ico");
+        let brand = "../../assets/brand";
+        println!("cargo::rerun-if-changed={brand}/FloatBean.rc");
+        println!("cargo::rerun-if-changed={brand}/FloatBean-app.ico");
         println!("cargo::rerun-if-env-changed=RC");
         println!("cargo::rerun-if-env-changed=WindowsSdkDir");
         let resource = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("floatbean.res");
         let status = Command::new(resource_compiler())
+            .current_dir(brand)
             .args(["/nologo", "/fo"])
             .arg(&resource)
-            .arg("floatbean.rc")
+            .arg("FloatBean.rc")
             .status()
             .expect("Windows SDK rc.exe is required to embed FloatBean-app.ico (or set RC)");
         assert!(status.success(), "compiling FloatBean-app.ico failed");
