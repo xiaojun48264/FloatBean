@@ -1,4 +1,5 @@
 use super::*;
+use rune::{Key, Mods};
 struct Handler;
 impl DesktopCommandHandler for Handler {
     fn dispatch(&mut self, _: ShortcutAction) -> String {
@@ -22,7 +23,7 @@ fn runtime(height: f32) -> rune::Runtime<App> {
     rt.frame(0.);
     rt
 }
-fn click(rt: &mut rune::Runtime<App>, key: &str) {
+fn click<H: DesktopCommandHandler>(rt: &mut rune::Runtime<DesktopAppState<H>>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     assert!(
         (0.0..480.).contains(&x) && (0.0..640.).contains(&y),
@@ -30,6 +31,15 @@ fn click(rt: &mut rune::Runtime<App>, key: &str) {
     );
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
+    rt.frame(0.016);
+}
+
+fn press<H: DesktopCommandHandler>(
+    rt: &mut rune::Runtime<DesktopAppState<H>>,
+    mods: rune::Mods,
+    key: rune::Key,
+) {
+    rt.key(rune::KeyEvent { key, mods });
     rt.frame(0.016);
 }
 #[test]
@@ -406,26 +416,104 @@ fn six_preferences_are_interactive_and_the_preview_follows_the_metric_order() {
     assert!(rt.find("island-memory").is_none());
 }
 #[test]
+fn recording_requires_a_chord_and_uses_the_unshifted_number_key() {
+    use rune::{PhysicalInput, PhysicalKeyCode};
+    let mut rt = runtime(640.);
+    click(&mut rt, "island-hotkeys");
+    let original = rt.state.preferences.value.hotkeys.clone();
+    click(&mut rt, "island-shortcut-record-1");
+    assert!(rt.find("island-recording-1").is_some());
+    for key in [
+        Key::Text("q".into()),
+        Key::Text("Ctrl+Q".into()),
+        Key::Backspace,
+    ] {
+        press(&mut rt, Mods::NONE, key);
+        assert!(rt.find("island-error-1").is_some());
+        assert!(rt.find("island-draft-1").is_none());
+    }
+    press(&mut rt, Mods::NONE, Key::Enter);
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    press(&mut rt, Mods::CTRL, Key::Command('b'));
+    press(&mut rt, Mods::ALT, Key::Function(3));
+    press(&mut rt, Mods::NONE, Key::Enter);
+    assert!(rt.find("island-error-1").is_some());
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    let mods = Mods::CTRL | Mods::CMD | Mods::SHIFT;
+    rt.physical_input(PhysicalInput::Modifiers(mods));
+    rt.frame(0.016);
+    assert!(rt.find("island-shortcut-held-1").is_some());
+    rt.key_with(
+        rune::KeyEvent {
+            key: Key::Command('&'),
+            mods,
+        },
+        PhysicalKeyCode::Digit7,
+        Some('7'),
+    );
+    rt.frame(0.016);
+    assert!(rt.find("island-draft-1").is_some());
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    click(&mut rt, "island-shortcut-save-1");
+    assert_eq!(
+        rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+        Some("Ctrl+Shift+7")
+    );
+    assert!(rt.find("island-recording-1").is_none());
+}
+
+#[test]
+fn recording_can_be_cancelled_and_reenabled_without_typing_a_name() {
+    let mut rt = runtime(640.);
+    click(&mut rt, "island-hotkeys");
+    click(&mut rt, "island-shortcut-disable-1");
+    click(&mut rt, "island-shortcut-record-1");
+    press(&mut rt, Mods::CTRL | Mods::CMD, Key::Command('v'));
+    assert!(rt.find("island-draft-1").is_some());
+    click(&mut rt, "island-shortcut-record-1");
+    assert!(rt.find("island-draft-1").is_none());
+    assert!(rt.state.preferences.recording.is_none());
+    assert_eq!(rt.state.preferences.value.hotkeys.capture_region, None);
+
+    rt.update(|_, tx| tx.focus("island-shortcut-input-1", true));
+    rt.frame(0.016);
+    press(&mut rt, Mods::CTRL, Key::Command('q'));
+    assert!(rt.find("island-draft-1").is_none());
+    press(&mut rt, Mods::NONE, Key::Enter);
+    assert!(rt.find("island-recording-1").is_some());
+    press(&mut rt, Mods::LOGO | Mods::ALT, Key::Text("j".into()));
+    press(&mut rt, Mods::NONE, Key::Enter);
+    assert_eq!(
+        rt.state.preferences.value.hotkeys.capture_region.as_deref(),
+        Some("Alt+Meta+J")
+    );
+}
+
+#[test]
+fn changing_tabs_discards_unconfirmed_shortcut_recordings() {
+    let mut rt = runtime(640.);
+    let original = rt.state.preferences.value.hotkeys.clone();
+    click(&mut rt, "island-hotkeys");
+    click(&mut rt, "island-shortcut-record-0");
+    press(&mut rt, Mods::ALT, Key::Text("k".into()));
+    click(&mut rt, "island-back");
+    click(&mut rt, "island-hotkeys");
+    assert!(rt.state.preferences.recording.is_none());
+    assert!(rt.find("island-draft-0").is_none());
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+}
+
+#[test]
 fn recorded_chord_is_a_draft_until_enter() {
     let mut rt = runtime(640.);
     click(&mut rt, "island-hotkeys");
     click(&mut rt, "island-shortcut-input-1");
     let original = rt.state.preferences.value.hotkeys.clone();
-    let mut event = rune::KeyEvent {
-        key: rune::Key::Command('q'),
-        mods: Default::default(),
-    };
-    event.mods.ctrl = true;
-    event.mods.shift = true;
-    rt.key(event);
-    rt.frame(0.016);
-    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    press(&mut rt, Mods::CTRL | Mods::SHIFT, Key::Command('q'));
+    assert!(rt.find("island-draft-1").is_some());
     assert_eq!(rt.state.preferences.value.hotkeys, original);
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Enter,
-        mods: Default::default(),
-    });
-    rt.frame(0.016);
+    press(&mut rt, Mods::NONE, Key::Enter);
+    assert!(rt.state.preferences.recording.is_none());
     assert_eq!(
         rt.state.preferences.value.hotkeys.capture_region.as_deref(),
         Some("Ctrl+Shift+Q")
@@ -437,21 +525,17 @@ fn escape_discards_only_the_focused_draft_and_blur_never_commits_it() {
     click(&mut rt, "island-hotkeys");
     click(&mut rt, "island-shortcut-input-1");
     let original = rt.state.preferences.value.hotkeys.clone();
-    rt.state.preferences.fields[1].text = "Ctrl+Shift+Q".into();
+    press(&mut rt, Mods::CTRL | Mods::SHIFT, Key::Command('q'));
     click(&mut rt, "island-shortcut-input-0");
+    press(&mut rt, Mods::ALT, Key::Text("B".into()));
     assert_eq!(rt.state.preferences.value.hotkeys, original);
-    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    assert!(rt.find("island-draft-1").is_some());
     click(&mut rt, "island-shortcut-input-1");
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Escape,
-        mods: Default::default(),
-    });
-    rt.frame(0.016);
-    assert_eq!(
-        rt.state.preferences.fields[1].text,
-        original.capture_region.unwrap()
-    );
-    assert!(!rt.state.preferences.fields[1].focused);
+    press(&mut rt, Mods::NONE, Key::Escape);
+    assert!(rt.find("island-draft-1").is_none());
+    assert!(rt.find("island-draft-0").is_some());
+    assert_eq!(rt.state.preferences.value.hotkeys, original);
+    assert!(rt.state.preferences.recording.is_none());
     assert!(rt.state.preferences.shortcuts);
 }
 
@@ -490,22 +574,16 @@ fn entering_a_chord_updates_the_file_once_and_restores_the_field_on_restart() {
         rt
     };
     let mut rt = start();
-    let (x, y) = rt.find("island-shortcut-input-1").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.016);
-    rt.state.preferences.fields[1].text = "Shift+ctrl+Q".into();
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Enter,
-        mods: Default::default(),
-    });
-    rt.frame(0.016);
+    click(&mut rt, "island-shortcut-record-1");
+    press(&mut rt, Mods::SHIFT | Mods::CTRL, Key::Command('q'));
+    assert!(!file.exists());
+    press(&mut rt, Mods::NONE, Key::Enter);
     assert!(rt.find("island-saved-1").is_some());
-    assert!(!rt.state.preferences.fields[1].focused);
+    assert!(rt.state.preferences.recording.is_none());
     assert!(!file.with_extension("bak").exists());
     drop(rt);
     let rt = start();
-    assert_eq!(rt.state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    assert!(rt.find("island-draft-1").is_none());
     assert_eq!(
         rt.state.preferences.value.hotkeys.capture_region.as_deref(),
         Some("Ctrl+Shift+Q")
@@ -522,7 +600,8 @@ fn a_failed_edit_does_not_replace_startup_warnings_when_returning_to_settings() 
     rt.update(|s, _| s.preferences.notice = startup.into());
     rt.frame(0.016);
     click(&mut rt, "island-conflict");
-    rt.state.preferences.fields[1].text = "Alt+Shift+I".into();
+    click(&mut rt, "island-shortcut-record-1");
+    press(&mut rt, Mods::ALT | Mods::SHIFT, Key::Text("I".into()));
     click(&mut rt, "island-shortcut-save-1");
     click(&mut rt, "island-back");
     assert_eq!(rt.state.preferences.notice, startup);
@@ -534,11 +613,12 @@ fn duplicate_keeps_previous_binding_and_disabled_translation_stays_hidden() {
     click(&mut rt, "island-hotkeys");
     assert!(rt.find("island-shortcut-input-3").is_none());
     let old = rt.state.preferences.value.hotkeys.clone();
-    rt.state.preferences.fields[1].text = "shift+alt+i".into();
+    click(&mut rt, "island-shortcut-record-1");
+    press(&mut rt, Mods::SHIFT | Mods::ALT, Key::Text("I".into()));
     click(&mut rt, "island-shortcut-save-1");
     assert_eq!(rt.state.preferences.value.hotkeys, old);
     assert!(rt.find("island-error-1").is_some());
-    rt.state.preferences.fields[1].text = "shift+ctrl+q".into();
+    press(&mut rt, Mods::SHIFT | Mods::CTRL, Key::Command('q'));
     click(&mut rt, "island-shortcut-save-1");
     assert_eq!(
         rt.state.preferences.value.hotkeys.capture_region.as_deref(),
@@ -567,22 +647,21 @@ fn rejected_system_registration_keeps_the_committed_chord_and_editable_draft() {
     }
     let mut state = DesktopAppState::new(Occupied);
     state.preferences.open_shortcuts();
-    state.preferences.fields[1].text = "Ctrl+Shift+Q".into();
-    save_binding(&mut state, ShortcutAction::CaptureRegion);
-    assert_eq!(
-        state
-            .preferences
-            .feedback
-            .as_ref()
-            .unwrap()
-            .result
-            .as_ref()
-            .unwrap_err(),
-        "该组合已被占用，请换一个"
+    let mut rt = rune::Runtime::new(
+        state,
+        |s, _| view(s),
+        (480., 640.),
+        rune::Env::new(false, 1.),
     );
-    assert_eq!(state.preferences.fields[1].text, "Ctrl+Shift+Q");
+    rt.frame(0.);
+    click(&mut rt, "island-shortcut-record-1");
+    press(&mut rt, Mods::CTRL | Mods::SHIFT, Key::Command('q'));
+    press(&mut rt, Mods::NONE, Key::Enter);
+    let field = &rt.state.preferences.fields[1];
+    assert_eq!(field.feedback, Some(Err("该组合已被占用，请换一个".into())));
+    assert_eq!(field.draft.unwrap().to_string(), "Ctrl+Shift+Q");
     assert_eq!(
-        state.preferences.value.hotkeys.capture_region,
+        rt.state.preferences.value.hotkeys.capture_region,
         HotkeyPreferences::default().capture_region
     );
 }

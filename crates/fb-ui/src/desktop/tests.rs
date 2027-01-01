@@ -10,6 +10,7 @@ use crate::sticker::StickerSource;
 struct FakeHandler {
     fallback: Option<&'static str>,
     return_to_editing: bool,
+    shortcut: Option<ShellAction>,
     actions: Vec<ShellAction>,
     editor_commands: Vec<EditorCommand>,
     polls: u32,
@@ -32,6 +33,10 @@ fn unreadable_selection_opens_an_empty_manual_form() {
 }
 
 impl DesktopCommandHandler for FakeHandler {
+    fn poll_shortcut(&mut self) -> Option<ShellAction> {
+        self.shortcut.take()
+    }
+
     fn take_selection_fallback(&mut self) -> Option<&'static str> {
         self.fallback.take()
     }
@@ -127,6 +132,54 @@ fn translation_card_can_switch_retry_pin_and_close_without_leaking_to_status() {
     assert!(rt.state.panel.edit.text.is_empty());
     assert!(!rt.state.panel.open);
 }
+#[test]
+fn registered_hotkeys_are_recorded_instead_of_dispatched_only_while_listening() {
+    let mut state = DesktopAppState::new(FakeHandler::default());
+    state.open_preferences();
+    let mut rt = rune::Runtime::new(
+        state,
+        desktop_view::<FakeHandler>,
+        (480., 640.),
+        rune::Env::new(false, 1.),
+    );
+    rt.on_key = Some(views::desktop_on_key);
+    rt.window_focus(true);
+    rt.frame(0.);
+    let click = |rt: &mut rune::Runtime<DesktopAppState<FakeHandler>>, key| {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    };
+    let hotkey = |rt: &mut rune::Runtime<DesktopAppState<FakeHandler>>, action| {
+        rt.update(move |s, tx| {
+            s.handler.shortcut = Some(action);
+            assert!(views::desktop_poll(s, 0., tx));
+        });
+        rt.frame(0.016);
+    };
+    click(&mut rt, "island-hotkeys");
+    click(&mut rt, "island-shortcut-record-2");
+    hotkey(&mut rt, ShellAction::CaptureRegion);
+    assert!(rt.state.handler.actions.is_empty());
+    assert!(rt.find("island-draft-2").is_some());
+    rt.key(rune::Key::Enter.into());
+    rt.frame(0.016);
+    assert!(rt.find("island-error-2").is_some());
+    hotkey(&mut rt, ShellAction::ToggleIsland);
+    assert!(rt.state.handler.actions.is_empty());
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.016);
+    assert!(rt.find("shortcut-list").is_some());
+    assert!(rt.find("island-draft-2").is_none());
+    click(&mut rt, "island-shortcut-record-2");
+    rt.window_focus(false);
+    rt.frame(0.016);
+    assert!(rt.find("island-recording-2").is_none());
+    hotkey(&mut rt, ShellAction::CaptureRegion);
+    assert_eq!(rt.state.handler.actions, [ShellAction::CaptureRegion]);
+}
+
 #[test]
 fn shell_reduces_queued_actions_through_the_handler() {
     let mut state = DesktopAppState::new(FakeHandler::default());

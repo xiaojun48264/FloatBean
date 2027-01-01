@@ -266,15 +266,18 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
         )
 }
 
+fn showing_preferences<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> bool {
+    state.preferences.open
+        && !state.locked
+        && state.capture_failure.is_none()
+        && state.confirm.is_none()
+}
+
 pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
     cx: &mut Cx<DesktopAppState<H>>,
 ) -> El {
-    if state.preferences.open
-        && !state.locked
-        && state.capture_failure.is_none()
-        && state.confirm.is_none()
-    {
+    if showing_preferences(state) {
         cx.set_titlebar(rune::Titlebar::new(48.).controls(false));
         return crate::preferences::view(state);
     }
@@ -697,14 +700,20 @@ pub(super) fn desktop_poll<H: DesktopCommandHandler>(
     tx: &mut Tx,
 ) -> bool {
     state.ticks = state.ticks.saturating_add(1);
+    let mut recorded = false;
     while let Some(action) = state.handler.poll_shortcut() {
-        if action == ShellAction::ToggleIsland {
+        if state.is_visible()
+            && showing_preferences(state)
+            && state.preferences.record_registered(action)
+        {
+            recorded = true;
+        } else if action == ShellAction::ToggleIsland {
             state.activate_island();
         } else {
             state.enqueue(action);
         }
     }
-    let changed = state.drain_commands();
+    let changed = state.drain_commands() || recorded;
     state.sync_interface_font(tx);
     if state.take_quit_requested() {
         tx.quit();

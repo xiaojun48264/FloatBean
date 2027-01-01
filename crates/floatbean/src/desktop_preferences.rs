@@ -229,7 +229,7 @@ impl DesktopPreferences {
                     .map_err(|e| {
                         match e {
                             BindingError::Conflict => "该组合已被占用，请换一个",
-                            BindingError::Invalid => "请输入修饰键与一个字母或数字",
+                            BindingError::Invalid => "组合键无效，请重新录制",
                             BindingError::Unavailable => "快捷键服务不可用",
                         }
                         .to_owned()

@@ -18,10 +18,16 @@ enum Menu {
     Placement,
     Font,
 }
-struct Feedback {
+
+#[derive(Default)]
+struct ShortcutField {
+    draft: Option<Shortcut>,
+    feedback: Option<Result<(), String>>,
+}
+
+struct Recording {
     action: ShortcutAction,
-    text: String,
-    result: Result<(), String>,
+    held: rune::Mods,
 }
 
 pub(crate) struct PreferencesUi {
@@ -33,8 +39,8 @@ pub(crate) struct PreferencesUi {
     pub update: UpdateStatus,
     menu: Option<Menu>,
     shortcuts: bool,
-    fields: [TextEdit; 4],
-    feedback: Option<Feedback>,
+    fields: [ShortcutField; 4],
+    recording: Option<Recording>,
     drag_ms: Option<u64>,
     pub(super) font_query: TextEdit,
     pub(super) font_catalog: Option<Vec<String>>,
@@ -61,7 +67,7 @@ impl PreferencesUi {
             menu: None,
             shortcuts: false,
             fields: Default::default(),
-            feedback: None,
+            recording: None,
             drag_ms: None,
             font_query: TextEdit::default(),
             font_catalog: None,
@@ -79,16 +85,9 @@ impl PreferencesUi {
         self.font_catalog = Some(general::collect_font_catalog(fonts));
     }
 
-    fn refresh_field(&mut self, action: ShortcutAction) {
-        let field = TextEdit::new(self.current(action).unwrap_or_default());
-        self.fields[action as usize] = field;
-    }
-
     fn open_shortcuts(&mut self) {
-        self.feedback = None;
-        for action in ShortcutAction::ALL {
-            self.refresh_field(action);
-        }
+        self.fields = Default::default();
+        self.recording = None;
         self.menu = None;
         self.shortcuts = true;
     }
@@ -106,7 +105,7 @@ impl PreferencesUi {
         }
         if std::mem::take(&mut self.shortcuts) {
             self.fields = Default::default();
-            self.feedback = None;
+            self.recording = None;
             return true;
         }
         false
@@ -124,13 +123,10 @@ impl PreferencesUi {
 
     fn field_status(&self, action: ShortcutAction) -> El {
         let index = action as usize;
-        let draft = &self.fields[index].text;
+        let field = &self.fields[index];
         let current = self.current(action);
-        if let Some(message) = &self.feedback
-            && message.action == action
-            && message.text == *draft
-        {
-            return match &message.result {
+        if let Some(result) = &field.feedback {
+            return match result {
                 Ok(()) => label(
                     if current.is_some() {
                         "已保存"
@@ -146,13 +142,21 @@ impl PreferencesUi {
                     .color(Color::srgb(0xAB341D)),
             };
         }
-        if current.unwrap_or_default() != draft {
+        if field.draft.is_some() {
             return label(
-                format!("未保存 · 原设置 {}", current.unwrap_or("已停用")),
+                format!(
+                    "未保存 · 原设置 {}",
+                    current.unwrap_or("已停用").replace("Meta", "Win")
+                ),
                 13.,
             )
             .key(format!("island-draft-{index}"))
             .color(Color::srgb(0x6B4B12));
+        }
+        if self.is_recording(action) {
+            return label("正在录制", 13.)
+                .key(format!("island-recording-{index}"))
+                .color(accent());
         }
         el()
     }
@@ -174,9 +178,9 @@ fn bind<H: DesktopCommandHandler>(
     s: &mut DesktopAppState<H>,
     action: ShortcutAction,
     value: Option<String>,
-) {
+) -> bool {
     // Registration errors belong to this row, not the persistent host notice.
-    // Keep the draft editable and leave the actual value untouched on failure.
+    // Keep the recorded draft and leave the actual value untouched on failure.
     let mut next = s.preferences.value.clone();
     *binding(&mut next.hotkeys, action) = value;
     let unchanged = next == s.preferences.value;
@@ -184,31 +188,18 @@ fn bind<H: DesktopCommandHandler>(
         .validate()
         .map_err(|_| "该组合已被占用，请换一个".to_owned())
         .and_then(|()| s.apply_preferences(next));
-    if result.is_ok() {
-        s.preferences.refresh_field(action);
-        if unchanged && !s.preferences.notice.is_empty() {
-            s.preferences.feedback = None;
-            return;
+    let field = &mut s.preferences.fields[action as usize];
+    match result {
+        Ok(()) => {
+            field.draft = None;
+            field.feedback = (!unchanged || s.preferences.notice.is_empty()).then_some(Ok(()));
+            true
+        }
+        Err(error) => {
+            field.feedback = Some(Err(error));
+            false
         }
     }
-    s.preferences.feedback = Some(Feedback {
-        action,
-        text: s.preferences.fields[action as usize].text.clone(),
-        result,
-    });
-}
-
-fn save_binding<H: DesktopCommandHandler>(s: &mut DesktopAppState<H>, action: ShortcutAction) {
-    let field = &s.preferences.fields[action as usize];
-    let Ok(key) = Shortcut::parse(&field.text) else {
-        s.preferences.feedback = Some(Feedback {
-            action,
-            text: field.text.clone(),
-            result: Err("请输入修饰键及一个字母或数字，如 Alt+Shift+Q".into()),
-        });
-        return;
-    };
-    bind(s, action, Some(key.to_string()));
 }
 
 fn muted() -> Color {
