@@ -14,6 +14,8 @@ use fb_image::{
 use fb_ui::{DesktopSurface, DesktopSurfaceBridge};
 
 use crate::editor::{StickerCopy, save_selected};
+#[cfg(windows)]
+mod scroll;
 
 /// A deterministic capture adapter used by the desktop runtime until the Windows frame source
 /// is installed. It exercises the same capture, editor, and composition contracts without
@@ -323,6 +325,13 @@ pub struct CaptureRuntime {
     pub(crate) next_capture: u64,
     pub(crate) last_receipt: Option<RuntimeCaptureReceipt>,
     pub(crate) frozen_frame: Option<DesktopFrame>,
+    pub(crate) snap_windows: Arc<[fb_ui::SnapWindow]>,
+    #[cfg(windows)]
+    pub(crate) windows: Vec<fb_win::CaptureWindow>,
+    #[cfg(windows)]
+    pub(crate) scrolling: Option<scroll::ScrollSession>,
+    pub(crate) long_crop: Option<RectPx>,
+    pub(crate) scroll_error: Option<&'static str>,
     pub(crate) capture_intent: fb_ui::CaptureIntent,
     pub(crate) display_id: Option<u64>,
     pub(crate) display_extent: (u32, u32),
@@ -399,6 +408,13 @@ impl Default for CaptureRuntime {
             next_capture: 1,
             last_receipt: None,
             frozen_frame: None,
+            snap_windows: Arc::default(),
+            #[cfg(windows)]
+            windows: Vec::new(),
+            #[cfg(windows)]
+            scrolling: None,
+            long_crop: None,
+            scroll_error: None,
             processed_request: 0,
             history_completed: 0,
             draft_receipt: None,
@@ -548,6 +564,15 @@ impl CaptureRuntime {
     }
 
     fn zeroize_all_buffers(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(s) = self.scrolling.take() {
+                s.permit.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.long_crop = None;
+        self.scroll_error = None;
+        self.clear_windows();
         self.purge_language_caches();
         if let Some(mut frame) = self.frozen_frame.take() {
             frame.zeroize();
@@ -582,6 +607,12 @@ impl CaptureRuntime {
         self.stale_translation_revision = None;
         self.redactions_committed = false;
         self.zeroize_all_buffers();
+    }
+
+    pub(crate) fn clear_windows(&mut self) {
+        self.snap_windows = Arc::default();
+        #[cfg(windows)]
+        self.windows.clear();
     }
 
     pub(crate) fn restore_capture_surfaces(&mut self) {
@@ -719,6 +750,10 @@ impl CaptureRuntime {
     }
 
     pub fn select(&mut self, revision: Revision, rect: RectPx) -> Result<(), fb_image::EditError> {
+        #[cfg(windows)]
+        if self.scrolling.is_some() {
+            return Err(fb_image::EditError::Cancelled);
+        }
         if let Some(frame) = self.frozen_frame.as_ref() {
             let expected = self
                 .current_revision()
@@ -739,6 +774,7 @@ impl CaptureRuntime {
                 return Err(fb_image::EditError::OutOfBounds);
             }
             let mut frame = self.frozen_frame.take().unwrap();
+            self.clear_windows();
             let rgba8 = std::mem::take(&mut frame.rgba8);
             self.crop_origin = (rect.x, rect.y);
             self.purge_language_caches();
@@ -1073,6 +1109,16 @@ impl CaptureRuntime {
         self.crop_origin = (0, 0);
         self.redactions_committed = false;
         if require_selection || self.backend_status != CaptureBackendStatus::OfflineMemory {
+            #[cfg(windows)]
+            if matches!(self.frames, RuntimeCaptureFrames::Windows(_)) {
+                self.windows = fb_win::CaptureWindow::visible(target.rect_px);
+                self.snap_windows = self
+                    .windows
+                    .iter()
+                    .copied()
+                    .map(|w| fb_ui::SnapWindow::new(w.bounds, move || w.controls()))
+                    .collect();
+            }
             self.frozen_frame = Some(frame);
             self.active_capture = Some(capture_id);
             self.active_hidden = hidden;

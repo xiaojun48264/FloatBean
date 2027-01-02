@@ -143,6 +143,185 @@ pub struct AnnotationStyle {
 }
 
 impl AnnotationStyle {
+    /// Keep the whole badge inside the crop, even for clicks on its last pixel.
+    pub fn number_rect(self, center: (i32, i32), bounds: crate::RectPx, dpi: u32) -> crate::RectPx {
+        let diameter = ((self.thickness.metrics(dpi).font_px * 1.6).round() as u32)
+            .min(bounds.width)
+            .min(bounds.height);
+        let axis = |c: i32, start: i32, size: u32| {
+            (c - (diameter / 2) as i32).clamp(start, start + (size - diameter) as i32)
+        };
+        crate::RectPx::new(
+            axis(center.0, bounds.x, bounds.width),
+            axis(center.1, bounds.y, bounds.height),
+            diameter,
+            diameter,
+        )
+    }
+
+    pub fn resize_number(self, r: crate::RectPx, bounds: crate::RectPx, dpi: u32) -> crate::RectPx {
+        self.number_rect(
+            (r.x + (r.width / 2) as i32, r.y + (r.height / 2) as i32),
+            bounds,
+            dpi,
+        )
+    }
+
+    /// A small self-contained raster shared by Rune and PNG/clipboard rendering.
+    /// The decimal outlines are independent of installed fonts and text fallback.
+    pub fn number_pixels(self, number: usize, diameter: u32) -> Vec<u8> {
+        const DIGITS: [&[(u8, u8)]; 10] = [
+            &[
+                (3, 0),
+                (7, 0),
+                (9, 2),
+                (10, 5),
+                (10, 11),
+                (9, 14),
+                (7, 16),
+                (3, 16),
+                (1, 14),
+                (0, 11),
+                (0, 5),
+                (1, 2),
+                (3, 0),
+            ],
+            &[(1, 3), (6, 0), (6, 16)],
+            &[
+                (0, 3),
+                (2, 1),
+                (4, 0),
+                (7, 0),
+                (9, 1),
+                (10, 4),
+                (9, 7),
+                (0, 16),
+                (10, 16),
+            ],
+            &[
+                (0, 2),
+                (3, 0),
+                (7, 0),
+                (10, 2),
+                (10, 5),
+                (8, 7),
+                (4, 8),
+                (8, 8),
+                (10, 10),
+                (10, 13),
+                (8, 15),
+                (6, 16),
+                (3, 16),
+                (0, 14),
+            ],
+            &[(8, 16), (8, 0), (0, 11), (11, 11)],
+            &[
+                (10, 0),
+                (1, 0),
+                (0, 8),
+                (3, 6),
+                (7, 6),
+                (10, 9),
+                (10, 13),
+                (7, 16),
+                (3, 16),
+                (0, 14),
+            ],
+            &[
+                (9, 1),
+                (7, 0),
+                (4, 0),
+                (1, 3),
+                (0, 7),
+                (0, 12),
+                (2, 15),
+                (5, 16),
+                (8, 15),
+                (10, 12),
+                (10, 9),
+                (8, 7),
+                (5, 6),
+                (2, 7),
+                (0, 10),
+            ],
+            &[(0, 0), (10, 0), (3, 16)],
+            &[
+                (5, 7),
+                (1, 5),
+                (1, 2),
+                (3, 0),
+                (7, 0),
+                (9, 2),
+                (9, 5),
+                (5, 7),
+                (1, 9),
+                (0, 11),
+                (0, 13),
+                (3, 16),
+                (7, 16),
+                (10, 13),
+                (10, 11),
+                (9, 9),
+                (5, 7),
+            ],
+            &[
+                (1, 15),
+                (3, 16),
+                (6, 16),
+                (9, 13),
+                (10, 9),
+                (10, 4),
+                (8, 1),
+                (5, 0),
+                (2, 1),
+                (0, 4),
+                (0, 7),
+                (2, 9),
+                (5, 10),
+                (8, 9),
+                (10, 6),
+            ],
+        ];
+        let n = diameter.min(160) as usize;
+        let radius = n as f32 / 2.;
+        let mut pixels = vec![0; n * n * 4];
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let d = ((i % n) as f32 + 0.5 - radius).hypot((i / n) as f32 + 0.5 - radius);
+            p.copy_from_slice(&self.color.rgba());
+            p[3] = ((radius + 0.5 - d).clamp(0., 1.) * 255.).round() as u8;
+        }
+        let label = number.to_string();
+        let unit = (n as f32 / 35.).min(n as f32 * 0.77 / (label.len() * 16 - 3) as f32);
+        let ink = if self.color == AnnotationColor::WHITE {
+            AnnotationColor::INK
+        } else {
+            AnnotationColor::WHITE
+        };
+        for (index, digit) in label.bytes().enumerate() {
+            let x0 = radius + (16. * index as f32 - 8. * label.len() as f32 + 3.) * unit;
+            let pos = |(x, y): (u8, u8)| (x0 + x as f32 * unit, radius + (y as f32 - 8.) * unit);
+            for segment in DIGITS[(digit - b'0') as usize].windows(2) {
+                let (x, y) = pos(segment[0]);
+                let (u, v) = pos(segment[1]);
+                let (dx, dy) = (u - x, v - y);
+                let pad = 1.65 * unit + 0.5;
+                for py in (y.min(v) - pad) as usize..n.min((y.max(v) + pad).ceil() as usize) {
+                    for px in (x.min(u) - pad) as usize..n.min((x.max(u) + pad).ceil() as usize) {
+                        let (a, b) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
+                        let t = ((a * dx + b * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+                        let coverage = (pad - (a - dx * t).hypot(b - dy * t)).clamp(0., 1.);
+                        let i = (py * n + px) * 4;
+                        for (ch, c) in ink.rgba()[..3].iter().enumerate() {
+                            let old = pixels[i + ch] as f32;
+                            pixels[i + ch] = (old + (*c as f32 - old) * coverage).round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+        pixels
+    }
+
     pub const fn new(color: AnnotationColor, thickness: AnnotationThickness) -> Self {
         Self {
             color,

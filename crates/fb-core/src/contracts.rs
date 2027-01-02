@@ -473,6 +473,14 @@ pub struct RectPx {
     pub width: u32,
     pub height: u32,
 }
+
+/// A visible accessibility node in a frozen window. Parents precede children;
+/// `None` refers to the window itself. No text or native handles are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlBounds {
+    pub rect: RectPx,
+    pub parent: Option<usize>,
+}
 impl RectPx {
     pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
         Self {

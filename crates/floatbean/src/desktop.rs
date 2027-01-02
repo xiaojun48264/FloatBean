@@ -612,7 +612,9 @@ impl fb_ui::DesktopCommandHandler for RuntimeDesktopHandler {
             if !self.editor_queue.is_empty() {
                 self.pump_editor();
                 if self.in_flight.is_some() {
-                    self.unsaved = true;
+                    // Scroll controls can be queued in bursts before a crop
+                    // exists. They never constitute an unsaved annotation.
+                    self.unsaved = snapshot.scrolling.is_none();
                     return None;
                 }
             }
@@ -874,6 +876,11 @@ pub(crate) fn runtime_worker(
 
         if epoch != privacy_epoch.load(Ordering::Acquire) {
             continue;
+        }
+        #[cfg(windows)]
+        if !suspended && runtime.capture.tick_scroll() {
+            publish_editor_snapshot(&runtime, &editor_snapshot, &privacy_epoch, epoch);
+            wake_runtime(&wake);
         }
         for event in runtime.poll_language_events() {
             // The desktop only checks file sizes at launch. Honor the worker's

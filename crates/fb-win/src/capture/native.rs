@@ -34,6 +34,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::core::Interface;
+mod scroll;
+pub use scroll::WindowStream;
 
 #[derive(Debug)]
 struct OutputCapture {
@@ -781,10 +783,7 @@ fn monitor_frame(
     deadline: std::time::Instant,
 ) -> Result<DesktopFrame, CaptureError> {
     use windows::{
-        Graphics::{
-            Capture::*,
-            DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
-        },
+        Graphics::Capture::*,
         Win32::System::WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
     };
     output.validate()?;
@@ -811,35 +810,7 @@ fn monitor_frame(
     {
         return Err(CaptureError::TopologyChanged);
     }
-    let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice =
-        output.device.cast().map_err(classify)?;
-    let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-        .and_then(|v| v.cast())
-        .map_err(classify)?;
-    let pool = if color_profile.is_hdr() {
-        Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &device,
-            DirectXPixelFormat::R16G16B16A16Float,
-            1,
-            size,
-        )
-        .or_else(|_| {
-            Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                1,
-                size,
-            )
-        })
-    } else {
-        Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            1,
-            size,
-        )
-    }
-    .map_err(classify)?;
+    let pool = scroll::frame_pool(output, color_profile, size, 1).map_err(classify)?;
     let session = pool.CreateCaptureSession(&item).map_err(classify)?;
     let result = (|| {
         session.SetIsCursorCaptureEnabled(false).map_err(classify)?;

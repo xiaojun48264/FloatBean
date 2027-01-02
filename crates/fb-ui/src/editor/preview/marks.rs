@@ -88,7 +88,7 @@ fn handle(
             let (a, b) = (distance(p, start), distance(p, end));
             (a.min(b) <= slop).then_some(if a < b { Part::Tail } else { Part::Tip })
         }
-        PreviewGeometry::Brush(_) => None,
+        PreviewGeometry::Brush(_) | PreviewGeometry::Number(_) => None,
         _ => resize_grips(selected && !mark.is_text())
             .map(|(x, y)| {
                 let (a, b) = grip_center(mark.rect, (x, y), stroke);
@@ -107,6 +107,7 @@ fn body(mark: &PreviewAnnotation, p: Local, slop: f32, dpi: u32) -> bool {
     let m = mark.style.thickness.metrics(dpi);
     let edge = slop + m.rect_border_px;
     match &mark.geometry {
+        PreviewGeometry::Number(_) => (x - w * 0.5).hypot(y - h * 0.5) <= w * 0.5 + slop,
         PreviewGeometry::Rectangle => {
             let d = x.min(w - x).min(y).min(h - y);
             d >= -slop && d <= edge
@@ -454,6 +455,11 @@ pub(super) fn render(
                 style,
             },
             PreviewGeometry::Ellipse => LiveAnnotation::Ellipse { rect: r, style },
+            PreviewGeometry::Number(number) => LiveAnnotation::Number {
+                rect: r,
+                number: *number,
+                style,
+            },
             PreviewGeometry::Text(value) => LiveAnnotation::Text {
                 rect: r,
                 style,
@@ -470,6 +476,22 @@ pub(super) fn render(
         }
         let to_grid = |p: Point| [inset + p.0 as f32 * scale, p.1 as f32 * scale];
         match &shape {
+            LiveAnnotation::Number { .. } => {
+                grid = grid.child(
+                    el().key(format!("number-ring-{}", m.id))
+                        .absolute(x - 2., y - 2.)
+                        .size(w + 4., h + 4.)
+                        .radius(w * 0.5 + 2.)
+                        .border(
+                            1.5,
+                            if selected {
+                                theme::hud_mint()
+                            } else {
+                                Color::WHITE
+                            },
+                        ),
+                );
+            }
             LiveAnnotation::Rectangle { .. } | LiveAnnotation::Ellipse { .. } => {
                 let ellipse = matches!(shape, LiveAnnotation::Ellipse { .. });
                 let stroke = outline_width(r, style, s.display_scale_percent, scale, ellipse);

@@ -72,9 +72,15 @@ impl Drop for PhysicalCoordinates {
 }
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod windows_at_capture;
+#[cfg(windows)]
+pub use windows_at_capture::CaptureWindow;
 
 #[cfg(windows)]
 pub use native::NativeFrameSource;
+#[cfg(windows)]
+pub use native::WindowStream;
 
 #[cfg(windows)]
 pub(crate) use native::query_monitor_dpi;

@@ -17,6 +17,71 @@ use std::sync::{
 use std::time::Duration;
 
 #[test]
+fn number_styles_and_renumbering_survive_move_delete_history_and_flattening() {
+    use fb_core::{AnnotationColor, AnnotationStyle, AnnotationThickness};
+    let mut runtime = startup();
+    runtime.capture.capture(Revision::new(1)).unwrap();
+    for x in [4, 48, 100] {
+        handle_editor_command(
+            &mut runtime,
+            EditorCommand::ApplyAnnotation {
+                tool: EditorTool::Number,
+                rect: RectPx::new(x, 22, 32, 32),
+            },
+        );
+    }
+    let ids: Vec<_> = runtime
+        .capture
+        .editor()
+        .unwrap()
+        .annotations()
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let verify = |runtime: &Runtime, number, x: usize| {
+        let rendered = runtime.capture.last_composite().unwrap().rgba8();
+        let badge = AnnotationStyle::default().number_pixels(number, 32);
+        for row in 5..27 {
+            let dst = (160 * (row + 22) + x + 5) * 4;
+            let src = (row * 32 + 5) * 4;
+            assert_eq!(&rendered[dst..dst + 22 * 4], &badge[src..src + 22 * 4]);
+        }
+    };
+    verify(&runtime, 3, 100);
+    handle_editor_command(&mut runtime, EditorCommand::DeleteAnnotation(ids[1]));
+    verify(&runtime, 2, 100);
+    handle_editor_command(&mut runtime, EditorCommand::Undo);
+    verify(&runtime, 3, 100);
+    handle_editor_command(&mut runtime, EditorCommand::Redo);
+    verify(&runtime, 2, 100);
+    handle_editor_command(&mut runtime, EditorCommand::MoveAnnotation(ids[2], 111, 22));
+    verify(&runtime, 2, 111);
+    let style = AnnotationStyle::new(AnnotationColor::BLUE, AnnotationThickness::Large);
+    handle_editor_command(
+        &mut runtime,
+        EditorCommand::UpdateAnnotationStyle { id: ids[2], style },
+    );
+    let snapshot = build_editor_snapshot(&runtime);
+    let mark = &snapshot.preview_annotations()[1];
+    assert_eq!(mark.id(), ids[2]);
+    assert_eq!(mark.style(), style);
+    assert_eq!(mark.rect(), RectPx::new(105, 16, 45, 45));
+    let rendered = runtime
+        .capture
+        .confirmed_output(snapshot.revision())
+        .unwrap();
+    assert!(
+        rendered
+            .rgba8()
+            .as_chunks::<4>()
+            .0
+            .contains(&style.color.rgba())
+    );
+    handle_editor_command(&mut runtime, EditorCommand::Undo);
+    verify(&runtime, 2, 111);
+}
+
+#[test]
 fn startup_exposes_current_contract_without_output() {
     let runtime = startup();
     assert_eq!(runtime.identity, CoreIdentity::current());
@@ -837,6 +902,46 @@ fn desktop_handler_captures_region_without_platform_hardware() {
             .iter()
             .any(|status| status == "请拖动框选需要的区域")
     );
+}
+
+#[test]
+fn wheel_burst_and_close_never_require_an_invisible_discard_dialog() {
+    let mut handler = RuntimeDesktopHandler::new(startup());
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let real = handler.commands.replace(sender);
+    let capture = CaptureId::new(19);
+    let revision = Revision::new(3);
+    handler.current_preview = Some((capture, revision, Arc::new(AtomicBool::new(true))));
+    for _ in 0..2 {
+        assert!(
+            handler
+                .dispatch_editor(EditorCommand::Scroll(fb_ui::ScrollAction::Step {
+                    upward: false
+                }))
+                .committed
+        );
+    }
+    let (_, RuntimeCommand::Editor { request, .. }) = receiver.try_recv().unwrap() else {
+        panic!("expected scroll")
+    };
+    let mut snapshot = fb_ui::EditorSnapshot::new(160, 160, revision);
+    snapshot.capture_id = capture;
+    snapshot.selecting = true;
+    snapshot.processed_request = request;
+    snapshot.set_screenshot_available(true);
+    snapshot.scrolling = Some(fb_ui::ScrollPreview {
+        crop: RectPx::new(0, 0, 160, 160),
+        auto_crop: true,
+        automatic: false,
+        upward: false,
+        status: "滚动",
+    });
+    *handler.editor_snapshot.lock().unwrap() = Some(snapshot);
+    assert!(handler.editor_snapshot().is_none());
+    assert!(!handler.has_unsaved_editor());
+    assert!(handler.dispatch_editor(EditorCommand::Cancel).committed);
+    assert!(handler.current_preview.is_none());
+    handler.commands = real;
 }
 
 #[test]

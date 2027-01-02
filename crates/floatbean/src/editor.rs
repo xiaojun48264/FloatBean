@@ -37,6 +37,34 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.display_scale_percent = runtime.capture.display_scale_percent;
         snapshot.crop_origin = runtime.capture.crop_origin;
         snapshot.selecting = true;
+        snapshot.snap_windows = runtime.capture.snap_windows.clone();
+        snapshot.scroll_error = runtime.capture.scroll_error;
+        #[cfg(windows)]
+        {
+            snapshot.can_scroll = !runtime.capture.windows.is_empty()
+                && frame.status == fb_image::FrameStatus::Ready
+                && snapshot.intent == fb_ui::CaptureIntent::Screenshot;
+            snapshot.scrolling = runtime.capture.scrolling.as_ref().map(|s| s.preview);
+            snapshot.scroll_viewport = runtime
+                .capture
+                .scrolling
+                .as_ref()
+                .and_then(|s| s.viewport());
+            snapshot.scroll_permit = runtime.capture.scrolling.as_ref().map(|s| s.permit.clone());
+            snapshot.scroll_shield_ready = runtime
+                .capture
+                .scrolling
+                .as_ref()
+                .and_then(|s| s.shield_receipt());
+            snapshot.scroll_input_blocked = runtime
+                .capture
+                .scrolling
+                .as_ref()
+                .is_some_and(|s| s.input_blocked());
+        }
+        if let Some(crop) = runtime.capture.long_crop {
+            snapshot.set_long_crop(crop);
+        }
         snapshot.processed_request = runtime.capture.processed_request;
         snapshot.history_completed = runtime.capture.history_completed;
         snapshot.draft_receipt = runtime.capture.draft_receipt;
@@ -60,6 +88,7 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
     snapshot.display_extent = runtime.capture.display_extent;
     snapshot.display_scale_percent = runtime.capture.display_scale_percent;
     snapshot.crop_origin = runtime.capture.crop_origin;
+    snapshot.long_image = runtime.capture.long_crop.is_some();
     snapshot.overlay_blocks = runtime.capture.overlay_blocks.clone();
     snapshot.show_translation_overlay = runtime.capture.show_translation_overlay;
     if !runtime.capture.overlay_blocks.is_empty()
@@ -99,6 +128,7 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
         snapshot.set_preview_pixels(background);
         snapshot.set_redaction_rects(editor.redaction_rects().collect());
     }
+    let mut number = 0;
     let annotations = editor
         .annotations()
         .iter()
@@ -108,6 +138,10 @@ pub(super) fn build_editor_snapshot(runtime: &Runtime) -> EditorSnapshot {
             let start = (r.x, r.y);
             let end = (r.x + r.width as i32 - 1, r.y + r.height as i32 - 1);
             let geometry = match &annotation.kind {
+                AnnotationKind::Number => {
+                    number += 1;
+                    G::Number(number)
+                }
                 AnnotationKind::Rectangle => G::Rectangle,
                 AnnotationKind::Ellipse => G::Ellipse,
                 AnnotationKind::Text(text) => G::Text(text.clone()),
@@ -281,6 +315,7 @@ fn apply_annotation(
         return "标注区域为空".into();
     }
     let kind = match tool {
+        EditorTool::Number => Some(AnnotationKind::Number),
         EditorTool::Arrow => Some(AnnotationKind::Arrow),
         EditorTool::Rectangle => Some(AnnotationKind::Rectangle),
         EditorTool::Ellipse => Some(AnnotationKind::Ellipse),
@@ -391,10 +426,17 @@ pub(super) fn handle_editor_command_with_auth(
         runtime.capture.cancel_editor();
         return "显示器已变更，请重新取景".into();
     }
+    #[cfg(windows)]
+    if runtime.capture.scrolling.is_some()
+        && !matches!(command, EditorCommand::Scroll(_) | EditorCommand::Cancel)
+    {
+        return "请先完成长截图".into();
+    }
     if runtime.capture.frozen_frame.is_some()
         && !matches!(
             command,
             EditorCommand::Select(_)
+                | EditorCommand::Scroll(_)
                 | EditorCommand::CommitDraft(_)
                 | EditorCommand::CommitSelection { .. }
                 | EditorCommand::Cancel
@@ -405,6 +447,10 @@ pub(super) fn handle_editor_command_with_auth(
         return "请先框选需要的区域".into();
     }
     match command {
+        #[cfg(windows)]
+        EditorCommand::Scroll(action) => runtime.capture.scroll_action(action),
+        #[cfg(not(windows))]
+        EditorCommand::Scroll(_) => "当前平台不支持长截图".into(),
         EditorCommand::CommitDraft(draft) => {
             let token = draft.token;
             let committed = commit_draft(&mut runtime.capture, revision, draft).ok();
@@ -605,7 +651,7 @@ pub(super) fn handle_editor_command_with_auth(
                         );
                         editor.edit_text(id, rect, value.clone(), style)
                     } else {
-                        editor.update_annotation_style(id, style)
+                        editor.update_annotation_style_at_scale(id, style, scale)
                     }
                 }
                 _ => editor.remove_annotation(id),

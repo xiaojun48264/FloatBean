@@ -1,8 +1,7 @@
 //! Rune-backed desktop shell.
 //!
-//! The shell owns the event loop, tray lifetime, global shortcut registrations, and the small
-//! visible status window. Product code supplies a command handler so Rune remains isolated at the
-//! UI boundary.
+//! The shell owns the event loop, tray, shortcuts and the shared window for settings,
+//! translation and prompts. The screenshot editor has its own overlay.
 
 use crate::sticker::{self, Board, Event, StickerExport};
 use rune::{AppHandle, OverlaySpec, Tx};
@@ -220,11 +219,8 @@ pub struct DesktopAppState<H: DesktopCommandHandler> {
     locked: bool,
     pending: std::collections::VecDeque<ShellAction>,
     capture_failure: Option<CaptureFailure>,
-    failure_revealed_shell: bool,
     pub(crate) confirm: Option<DesktopConfirm>,
-    confirm_revealed_shell: bool,
     status: String,
-    ticks: u64,
     shell: ShellState,
     editor: Option<RuneEditorSurface>,
     visible: bool,
@@ -259,14 +255,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             locked: false,
             pending: std::collections::VecDeque::new(),
             capture_failure: None,
-            failure_revealed_shell: false,
             confirm: None,
-            confirm_revealed_shell: false,
             status: "浮豆已启动，等待快捷键或托盘命令".to_owned(),
-            ticks: 0,
             shell: ShellState::default(),
             editor: None,
-            visible: true,
+            visible: false,
             quit_requested: false,
             command_wake: None,
             show_callback: None,
@@ -328,10 +321,6 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         &self.status
     }
 
-    pub fn tick_count(&self) -> u64 {
-        self.ticks
-    }
-
     pub fn set_waker(&mut self, waker: DesktopWake) {
         self.command_wake = Some(waker.clone());
         self.handler.set_waker(waker);
@@ -381,11 +370,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     pub(crate) fn open_update_check(&mut self, tx: &mut Tx) {
-        if self.locked || !self.hidden.is_empty() || self.confirm.is_some() {
+        if !self.can_activate_main() || self.confirm.is_some() {
             return;
         }
         self.capture_failure = None;
-        self.open_preferences();
+        self.restore();
         while self.preferences.back() {}
         tx.scroll_into_view("update-card");
         if matches!(
@@ -402,9 +391,44 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.visible
     }
 
-    /// Mark the app visible after an external AppHandle::show call.
-    pub fn mark_visible(&mut self) {
+    fn has_main_content(&self) -> bool {
+        self.preferences.open
+            || self.panel.open
+            || self.confirm.is_some()
+            || self.capture_failure.is_some()
+    }
+
+    fn can_activate_main(&self) -> bool {
+        !self.locked && self.hidden.is_empty() && !self.editor_visible()
+    }
+
+    fn main_on_screen(&self) -> bool {
+        self.visible
+            && self
+                .surface_bridge
+                .as_ref()
+                .and_then(|bridge| bridge.main_visible.lock().unwrap().clone())
+                .is_none_or(|visible| visible())
+    }
+
+    // A tray activation token and an ordinary reopen must select the same
+    // content before the host makes the window visible. Keep prompts on top.
+    fn prepare_activation(&mut self) -> bool {
+        if !self.can_activate_main() {
+            return false;
+        }
+        if self.confirm.is_none() && self.capture_failure.is_none() {
+            if !self.preferences.open {
+                self.handler.overlay_focus(OverlayFocus::Remember);
+                while self.preferences.back() {}
+            }
+            self.panel.open = false;
+            self.preferences.open = true;
+        }
+        self.resume_main_window = false;
+        self.shell.open_editor();
         self.visible = true;
+        true
     }
 
     /// Hide the app and clear keyboard focus before returning Esc to the foreground app.
@@ -427,17 +451,27 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
     }
 
-    /// Restore the app from a tray or shortcut command and request native visibility.
+    /// Open the main window at settings, preserving any pending prompt.
     pub fn restore(&mut self) {
+        if self.prepare_activation() {
+            self.show_main_window();
+        }
+    }
+
+    fn reveal_card(&mut self) {
         if self.locked || !self.hidden.is_empty() {
             return;
         }
-        self.resume_main_window = false;
         self.shell.open_editor();
         self.show_main_window();
     }
 
     fn show_main_window(&mut self) {
+        // A capture can invalidate the translation that originally occupied
+        // this window. A deferred restore must never open an empty window.
+        if !self.has_main_content() {
+            return;
+        }
         self.visible = true;
         if let Some(callback) = self.show_callback.as_ref() {
             callback();
@@ -494,8 +528,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             request.respond(Err("会话已锁定".into()));
             return;
         }
-        if surface == DesktopSurface::MainWindow
-            && self.visible
+        // A system close or a queued hide may have already hidden the host.
+        // Only remember a window that was actually on screen before capture.
+        let main_visible = surface == DesktopSurface::MainWindow && self.main_on_screen();
+        if main_visible
             && views::showing_preferences(self)
             && !self.preferences.value.capture.hide_windows_during_capture
         {
@@ -506,7 +542,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         let hide_island = self.preferences.value.island.hide_during_capture;
         let visible = match surface {
-            DesktopSurface::MainWindow => self.visible,
+            DesktopSurface::MainWindow => main_visible,
             DesktopSurface::Island => hide_island && self.island_visible(),
             DesktopSurface::Editor => false,
             DesktopSurface::Stickers => self.stickers.count() > 0 || self.panel.pinned,
@@ -595,7 +631,6 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.status.clear();
             self.capture_failure = None;
             self.confirm = None;
-            self.confirm_revealed_shell = false;
             self.selection_pending = false;
             self.panel.clear();
             self.panel.unpin();
@@ -711,11 +746,8 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if self.locked {
             return;
         }
-        if self.confirm.is_none() {
-            self.confirm_revealed_shell = !self.visible;
-        }
         self.confirm = Some(confirm);
-        self.restore();
+        self.reveal_card();
     }
 
     pub(crate) fn dismiss_confirm(&mut self) {
@@ -725,11 +757,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         if matches!(confirm, DesktopConfirm::ReplaceStickerPng { .. }) {
             self.apply_status("已取消保存贴图".into());
         }
-        if std::mem::take(&mut self.confirm_revealed_shell)
-            && !self.preferences.open
-            && !self.panel.open
-            && self.capture_failure.is_none()
-        {
+        if !self.has_main_content() {
             self.hide();
         }
     }
@@ -738,7 +766,6 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
-        let should_hide = std::mem::take(&mut self.confirm_revealed_shell);
         match confirm {
             DesktopConfirm::ExitStickers { .. } => {
                 self.stickers.lock();
@@ -756,14 +783,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 {
                     self.apply_status("贴图输出繁忙，请重试".into());
                 }
-                if should_hide
-                    && !self.preferences.open
-                    && !self.panel.open
-                    && self.capture_failure.is_none()
-                {
-                    self.hide();
-                }
             }
+        }
+        if !self.has_main_content() {
+            self.hide();
         }
     }
 
@@ -833,11 +856,14 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         }
         self.apply_status(failure.message.clone());
         if !self.editor_visible() {
-            if self.capture_failure.is_none() {
-                self.failure_revealed_shell = !self.visible;
-            }
             self.capture_failure = Some(failure);
-            self.restore();
+            self.reveal_card();
+        }
+    }
+
+    fn dismiss_capture_failure(&mut self) {
+        if self.capture_failure.take().is_some() && !self.has_main_content() {
+            self.hide();
         }
     }
 
@@ -849,15 +875,41 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
     }
 
     fn close_translation(&mut self) {
+        let deferred = self.panel.from_editor.is_some() && self.resume_main_window;
         self.selection_pending = false;
         self.islands.clear_activity();
         self.panel.clear();
         self.handler.submit_translation(None);
+        if deferred
+            && self.visible
+            && self.editor_visible()
+            && self.confirm.is_none()
+            && self.capture_failure.is_none()
+        {
+            self.hide();
+        }
+    }
+    fn show_translation(&mut self) {
+        if self.panel.from_editor.is_some()
+            && self.preferences.open
+            && self.editor_visible()
+            && (self.resume_main_window || self.main_on_screen())
+        {
+            // This result borrows the shared window until the editor closes.
+            // Keep the settings page and its current tab underneath it.
+            self.resume_main_window = true;
+        } else {
+            self.preferences.open = false;
+        }
+        self.panel.open = true;
+        self.reveal_card();
     }
     fn dismiss_result(&mut self) {
-        self.close_translation();
         self.handler.overlay_focus(OverlayFocus::ReturnMain);
-        self.hide();
+        self.close_translation();
+        if self.visible {
+            self.hide();
+        }
     }
     fn update_editor_result(&mut self) {
         if let Some((capture, revision)) = self.panel.from_editor
@@ -948,8 +1000,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                         output,
                     });
                     self.panel.from_editor = Some(owner);
-                    self.panel.open = true;
-                    self.restore();
+                    self.show_translation();
                 }
                 changed = true;
                 continue;
@@ -1011,7 +1062,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                 None
             };
             let history = matches!(command, EditorCommand::Undo | EditorCommand::Redo);
-            let selection = matches!(command, EditorCommand::Select(_));
+            let selection = matches!(command, EditorCommand::Select(_) | EditorCommand::Scroll(_));
             let output = command.is_output();
             let dispatch = self.handler.dispatch_editor(command);
             if output
@@ -1131,9 +1182,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
                     continue;
                 }
                 // A retry must not restore the transient error window after capture.
-                if self.capture_failure.take().is_some() && self.failure_revealed_shell {
-                    self.hide();
-                }
+                self.dismiss_capture_failure();
             }
             self.apply_status(dispatch.status);
             if dispatch.committed && action == ShellAction::TranslateSelection {
@@ -1166,8 +1215,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             self.selection_pending = false;
             self.panel.clear();
             self.panel.message = message;
-            self.panel.open = true;
-            self.restore();
+            self.show_translation();
             changed = true;
         }
         if let Some(reply) = self.handler.take_translation()
@@ -1183,6 +1231,10 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
         }
         changed |= self.sync_editor_snapshot();
+        if self.visible && !self.has_main_content() {
+            self.hide();
+            changed = true;
+        }
         self.resume_stickers_if_idle();
         changed
     }

@@ -113,6 +113,7 @@ fn tool_icon_button(
             EditorTool::Ellipse => "椭圆 · 按住 Shift 绘制正圆",
             EditorTool::Arrow => "箭头 · 按住 Shift 按 45° 对齐",
             EditorTool::Text => "文字 · 双击已有文字重新编辑",
+            EditorTool::Number => "序号 · 单击依次编号，删除后自动重排",
             _ => title,
         })
         .focusable(true)
@@ -301,6 +302,12 @@ fn build_floating_toolbar(
             EditorTool::Text,
         ),
         (
+            "editor-tool-number",
+            "序号",
+            "M10 1.5 C21.3 1.5 21.3 18.5 10 18.5 C-1.3 18.5 -1.3 1.5 10 1.5 Z M7.5 8 L10.5 5.8 V14.3 M8 14.3 H13",
+            EditorTool::Number,
+        ),
+        (
             "editor-tool-occlusion",
             "安全擦除",
             theme::ICON_OCCLUDE,
@@ -372,6 +379,28 @@ fn build_floating_toolbar(
         .child(el().size(1., 16.).fill(Color::WHITE.alpha(0.16)))
         .child(el().w(4.));
     width += 9.0;
+
+    if state.can_scroll
+        && let Some(crop) = selecting_crop
+    {
+        bar = bar
+            .child(
+                bar_button(
+                    "editor-long-capture",
+                    "长截图",
+                    "滚动拼接选区内的内容",
+                    58.,
+                    30.,
+                    None,
+                    PillStyle::Elevated,
+                )
+                .on_press(move |s: &mut EditorSnapshot, _: &mut Tx| {
+                    s.scroll_action(ScrollAction::Start(crop))
+                }),
+            )
+            .child(el().w(4.));
+        width += 62.;
+    }
 
     // Language cluster
     let mut feature_group = row().key("editor-translation").center_y().gap(4.);
@@ -526,7 +555,7 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
 
     for (idx, thickness) in fb_core::AnnotationThickness::ALL.into_iter().enumerate() {
         let active = style.thickness == thickness;
-        let label_text = if is_text_context {
+        let label_text = if is_text_context || state.tool() == EditorTool::Number {
             thickness.text_label()
         } else {
             thickness.stroke_label()
@@ -536,7 +565,7 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
             fb_core::AnnotationThickness::Medium => 7.5,
             fb_core::AnnotationThickness::Large => 11.0,
         };
-        let child = if is_text_context {
+        let child = if is_text_context || state.tool() == EditorTool::Number {
             theme::label(
                 label_text,
                 11.5,
@@ -554,7 +583,13 @@ fn build_annotation_style_subbar(state: &EditorSnapshot, is_text_context: bool) 
         };
         let description = format!(
             "{}{label_text}",
-            if is_text_context { "字号" } else { "粗细" }
+            if is_text_context {
+                "字号"
+            } else if state.tool() == EditorTool::Number {
+                "大小"
+            } else {
+                "粗细"
+            }
         );
         bar = bar
             .child(
@@ -1107,6 +1142,9 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
     }
     let layout = compute_layout(state, cx.window_size());
     let (vw, vh) = layout.viewport;
+    if let Some(preview) = state.scrolling {
+        return scroll::view(state, preview, (vw, vh));
+    }
     let valid_text = state.text_valid.load(Ordering::Acquire);
     let has_overlay_or_translation = !state.selecting
         && valid_text
@@ -1164,7 +1202,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
     canvas_layer = add_scrim(
         canvas_layer,
         layout,
-        state.selecting && state.crop.is_none(),
+        state.selecting && layout.selection_rect.is_none(),
     );
 
     // 3. Stable crop outline shared between selecting and editing so the first stroke never
@@ -1195,10 +1233,29 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
     }
 
     root = root.child(canvas_layer);
+    root = state.long_controls(root, layout);
+    if let Some(error) = state.scroll_error
+        && state.crop.is_some()
+    {
+        root = root.child(
+            row().absolute(0., 14.).size(vw, 36.).center().child(
+                el().radius(10.)
+                    .padding(8.)
+                    .fill(theme::hud_surface())
+                    .child(theme::label(error, 12., 550., Color::WHITE)),
+            ),
+        );
+    }
 
     // 4. Before selection is drawn: show sleek top-center hint pill + cancel button only
     if state.selecting && state.crop.is_none() {
-        let hint = if state.intent == CaptureIntent::Translate {
+        let hint = if !state.snap_windows.is_empty() {
+            if state.window_only {
+                "单击选窗口 · 向下滚动选子级 · Tab 识别控件 · Ctrl+A 全屏 · C 取色"
+            } else {
+                "滚轮上选父级、下选子级 · Tab 选窗口 · 拖动框选 · Ctrl+A 全屏 · C 取色"
+            }
+        } else if state.intent == CaptureIntent::Translate {
             "单击翻译全屏 · 拖动框选区域 · 释放后原位覆盖译文 · 右键 / Esc 取消"
         } else {
             "单击截全屏 · 拖动自定义选区 · 按 C 复制色值 · 右键 / Esc 取消"
@@ -1242,12 +1299,17 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
     }
 
     // 5. Floating PixPin toolbar anchored to selection / crop
-    let sel = layout.selection_rect.unwrap_or([
-        layout.grid_x,
-        layout.grid_y,
-        layout.grid_w,
-        layout.grid_h,
-    ]);
+    let sel = if state.long_image && state.long_position.is_some() {
+        // The crop may be thousands of pixels offscreen while panning.
+        [layout.grid_x, 0., layout.grid_w, (vh - 114.).max(0.)]
+    } else {
+        layout.selection_rect.unwrap_or([
+            layout.grid_x,
+            layout.grid_y,
+            layout.grid_w,
+            layout.grid_h,
+        ])
+    };
     let mut stack_y = 0.0_f32;
     let mut placed_above = false;
 
@@ -1290,6 +1352,7 @@ pub fn editor_overlay_view(state: &EditorOverlayState, cx: &mut Cx<EditorOverlay
         let show_style_bar = matches!(
             state.tool(),
             EditorTool::Rectangle
+                | EditorTool::Number
                 | EditorTool::Ellipse
                 | EditorTool::Arrow
                 | EditorTool::Brush

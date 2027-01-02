@@ -1,4 +1,5 @@
 use super::DesktopSurfaceBridge;
+use crate::editor::scroll::Tile;
 use crate::theme;
 use rune::{Color, Cx, El, OverlayHandle, Pixels, Tx, el, row};
 use std::path::PathBuf;
@@ -47,6 +48,7 @@ pub(crate) struct View {
     valid: Arc<AtomicBool>,
     id: u64,
     pixels: Option<Pixels>,
+    tiles: Arc<[Tile]>,
     bridge: Option<DesktopSurfaceBridge>,
     extent: (u32, u32),
     scale: f32,
@@ -70,6 +72,7 @@ impl View {
             valid: Arc::new(AtomicBool::new(true)),
             id: 2,
             pixels: Some(Pixels::from_rgba(w, h, pixels)),
+            tiles: Arc::default(),
             bridge: None,
             extent: (w, h),
             scale: 1.0,
@@ -99,7 +102,12 @@ impl View {
         }
     }
     fn zoom(&mut self, scale: f32) {
-        self.scale = scale.clamp(0.25, 4.0);
+        let side = self.extent.0.max(self.extent.1).max(1) as f32;
+        self.scale = if self.tiles.is_empty() {
+            scale.clamp(0.25, 4.)
+        } else {
+            scale.clamp((1024. / side).min(0.25), (8192. / side).min(4.))
+        };
         self.emit(Event::Resize(self.id, self.size()));
     }
     fn toggle_menu(&mut self) {
@@ -109,14 +117,23 @@ impl View {
 }
 
 pub(crate) fn view(state: &View, _: &mut Cx<View>) -> El {
-    let Some(image) = &state.pixels else {
+    let base = el().key("sticker-image").w_full().h_full();
+    let base = if let Some(image) = &state.pixels {
+        base.pixels(image)
+    } else if !state.tiles.is_empty() {
+        let scale = state.scale * 100. / state.display_percent.max(100) as f32;
+        let (w, h) = (state.extent.0 as f32 * scale, state.extent.1 as f32 * scale);
+        let size = state.size();
+        base.child(Tile::paint(
+            &state.tiles,
+            el().absolute((size.0 - w) * 0.5, (size.1 - h) * 0.5)
+                .size(w, h),
+            scale,
+        ))
+    } else {
         return el();
     };
-    let base = el()
-        .key("sticker-image")
-        .w_full()
-        .h_full()
-        .pixels(image)
+    let base = base
         .border(1., theme::card_ink_primary().alpha(0.18))
         .cursor(rune::Cursor::Grab)
         .hit()
@@ -292,15 +309,23 @@ impl Board {
         let id = self.next;
         self.next += 1;
         let valid = Arc::new(AtomicBool::new(true));
+        let tiles = Tile::split((w, h), req.image.rgba());
         let view = View {
             valid: valid.clone(),
             id,
             extent: (w, h),
             display_percent,
-            scale: 1.0,
+            scale: if tiles.is_empty() {
+                1.
+            } else {
+                2048. / w.max(h) as f32
+            },
             menu: false,
             bridge: Some(bridge.clone()),
-            pixels: Some(Pixels::from_rgba(w, h, req.image.rgba().to_vec())),
+            pixels: tiles
+                .is_empty()
+                .then(|| Pixels::from_rgba(w, h, req.image.rgba().to_vec())),
+            tiles,
         };
         if !req.valid.load(Ordering::Acquire) {
             return;
@@ -536,6 +561,24 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 6);
         board.close(3);
         assert_eq!(board.ids(), vec![1, 2, 6, 4, 5]);
+    }
+
+    #[test]
+    fn tall_stickers_render_all_tiles_with_a_bounded_window() {
+        let mut s = View {
+            extent: (160, 15960),
+            display_percent: 150,
+            tiles: Tile::split((160, 15960), &vec![255; 160 * 15960 * 4]),
+            ..Default::default()
+        };
+        assert_eq!(s.tiles.len(), 4);
+        s.zoom(4.);
+        assert!(s.size().1 * 1.5 <= 8192.1);
+        s.zoom(2048. / 15960.);
+        let size = s.size();
+        let mut rt = rune::Runtime::new(s, view, size, rune::Env::new(false, 1.5));
+        rt.frame(0.);
+        assert!(rt.find("sticker-image").is_some());
     }
 
     #[test]

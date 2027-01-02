@@ -111,11 +111,6 @@ pub(super) fn tray_spec(id: &'static str, translation: bool) -> TraySpec {
             enabled: true,
         },
         TrayItem::Action {
-            id: "show".to_owned(),
-            label: "打开浮豆窗口".to_owned(),
-            enabled: true,
-        },
-        TrayItem::Action {
             id: "restore-stickers".to_owned(),
             label: "恢复贴图".to_owned(),
             enabled: true,
@@ -163,7 +158,7 @@ pub(super) fn desktop_on_reopen<H: DesktopCommandHandler>(
     _has_visible_windows: bool,
     _tx: &mut Tx,
 ) -> bool {
-    if state.locked || !state.hidden.is_empty() {
+    if !state.can_activate_main() {
         return true;
     }
     reopen_state(state);
@@ -196,12 +191,12 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
     spec.min_size = Some((480., 320.));
     spec.poll = Some(desktop_poll::<H>);
     spec.on_key = Some(desktop_on_key::<H>);
-    let mut initial = DesktopAppState::new(handler);
+    let initial = DesktopAppState::new(handler);
     let before_menu = initial.handler.before_tray_menu();
-    initial.visible = false;
     let mut app = App::new(spec)
         .centered()
         .titlebar(rune::Titlebar::new(36.))
+        .on_close_request(views::desktop_on_close::<H>)
         .on_reopen(desktop_on_reopen::<H>)
         .with_state(initial)
         .windowless();
@@ -215,7 +210,7 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 ..Default::default()
             })
             .on_key(crate::editor::editor_key)
-            .poll(crate::editor::save::poll)
+            .poll(crate::editor::snap::poll)
             .interactive(true)
             .release_gpu_when_hidden(),
         EditorSnapshot::new(0, 0, fb_core::Revision::new(0)),
@@ -336,20 +331,17 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
             TrayEvent::Activate { token } => {
                 let activate = handle.clone();
                 handle.update(move |state, _| {
-                    if state.locked || !state.hidden.is_empty() {
-                        return;
-                    }
                     if let Some(token) = token {
-                        activate.activate(token);
-                        state.mark_visible();
-                        state.shell.open_editor();
+                        if state.prepare_activation() {
+                            activate.activate(token);
+                        }
                     } else {
                         state.restore();
                     }
                 });
             }
             TrayEvent::Menu(id) => match id.as_str() {
-                "settings" => handle.update(|state, _| state.open_preferences()),
+                "settings" => handle.update(|state, _| state.restore()),
                 "overview" => handle.update(|state, tx| {
                     state.activate_island();
                     tx.request_poll();
@@ -368,7 +360,6 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
                 "capture-translation" => {
                     enqueue_tray_action(&handle, ShellAction::CaptureTranslation)
                 }
-                "show" => handle.update(|state, _| state.restore()),
                 "restore-stickers" => handle.update(|state, _| {
                     if !state.locked && state.hidden.is_empty() {
                         state.stickers.restore()
@@ -390,7 +381,13 @@ pub fn run_desktop<H: DesktopCommandHandler>(handler: H) -> Result<(), String> {
         Err(error) => {
             eprintln!("floatbean: tray unavailable: {error}");
             handle.update(|state, _| {
-                state.status = "托盘不可用，已保留主窗口和快捷键".into();
+                if !state.preferences.notice.is_empty() {
+                    state.preferences.notice.push('\n');
+                }
+                state
+                    .preferences
+                    .notice
+                    .push_str("托盘不可用，请使用可用的快捷键");
                 state.restore();
             });
             None

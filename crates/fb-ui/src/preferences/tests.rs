@@ -701,14 +701,10 @@ fn rejected_system_registration_keeps_the_committed_chord_and_editable_draft() {
 #[test]
 fn desktop_escape_closes_active_menu_then_settings_without_dispatching_a_shortcut() {
     use crate::desktop::{desktop_on_key, desktop_view};
-    let mut rt = rune::Runtime::new(
-        App::new(Handler),
-        desktop_view,
-        (480., 640.),
-        rune::Env::new(false, 1.),
-    );
+    let mut state = App::new(Handler);
+    state.restore();
+    let mut rt = rune::Runtime::new(state, desktop_view, (480., 640.), rune::Env::new(false, 1.));
     rt.frame(0.);
-    click(&mut rt, "open-preferences");
     assert!(rt.state.preferences.open);
     click(&mut rt, "island-screen");
     assert!(rt.state.preferences.menu == Some(Menu::Placement));

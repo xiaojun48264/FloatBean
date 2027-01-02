@@ -1,7 +1,10 @@
 //! Offline fixture for the production editor and related transient surfaces.
 //! No desktop capture or command dispatch.
 use fb_core::{RectPx, Revision, TextBlock};
-use fb_ui::{EditorSnapshot, EditorTool, editor_overlay_view};
+use fb_ui::{
+    EditorSnapshot, EditorTool, PreviewAnnotation, PreviewGeometry, ScrollPreview, SnapWindow,
+    editor_overlay_view,
+};
 use rune::AppSpec;
 
 fn sample() -> EditorSnapshot {
@@ -38,10 +41,53 @@ fn main() {
             ("edit", |_| {}),
             ("select-loupe", |s| {
                 s.selecting = true;
+                s.snap_windows = std::sync::Arc::from([SnapWindow::new(
+                    RectPx::new(28, 68, 532, 132),
+                    Vec::new,
+                )]);
                 s.set_pointer_for_preview((180, 110));
+            }),
+            ("numbers", |s| {
+                s.set_tool(EditorTool::Number);
+                s.set_preview_annotations(
+                    [1, 2, 10]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            PreviewAnnotation::new(
+                                i as u64 + 1,
+                                RectPx::new(7, 66 + i as i32 * 70, 32, 32),
+                            )
+                            .with_geometry(PreviewGeometry::Number(n))
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }),
+            ("scroll", |s| {
+                let pixels = s.preview_pixels().repeat(4);
+                *s = EditorSnapshot::new(640, 1120, Revision::new(3));
+                s.set_screenshot_available(true);
+                s.set_preview_pixels(pixels);
+                s.selecting = true;
+                s.scrolling = Some(ScrollPreview {
+                    crop: RectPx::new(0, 0, 640, 1120),
+                    auto_crop: true,
+                    automatic: true,
+                    upward: false,
+                    status: "自动滚动中 · 空格暂停",
+                });
+            }),
+            ("long-crop", |s| {
+                let pixels = s.preview_pixels().repeat(57);
+                *s = EditorSnapshot::new(640, 15960, Revision::new(4));
+                s.set_screenshot_available(true);
+                s.selecting = true;
+                s.set_long_crop(RectPx::new(0, 44, 640, 15916));
+                s.set_preview_pixels(pixels);
             }),
             ("select-toolbar", |s| {
                 s.selecting = true;
+                s.can_scroll = true;
                 s.can_translate = true;
                 s.set_selection(RectPx::new(60, 36, 480, 170));
                 s.set_crop_for_preview(RectPx::new(60, 36, 480, 170));

@@ -20,6 +20,31 @@ fn contains(r: RectPx, x: i32, y: i32) -> bool {
     x >= r.x && x < r.x + r.width as i32 && y >= r.y && y < r.y + r.height as i32
 }
 
+fn physical_pixel(point: f32, canvas: f32, pixels: u32) -> i32 {
+    PhysicalSelection::boundary(point, canvas, pixels)
+        .floor()
+        .clamp(0., f64::from(pixels.saturating_sub(1))) as i32
+}
+
+#[test]
+fn fractional_dpi_round_trips_all_4k_pixel_boundaries() {
+    for scale in [1., 1.25, 1.5, 1.75, 2., 2.25] {
+        let canvas = 3840. / scale;
+        for pixel in 0..3840 {
+            let x = pixel as f32 / scale;
+            assert_eq!(physical_pixel(x, canvas, 3840), pixel);
+            let selection = PhysicalSelection::from_drag(
+                (x, 0.),
+                ((pixel + 1) as f32 / scale, 1.),
+                (3840, 100),
+                (canvas, 100.),
+            )
+            .rect();
+            assert_eq!(selection, RectPx::new(pixel, 0, 1, 1));
+        }
+    }
+}
+
 fn clamp_point(pt: (i32, i32), bounds: RectPx) -> (i32, i32) {
     let max_x = bounds.x + bounds.width.saturating_sub(1) as i32;
     let max_y = bounds.y + bounds.height.saturating_sub(1) as i32;
@@ -105,13 +130,48 @@ pub(super) fn compute_layout(state: &EditorSnapshot, viewport: (f32, f32)) -> Ca
     let (prev_w, prev_h) = state.preview_extent();
     let (src_w, _) = state.extent();
 
+    if state.long_image {
+        let available = (vh - 148.).max(32.);
+        let width_scale = (vw - 48.).max(32.) / prev_w.max(1) as f32;
+        let fit = width_scale.min(available / prev_h.max(1) as f32);
+        let scale = if state.long_position.is_some() {
+            width_scale.min(1.).max(fit)
+        } else {
+            fit
+        };
+        let grid_w = prev_w as f32 * scale;
+        let grid_h = prev_h as f32 * scale;
+        let grid_x = (vw - grid_w) * 0.5;
+        let grid_y = if let Some(pos) = state.long_position {
+            44. - (pos * scale - available * 0.5).clamp(0., (grid_h - available).max(0.))
+        } else {
+            ((vh - 104. - grid_h) * 0.5).max(4.)
+        };
+        let r = state.crop.unwrap_or(RectPx::new(0, 0, prev_w, prev_h));
+        let selection_rect = Some([
+            grid_x + r.x as f32 * scale,
+            grid_y + r.y as f32 * scale,
+            r.width as f32 * scale,
+            r.height as f32 * scale,
+        ]);
+        return CanvasLayout {
+            viewport: (vw, vh),
+            grid_x,
+            grid_y,
+            grid_w,
+            grid_h,
+            scale,
+            selection_rect,
+        };
+    }
+
     if state.selecting {
         let scale = (vw / prev_w.max(1) as f32).min(vh / prev_h.max(1) as f32);
         let grid_w = prev_w as f32 * scale;
         let grid_h = prev_h as f32 * scale;
         let grid_x = ((vw - grid_w) * 0.5).max(0.0);
         let grid_y = ((vh - grid_h) * 0.5).max(0.0);
-        let selection_rect = state.crop.map(|r| {
+        let selection_rect = state.crop.or_else(|| state.hover_rect()).map(|r| {
             [
                 grid_x + r.x as f32 * scale,
                 grid_y + r.y as f32 * scale,
@@ -242,7 +302,11 @@ fn build_loupe_pixels(state: &EditorSnapshot, cx: i32, cy: i32) -> rune::Pixels 
                             255,
                         ];
                     }
-                    if is_center && (dx == 0 || dy == 0 || dx == CELL - 1 || dy == CELL - 1) {
+                    let cross =
+                        (gx == COLS / 2 && dx == CELL / 2) || (gy == ROWS / 2 && dy == CELL / 2);
+                    if (!is_center && cross)
+                        || (is_center && (dx == 0 || dy == 0 || dx == CELL - 1 || dy == CELL - 1))
+                    {
                         color = [152, 246, 161, 255];
                     }
                     buf[dst..dst + 4].copy_from_slice(&color);
@@ -268,7 +332,7 @@ pub(super) fn magnifier_loupe(state: &EditorSnapshot, layout: CanvasLayout) -> E
     let cursor_y = layout.grid_y + py as f32 * layout.scale;
 
     let loupe_w = 151.0;
-    let loupe_h = 136.0;
+    let loupe_h = 155.0;
     let mut lx = cursor_x + 18.0;
     let mut ly = cursor_y + 18.0;
     if lx + loupe_w > vw - 8.0 {
@@ -302,7 +366,8 @@ pub(super) fn magnifier_loupe(state: &EditorSnapshot, layout: CanvasLayout) -> E
             el().size(135.0, 81.0)
                 .radius(5.0)
                 .border(1.0, Color::WHITE.alpha(0.16))
-                .pixels(&zoom_pixels),
+                .pixels(&zoom_pixels)
+                .image_filter(rune::ImageFilter::Nearest),
         )
         .child(
             row()
@@ -324,6 +389,15 @@ pub(super) fn magnifier_loupe(state: &EditorSnapshot, layout: CanvasLayout) -> E
                     theme::hud_ink_secondary(),
                 )),
         )
+        .child(
+            theme::tnum_label(
+                format!("RGB  {}  {}  {}", rgb[0], rgb[1], rgb[2]),
+                11.,
+                500.,
+                Color::WHITE,
+            )
+            .key("loupe-rgb"),
+        )
         .child(theme::label(
             footer_hint,
             10.0,
@@ -343,7 +417,7 @@ const TEXT_CORNERS: [(i32, i32, Cursor); 4] = [
     (-1, 1, Cursor::ResizeNesw),
 ];
 
-fn resize_rect(
+pub(super) fn resize_rect(
     origin: RectPx,
     dir: (i32, i32),
     delta: (i32, i32),
@@ -554,6 +628,18 @@ fn render_live_annotation(
     let dpi = (display_scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let color_of = |c: fb_core::AnnotationColor| Color::srgba_u8(c.red, c.green, c.blue, 255);
     match mark {
+        LiveAnnotation::Number {
+            rect,
+            number,
+            style,
+        } => {
+            let d = rect.width.min(rect.height).clamp(1, 160);
+            let pixels = rune::Pixels::from_rgba(d, d, style.number_pixels(*number, d));
+            el().key(key)
+                .absolute(inset_x + rect.x as f32 * scale, rect.y as f32 * scale)
+                .size(d as f32 * scale, d as f32 * scale)
+                .pixels(&pixels)
+        }
         LiveAnnotation::Ellipse { rect, style } => {
             let w = rect.width as f32 * scale;
             let h = rect.height as f32 * scale;
@@ -718,6 +804,10 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
             RectPx::new(lx, ly, lw, lh)
         };
         let next = match draft {
+            LiveAnnotation::Number { rect, .. } => PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Number,
+                rect: to_local_rect(rect),
+            },
             LiveAnnotation::Ellipse { rect, .. } => PostSelectAction::ApplyAnnotation {
                 tool: EditorTool::Ellipse,
                 rect: to_local_rect(rect),
@@ -763,6 +853,10 @@ fn commit_live_annotation(s: &mut EditorOverlayState, draft: LiveAnnotation) {
     }
 
     match draft {
+        LiveAnnotation::Number { rect, .. } => s.queue(EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Number,
+            rect,
+        }),
         LiveAnnotation::Ellipse { rect, .. } => s.queue(EditorCommand::ApplyAnnotation {
             tool: EditorTool::Ellipse,
             rect,
@@ -835,11 +929,12 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
     // the frozen desktop directly behind `editor-pixel-grid` so we avoid drawing the full-screen
     // texture twice or swapping it out on the first stroke.
     if !state.selecting || state.display_extent.0 == 0 {
-        grid = grid.pixels(&state.preview_image);
+        grid = state.paint_preview(grid, scale);
     }
     grid = grid
         .cursor(cursor)
         .hit()
+        .on_wheel(|s: &mut EditorSnapshot, ev: rune::WheelEvent, tx: &mut Tx| s.wheel_level(ev, tx))
         .on_hover_change(|s: &mut EditorSnapshot, inside, _| {
             if !inside && !s.selecting {
                 s.pointer_local = None;
@@ -859,14 +954,12 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 }
                 return;
             }
-            let px = ((ev.x / ev.w) * width as f32)
-                .floor()
-                .clamp(0.0, width.saturating_sub(1) as f32) as i32;
-            let py = ((ev.y / ev.h) * height as f32)
-                .floor()
-                .clamp(0.0, height.saturating_sub(1) as f32) as i32;
+            let px = physical_pixel(ev.x, ev.w, width);
+            let py = physical_pixel(ev.y, ev.h, height);
             s.pointer_px = Some((px, py));
             s.cursor = (px, py);
+            s.probe_hover(tx);
+            tx.instant();
         })
         .on_secondary_press(|s: &mut EditorOverlayState, _, _: &mut Tx| {
             if !s.screenshot_available()
@@ -896,7 +989,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                     s.drawing_annotation = false;
                     s.live_draft = None;
                     s.set_tool(EditorTool::Select);
-                    s.set_status("已取消选区，单击截全屏或重新拖拽框选");
+                    s.set_status("已取消选区，单击选取或重新拖拽框选");
                 } else {
                     s.request_cancel();
                 }
@@ -961,25 +1054,17 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             }
             let to_src = |lx: f32, ly: f32| {
                 (
-                    ((lx / sx).floor() as i32 - inset_px)
+                    (physical_pixel(lx, drag.w, width) - inset_px)
                         .clamp(0, source.0.saturating_sub(1) as i32),
-                    (ly / sy)
-                        .floor()
-                        .clamp(0.0, source.1.saturating_sub(1) as f32) as i32,
+                    physical_pixel(ly, drag.h, height).min(source.1.saturating_sub(1) as i32),
                 )
             };
             let start_pt = to_src(drag.start_x, drag.start_y);
             let cur_pt = to_src(drag.x, drag.y);
             s.pointer_local = Some((drag.x, drag.y));
             if s.selecting {
-                let px = (drag.x / sx)
-                    .floor()
-                    .clamp(0.0, width.saturating_sub(1) as f32) as i32;
-                let py = (drag.y / sy)
-                    .floor()
-                    .clamp(0.0, height.saturating_sub(1) as f32) as i32;
-                s.pointer_px = Some((px, py));
-                s.cursor = (px, py);
+                s.pointer_px = Some(cur_pt);
+                s.cursor = cur_pt;
             }
             let (dx, dy) = ((drag.dx / sx).round() as i32, (drag.dy / sy).round() as i32);
 
@@ -988,6 +1073,8 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 s.live_draft = None;
                 s.drawing_annotation = false;
                 s.down_had_crop = s.crop.is_some();
+                s.scroll_error = None;
+                s.down_target = s.snap_at(start_pt);
                 s.clearing_mark = false;
 
                 if s.selecting {
@@ -1039,6 +1126,23 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 let mode = s.redaction_mode();
                 let initial_rect = RectPx::new(start_pt.0, start_pt.1, 1, 1);
                 s.live_draft = Some(match s.tool() {
+                    EditorTool::Number => {
+                        let bounds = s.crop.unwrap_or(RectPx::new(0, 0, source.0, source.1));
+                        let number = 1
+                            + s.preview_annotations
+                                .iter()
+                                .filter(|a| matches!(a.geometry, PreviewGeometry::Number(_)))
+                                .count()
+                            + s.pending_live_marks
+                                .iter()
+                                .filter(|(_, a)| matches!(a, LiveAnnotation::Number { .. }))
+                                .count();
+                        LiveAnnotation::Number {
+                            rect: style.number_rect(start_pt, bounds, s.display_scale_percent),
+                            number,
+                            style,
+                        }
+                    }
                     EditorTool::Ellipse => LiveAnnotation::Ellipse {
                         rect: initial_rect,
                         style,
@@ -1131,6 +1235,9 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                 )
                 .then(|| preview_exterior_rgb(s, next_rect));
                 match s.live_draft.as_mut() {
+                    Some(LiveAnnotation::Number { rect, style, .. }) => {
+                        *rect = style.number_rect(clamped_cur, bounds, s.display_scale_percent);
+                    }
                     Some(
                         LiveAnnotation::Rectangle { rect: r, .. }
                         | LiveAnnotation::Ellipse { rect: r, .. },
@@ -1182,6 +1289,7 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
                             return;
                         }
                         let meaningful = match &draft {
+                            LiveAnnotation::Number { .. } => true,
                             LiveAnnotation::Rectangle { rect: r, .. }
                             | LiveAnnotation::Ellipse { rect: r, .. }
                             | LiveAnnotation::Occlusion { rect: r, .. } => {
@@ -1259,17 +1367,20 @@ pub(super) fn preview_grid(state: &EditorSnapshot, layout: CanvasLayout) -> El {
             let is_up = matches!(drag.phase, rune::Phase::Up);
             if is_up {
                 s.dragging_selection = false;
-                // Single click before any selection immediately selects the entire screen.
+                // Freeze the highlighted target on press, including while UIA is responding.
                 if !s.down_had_crop && drag.dx.hypot(drag.dy) <= 4.0 && source.0 > 0 && source.1 > 0
                 {
-                    let full = RectPx::new(0, 0, source.0, source.1);
-                    s.apply_rect(full, tx);
+                    let target = s
+                        .down_target
+                        .take()
+                        .unwrap_or(RectPx::new(0, 0, source.0, source.1));
+                    s.apply_rect(target, tx);
                     s.set_status(format!(
-                        "已选全屏 {} × {} px · Enter 复制，右键取消",
-                        source.0, source.1
+                        "已选 {} × {} px · Enter 复制，右键取消",
+                        target.width, target.height
                     ));
                     if s.intent == CaptureIntent::Translate {
-                        s.submit_selection(full);
+                        s.submit_selection(target);
                     }
                     return;
                 }
@@ -1561,11 +1672,10 @@ fn seal_translations(
                 .size(rect.width as f32 * scale, rect.height as f32 * scale)
                 .clip_rounded(0.)
                 .instant_changes()
-                .child(
-                    el().absolute(-x, -y)
-                        .size(layout.grid_w, layout.grid_h)
-                        .pixels(&state.preview_image),
-                ),
+                .child(state.paint_preview(
+                    el().absolute(-x, -y).size(layout.grid_w, layout.grid_h),
+                    scale,
+                )),
         );
     }
     grid

@@ -5,6 +5,8 @@ pub use fb_core::{zeroize_bytes, zeroize_string, zeroize_vec};
 
 mod capture;
 pub use capture::*;
+mod scroll;
+pub use scroll::{ScrollStitch, StitchResult};
 mod backend;
 pub use backend::*;
 mod editor;

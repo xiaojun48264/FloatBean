@@ -268,6 +268,7 @@ fn translation_view<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El 
 
 pub(super) fn showing_preferences<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> bool {
     state.preferences.open
+        && !state.panel.open
         && !state.locked
         && state.capture_failure.is_none()
         && state.confirm.is_none()
@@ -277,61 +278,45 @@ pub(crate) fn desktop_view<H: DesktopCommandHandler>(
     state: &DesktopAppState<H>,
     cx: &mut Cx<DesktopAppState<H>>,
 ) -> El {
+    if state.locked || !state.has_main_content() {
+        return rune::el();
+    }
     if showing_preferences(state) {
         cx.set_titlebar(rune::Titlebar::new(48.).controls(false));
         return crate::preferences::view(state);
     }
-    let light_shell = !state.locked
-        && (state.panel.open || state.capture_failure.is_some() || state.confirm.is_some());
-    let (bar_fill, bar_ink, bar_border) = if light_shell {
-        (
-            crate::theme::card_surface_subtle(),
-            crate::theme::card_ink_primary(),
-            crate::theme::card_divider(),
-        )
-    } else {
-        (
-            rune::Color::srgb(0x14171A),
-            rune::Color::WHITE,
-            rune::Color::WHITE.alpha(0.08),
-        )
-    };
-    // Other views share the main window. Leave room for Rune's caption buttons.
+    // Restore the shared caption when a transient card replaces settings.
+    cx.set_titlebar(rune::Titlebar::new(36.));
     rune::col()
         .w_full()
         .h_full()
-        .fill(if light_shell {
-            crate::theme::card_surface()
-        } else {
-            rune::Color::srgb(0x0B0D0F)
-        })
+        .fill(crate::theme::card_surface())
         .child(
             rune::row()
                 .h(36.)
                 .w_full()
-                .fill(bar_fill)
-                .border_sides([0., 0., 1., 0.], bar_border)
+                .fill(crate::theme::card_surface_subtle())
+                .border_sides([0., 0., 1., 0.], crate::theme::card_divider())
                 .window_drag()
                 .center_y()
                 .child(rune::el().w(14.))
                 .child(crate::theme::logo_tinted(
                     16.,
-                    if light_shell {
-                        crate::theme::brand_primary()
-                    } else {
-                        crate::theme::hud_mint()
-                    },
+                    crate::theme::brand_primary(),
                 ))
                 .child(rune::el().w(7.))
-                .child(crate::theme::label("浮豆", 13., 600., bar_ink)),
+                .child(crate::theme::label(
+                    "浮豆",
+                    13.,
+                    600.,
+                    crate::theme::card_ink_primary(),
+                )),
         )
         .child(rune::el().w_full().grow(1.).child(main_content(state)))
 }
 
 fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
-    if !state.locked
-        && let Some(confirm) = &state.confirm
-    {
+    if let Some(confirm) = &state.confirm {
         use crate::theme;
         use rune::{Color, el, row};
         let (title, body, cancel_label, accept_label) = match confirm {
@@ -466,9 +451,7 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
             );
     }
 
-    if !state.locked
-        && let Some(failure) = &state.capture_failure
-    {
+    if let Some(failure) = &state.capture_failure {
         use crate::theme;
         use rune::{Color, el, row};
         let action = failure.action;
@@ -565,7 +548,7 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
                             .child(el().grow(1.))
                             .child(button("capture-dismiss", "返回", false).on_press(
                                 |s: &mut DesktopAppState<H>, _: &mut Tx| {
-                                    s.capture_failure = None;
+                                    s.dismiss_capture_failure();
                                 },
                             ))
                             .child(el().w(10.))
@@ -579,119 +562,7 @@ fn main_content<H: DesktopCommandHandler>(state: &DesktopAppState<H>) -> El {
             );
     }
 
-    if state.panel.open && !state.locked {
-        return translation_view(state);
-    }
-    let action_button = |key: &'static str, label: &'static str, action: ShellAction| {
-        rune::el()
-            .key(key)
-            .role("button")
-            .label(label)
-            .w_full()
-            .h(34.0)
-            .hit()
-            .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                if action != ShellAction::TranslateSelection {
-                    s.restore();
-                }
-                s.enqueue(action);
-                tx.request_poll();
-            })
-            .child(text(label))
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .padding(18.0)
-        .gap(10.0)
-        .child(
-            rune::row().gap(28.).child(text("浮豆").key("title")).child(
-                rune::el()
-                    .key("open-preferences")
-                    .role("button")
-                    .label("灵动岛设置")
-                    .w(156.)
-                    .h(28.)
-                    .hit()
-                    .child(text("灵动岛设置"))
-                    .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| s.open_preferences()),
-            ),
-        )
-        .child(text(state.status()).key("status"))
-        .child(
-            text(&state.preferences.notice)
-                .key("shortcut-notice")
-                .wrap()
-                .w_full(),
-        )
-        .child(action_button(
-            "island",
-            "切换灵动岛",
-            ShellAction::ToggleIsland,
-        ))
-        .child(action_button(
-            "capture",
-            "取景截图",
-            ShellAction::CaptureRegion,
-        ))
-        .child(action_button(
-            "capture-translation",
-            if state.handler.translation_available() {
-                "截图并翻译"
-            } else {
-                "截图提取文字"
-            },
-            ShellAction::CaptureTranslation,
-        ))
-        .child(if state.handler.translation_available() {
-            action_button(
-                "translate-selection",
-                "翻译当前选区",
-                ShellAction::TranslateSelection,
-            )
-        } else {
-            text("离线翻译资源不可用，可提取和复制原文")
-        })
-        .child(
-            rune::el()
-                .key("open-editor")
-                .role("button")
-                .label("取景或返回当前编辑")
-                .w_full()
-                .h(34.0)
-                .hit()
-                .on_press(|s: &mut DesktopAppState<H>, tx: &mut Tx| {
-                    s.enqueue(ShellAction::CaptureRegion);
-                    tx.request_poll();
-                })
-                .child(text("取景或返回当前编辑")),
-        )
-        .child(if state.handler.translation_available() {
-            rune::el()
-                .key("open-translation")
-                .role("button")
-                .label(if state.panel.reply.is_some() {
-                    "查看译文"
-                } else {
-                    "手动输入或粘贴"
-                })
-                .h(30.)
-                .hit()
-                .child(text(if state.panel.reply.is_some() {
-                    "查看译文"
-                } else {
-                    "手动输入或粘贴"
-                }))
-                .on_press(|s: &mut DesktopAppState<H>, _: &mut Tx| {
-                    if s.selection_pending {
-                        s.close_translation();
-                    }
-                    s.panel.open = true;
-                })
-        } else {
-            text(format!("事件循环已运行 {} 次", state.tick_count())).key("ticks")
-        })
+    translation_view(state)
 }
 
 pub(super) fn desktop_poll<H: DesktopCommandHandler>(
@@ -699,7 +570,6 @@ pub(super) fn desktop_poll<H: DesktopCommandHandler>(
     _: f64,
     tx: &mut Tx,
 ) -> bool {
-    state.ticks = state.ticks.saturating_add(1);
     let mut recorded = false;
     while let Some(action) = state.handler.poll_shortcut() {
         if state.is_visible()
@@ -723,6 +593,26 @@ pub(super) fn desktop_poll<H: DesktopCommandHandler>(
     changed
 }
 
+/// Route the caption close button and Alt+F4 through the same state changes
+/// as the in-app controls. Keep Rune's windowless host and tray alive.
+pub(super) fn desktop_on_close<H: DesktopCommandHandler>(
+    state: &mut DesktopAppState<H>,
+    _: &mut Tx,
+) -> rune::CloseResponse {
+    if state.confirm.is_some() {
+        state.dismiss_confirm();
+    } else if state.capture_failure.is_some() {
+        state.dismiss_capture_failure();
+    } else if state.panel.open {
+        state.dismiss_result();
+    } else if state.preferences.open {
+        state.close_preferences();
+    } else {
+        state.hide();
+    }
+    rune::CloseResponse::Defer
+}
+
 pub(crate) fn desktop_on_key<H: DesktopCommandHandler>(
     state: &mut DesktopAppState<H>,
     event: &KeyEvent,
@@ -731,24 +621,11 @@ pub(crate) fn desktop_on_key<H: DesktopCommandHandler>(
     if event.key != Key::Escape {
         return false;
     }
-    if state.confirm.is_some() {
-        state.dismiss_confirm();
+    if showing_preferences(state) && state.preferences.back() {
         return true;
     }
-    if state.capture_failure.take().is_some() {
-        if !state.preferences.open && !state.panel.open {
-            state.hide();
-        }
-        return true;
-    }
-    if state.preferences.open {
-        if !state.preferences.back() {
-            state.close_preferences();
-        }
-        return true;
-    }
-    if state.panel.open {
-        state.dismiss_result();
+    if state.has_main_content() {
+        let _ = desktop_on_close(state, tx);
         return true;
     }
     match state.shell.on_escape() {

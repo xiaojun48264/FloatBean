@@ -286,17 +286,11 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         self.reconcile_islands();
         Ok(())
     }
-    pub(super) fn open_preferences(&mut self) {
-        if !self.locked && self.hidden.is_empty() {
-            if !self.preferences.open {
-                self.handler.overlay_focus(OverlayFocus::Remember);
-                while self.preferences.back() {}
-            }
-            self.preferences.open = true;
-            self.restore();
-        }
+    pub(crate) fn island_manually_hidden(&self) -> bool {
+        self.islands.manual_hide
     }
     pub(crate) fn close_preferences(&mut self) {
+        while self.preferences.back() {}
         self.preferences.open = false;
         self.handler.overlay_focus(OverlayFocus::ReturnMain);
         self.hide();
@@ -518,7 +512,6 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             return;
         }
         if self.islands.manual_hide {
-            self.status = "灵动岛已手动隐藏，请从托盘恢复".into();
             self.restore();
             return;
         }
@@ -566,9 +559,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
         match self.islands.last_result {
             Some(ResultOwner::Panel) | None => {
                 self.handler.overlay_focus(OverlayFocus::Remember);
-                self.panel.open = true;
-                self.preferences.open = false;
-                self.restore();
+                self.show_translation();
             }
             Some(ResultOwner::Editor(id, revision))
                 if self.editor_snapshot().is_some_and(|s| {
@@ -679,7 +670,7 @@ impl<H: DesktopCommandHandler> DesktopAppState<H> {
             }
             MonitorAction::Settings => {
                 island.motion.collapse();
-                self.open_preferences();
+                self.restore();
             }
             MonitorAction::Capture(extract) => {
                 island.motion.collapse();

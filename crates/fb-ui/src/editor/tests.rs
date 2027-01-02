@@ -2,6 +2,452 @@
 
 use super::*;
 
+#[test]
+fn loupe_hover_and_press_use_the_same_pixel_and_keyboard_cannot_sample_past_last_pixel() {
+    let mut s = EditorSnapshot::new(1920, 480, Revision::new(1));
+    s.set_screenshot_available(true);
+    s.selecting = true;
+    let control = RectPx::new(63, 100, 80, 30);
+    s.snap_windows = Arc::from([SnapWindow::new(control, Vec::new)]);
+    let mut pixels = vec![0; 1920 * 480 * 4];
+    let index = (1920 * 110 + 63) * 4;
+    pixels[index..index + 4].copy_from_slice(&[1, 2, 3, 255]);
+    s.set_preview_pixels(pixels);
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (1920., 480.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.pointer_move(63., 110.);
+    rt.frame(0.016);
+    assert_eq!(rt.state.pointer_px, Some((63, 110)));
+    assert_eq!(rt.state.sample_rgb(63, 110), Some([1, 2, 3]));
+    assert_eq!(rt.state.hover_rect(), Some(control));
+    press_at(&mut rt, 63., 110.);
+    assert_eq!(rt.state.crop, Some(control));
+    key(&mut rt.state, Key::Escape, false);
+    rt.state.cursor = (1919, 479);
+    key(&mut rt.state, Key::Right, false);
+    key(&mut rt.state, Key::Down, false);
+    assert_eq!(rt.state.pointer_px, Some((1919, 479)));
+    key(&mut rt.state, Key::Text(" ".into()), false);
+    key(&mut rt.state, Key::Right, false);
+    key(&mut rt.state, Key::Down, false);
+    assert_eq!(rt.state.pointer_px, Some((1919, 479)));
+    key(&mut rt.state, Key::Text(" ".into()), false);
+    assert_eq!(rt.state.crop, Some(RectPx::new(1919, 479, 1, 1)));
+}
+
+#[test]
+fn wheel_follows_the_hovered_branch_skipping_siblings_and_duplicate_wrappers() {
+    use fb_core::ControlBounds;
+    let mut rt = crop_runtime();
+    let root = RectPx::new(150, 150, 1300, 900);
+    let parent = RectPx::new(230, 260, 800, 400);
+    let button = RectPx::new(320, 320, 280, 120);
+    let sibling = RectPx::new(700, 320, 220, 120);
+    rt.update(|s, tx| {
+        s.crop = None;
+        s.snap_windows = Arc::from([SnapWindow::new(root, move || {
+            vec![
+                ControlBounds {
+                    rect: parent,
+                    parent: None,
+                },
+                ControlBounds {
+                    rect: parent,
+                    parent: Some(0),
+                },
+                ControlBounds {
+                    rect: RectPx::new(300, 300, 340, 170),
+                    parent: None,
+                },
+                ControlBounds {
+                    rect: button,
+                    parent: Some(1),
+                },
+                ControlBounds {
+                    rect: sibling,
+                    parent: Some(1),
+                },
+            ]
+        })]);
+        s.pointer_px = Some((360, 340));
+        s.probe_hover(tx);
+        tx.settle();
+    });
+    for _ in 0..100 {
+        if snap::poll(&mut rt.state, 0., &mut Tx::default()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    rt.frame(0.016);
+    let wheel = |rt: &mut rune::Runtime<EditorSnapshot>, x, dy| {
+        rt.pointer_move(x, 170.);
+        rt.wheel_event(rune::WheelEvent::new(0., dy).at(x, 170.));
+        rt.frame(0.016);
+        rt.state.hover_rect().unwrap()
+    };
+    assert_eq!(rt.state.hover_rect(), Some(button));
+    assert_eq!(wheel(&mut rt, 180., 90.), parent);
+    assert_eq!(wheel(&mut rt, 180., 90.), root);
+    assert_eq!(wheel(&mut rt, 180., 90.), root);
+    assert_eq!(wheel(&mut rt, 180., -90.), parent);
+    assert_eq!(wheel(&mut rt, 360., -90.), sibling);
+    assert_eq!(wheel(&mut rt, 360., 90.), parent);
+    assert!(rt.state.crop.is_none() && rt.state.take_commands().is_empty());
+    press_at(&mut rt, 360., 170.);
+    assert_eq!(rt.state.crop, Some(parent));
+    rt.wheel_event(rune::WheelEvent::new(0., 90.).at(360., 170.));
+    rt.frame(0.016);
+    assert_eq!(rt.state.crop, Some(parent));
+}
+
+#[test]
+fn smart_hover_prefers_foreground_control_tab_picks_window_drag_stays_manual() {
+    let front = RectPx::new(80, 80, 1200, 870);
+    let button = RectPx::new(280, 310, 200, 72);
+    for mode in 0..4 {
+        let mut rt = crop_runtime();
+        rt.update(|s, tx| {
+            s.crop = None;
+            s.snap_windows = Arc::from([
+                SnapWindow::new(front, move || {
+                    vec![
+                        fb_core::ControlBounds {
+                            rect: RectPx::new(110, 110, 800, 380),
+                            parent: None,
+                        },
+                        fb_core::ControlBounds {
+                            rect: button,
+                            parent: Some(0),
+                        },
+                    ]
+                }),
+                SnapWindow::new(RectPx::new(359, 339, 10, 10), Vec::new),
+            ]);
+            s.set_preview_pixels(vec![0xab; 1800 * 1360 * 4]);
+            s.pointer_px = Some((360, 340));
+            s.probe_hover(tx);
+            tx.settle();
+        });
+        for _ in 0..100 {
+            snap::poll(&mut rt.state, 0., &mut Tx::default());
+            if rt.state.hover_rect() == Some(button) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        rt.frame(0.016);
+        assert_eq!(rt.state.hover_rect(), Some(button));
+        assert!(rt.find("loupe-rgb").is_some());
+        assert!(rt.find("editor-toolbar").is_none());
+        if mode == 1 {
+            key(&mut rt.state, Key::Tab, false);
+            assert_eq!(rt.state.hover_rect(), Some(front));
+        }
+        if mode == 2 {
+            rt.pointer_move(180., 170.);
+            rt.pointer_down(180., 170.);
+            rt.pointer_move(260., 215.);
+            rt.pointer_up(260., 215.);
+            rt.frame(0.016);
+            assert_eq!(rt.state.crop, Some(RectPx::new(360, 340, 160, 90)));
+        } else if mode == 3 {
+            key(&mut rt.state, Key::Command('a'), false);
+            assert_eq!(rt.state.crop, Some(RectPx::new(0, 0, 1800, 1360)));
+        } else {
+            press_at(&mut rt, 180., 170.);
+            assert_eq!(rt.state.crop, Some(if mode == 0 { button } else { front }));
+        }
+    }
+}
+
+#[test]
+fn number_tap_uses_crop_coordinates_and_badges_move_without_distortion() {
+    let mut rt = crop_runtime();
+    click_editor(&mut rt, "editor-tool-number");
+    press_at(&mut rt, 220., 190.);
+    let expected = AnnotationStyle::default().number_rect(
+        (240, 180),
+        RectPx::new(0, 0, 1040, 480),
+        rt.state.display_scale_percent,
+    );
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::CommitSelection {
+            rect: rt.state.crop.unwrap(),
+            next: PostSelectAction::ApplyAnnotation {
+                tool: EditorTool::Number,
+                rect: expected
+            }
+        }]
+    );
+    let mut rt = edit_runtime(vec![
+        PreviewAnnotation::new(5, RectPx::new(20, 40, 32, 32))
+            .with_geometry(PreviewGeometry::Number(1)),
+    ]);
+    rt.pointer_down(116., 136.);
+    rt.pointer_move(196., 176.);
+    rt.pointer_up(196., 176.);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::MoveAnnotation(5, 100, 80)]
+    );
+    assert_eq!(rt.state.tool(), EditorTool::Number);
+    assert!(rt.find("number-ring-5").is_some());
+    key(&mut rt.state, Key::Delete, false);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::DeleteAnnotation(5)]
+    );
+    rt.state.cursor = (638, 395);
+    key(&mut rt.state, Key::Text(" ".into()), false);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::ApplyAnnotation {
+            tool: EditorTool::Number,
+            rect: RectPx::new(608, 368, 32, 32)
+        }]
+    );
+}
+
+#[test]
+fn detail_view_keeps_the_first_number_in_place_when_the_crop_is_committed() {
+    let mut s = EditorSnapshot::new(640, 15960, Revision::new(1));
+    s.selecting = true;
+    s.set_screenshot_available(true);
+    s.set_long_crop(RectPx::new(0, 4000, 640, 11960));
+    s.long_position = Some(7980.);
+    let layout = preview::compute_layout(&s, (900., 680.));
+    let source_y = 260. - layout.grid_y;
+    let mut committed = EditorSnapshot::new(640, 11960, Revision::new(2));
+    committed.long_image = true;
+    committed.crop_origin = (0, 4000);
+    committed.set_screenshot_available(true);
+    s.apply_worker_snapshot(committed, &mut Tx::default());
+    let next = preview::compute_layout(&s, (900., 680.));
+    assert_eq!(next.grid_y + source_y - 4000., 260.);
+}
+
+#[test]
+fn tall_page_is_tiled_and_detail_scrolling_keeps_source_coordinates() {
+    let mut s = EditorSnapshot::new(160, 15960, Revision::new(1));
+    s.selecting = true;
+    s.set_screenshot_available(true);
+    s.set_long_crop(RectPx::new(0, 0, 160, 15960));
+    s.set_preview_pixels(vec![166; 160 * 15960 * 4]);
+    assert_eq!(s.preview_tiles.len(), 4);
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    click_editor(&mut rt, "long-view-toggle");
+    rt.wheel_event(rune::WheelEvent::new(0., -11000.).at(450., 320.));
+    rt.frame(0.016);
+    let layout = preview::compute_layout(&rt.state, (900., 680.));
+    assert_eq!(layout.scale, 1.);
+    assert!(layout.grid_y < -10000.);
+    click_editor(&mut rt, "editor-tool-number");
+    press_at(&mut rt, 450., 260.);
+    let [
+        EditorCommand::CommitSelection {
+            next: PostSelectAction::ApplyAnnotation { rect, .. },
+            ..
+        },
+    ] = rt.state.take_commands()[..]
+    else {
+        panic!("missing long-page annotation");
+    };
+    assert_eq!(rect.x, 64);
+    assert_eq!(rect.y, (260. - layout.grid_y).floor() as i32 - 16);
+    rt.state.scrub_pixels_exclusive();
+    assert!(rt.state.preview_tiles.is_empty());
+}
+
+#[test]
+fn bottom_scroll_region_stays_clear_of_the_controls() {
+    let mut s = EditorSnapshot::new(384, 42, Revision::new(1));
+    s.set_screenshot_available(true);
+    s.selecting = true;
+    let source = RectPx::new(720, 990, 384, 42);
+    s.scroll_viewport = Some((source, (1920, 1080)));
+    s.scrolling = Some(ScrollPreview {
+        crop: source,
+        auto_crop: true,
+        automatic: false,
+        upward: false,
+        status: "滚动",
+    });
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (1280., 720.),
+        rune::Env::new(false, 1.5),
+    );
+    rt.frame(0.);
+    assert!(rt.find("scroll-finish").unwrap().1 < 660.);
+    assert!(
+        !rt.hit_regions()
+            .iter()
+            .any(|&[l, t, r, b]| l < 736. && t < 688. && r > 480. && b > 660.)
+    );
+}
+
+#[test]
+fn live_scroll_exposes_only_the_source_and_restores_input_on_auto_or_finish() {
+    let mut s = EditorSnapshot::new(480, 360, Revision::new(1));
+    s.set_screenshot_available(true);
+    s.selecting = true;
+    s.scroll_viewport = Some((RectPx::new(180, 180, 480, 360), (1350, 1020)));
+    s.scrolling = Some(ScrollPreview {
+        crop: RectPx::new(0, 0, 480, 360),
+        auto_crop: true,
+        automatic: false,
+        upward: false,
+        status: "手动",
+    });
+    let mut rt = rune::Runtime::new(
+        s,
+        editor_overlay_view,
+        (900., 680.),
+        rune::Env::new(false, 1.5),
+    );
+    rt.frame(0.);
+    let hit = |rt: &rune::Runtime<EditorSnapshot>, x, y| {
+        rt.hit_regions()
+            .iter()
+            .any(|&[l, t, r, b]| x >= l && x < r && y >= t && y < b)
+    };
+    assert!(rt.state.passes_scroll_input());
+    assert!(!hit(&rt, 200., 220.), "{:?}", rt.hit_regions());
+    for (x, y) in [(80., 200.), (470., 240.), (200., 90.), (200., 400.)] {
+        assert!(hit(&rt, x, y));
+    }
+    rt.wheel_event(rune::WheelEvent::new(0., -90.).at(200., 220.));
+    rt.frame(0.016);
+    assert!(rt.state.take_commands().is_empty());
+    rt.wheel_ended();
+    rt.frame(0.4);
+    rt.update(|s, tx| {
+        s.scroll_input_blocked = true;
+        tx.settle();
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.passes_scroll_input());
+    assert!(hit(&rt, 200., 220.));
+    rt.update(|s, tx| {
+        s.scroll_input_blocked = false;
+        s.scrolling.as_mut().unwrap().automatic = true;
+        tx.settle();
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.passes_scroll_input());
+    assert!(hit(&rt, 200., 220.));
+    rt.wheel_event(rune::WheelEvent::new(0., -90.).at(200., 220.));
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::Scroll(ScrollAction::SetAutomatic(false))]
+    );
+    rt.update(|s, tx| {
+        s.scrolling = None;
+        s.scroll_viewport = None;
+        s.set_long_crop(RectPx::new(0, 0, 480, 360));
+        tx.settle();
+    });
+    rt.frame(0.016);
+    assert!(!rt.state.passes_scroll_input());
+    assert!(rt.find("editor-pixel-grid").is_some());
+}
+
+#[test]
+fn scroll_toolbar_wheel_crop_finish_and_number_work_on_scaled_canvas() {
+    let mut rt = crop_runtime();
+    rt.update(|s, tx| {
+        s.can_scroll = true;
+        tx.settle();
+    });
+    rt.frame(0.016);
+    click_editor(&mut rt, "editor-long-capture");
+    assert_eq!(
+        rt.state.take_commands(),
+        [EditorCommand::Scroll(ScrollAction::Start(
+            rt.state.crop.unwrap()
+        ))]
+    );
+    let make = |revision| {
+        let mut s = EditorSnapshot::new(400, 2400, Revision::new(revision));
+        s.set_screenshot_available(true);
+        s.selecting = true;
+        s.set_preview_pixels(vec![100; 400 * 2400 * 4]);
+        s
+    };
+    let mut active = make(4);
+    let permit = Arc::new(AtomicBool::new(true));
+    active.scroll_permit = Some(permit.clone());
+    let crop = RectPx::new(0, 60, 400, 2300);
+    active.scrolling = Some(ScrollPreview {
+        crop,
+        auto_crop: true,
+        automatic: false,
+        upward: false,
+        status: "滚动",
+    });
+    rt.update(|s, tx| s.apply_worker_snapshot(active, tx));
+    rt.frame(0.016);
+    assert!(rt.find("scroll-preview").is_some());
+    rt.wheel_event(rune::WheelEvent::new(0., -90.).at(450., 320.));
+    rt.frame(0.016);
+    click_editor(&mut rt, "scroll-crop");
+    // The headless runtime has no overlay key hook. Space must not trigger
+    // the crop button again before that hook has a chance to handle it.
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.016);
+    click_editor(&mut rt, "scroll-auto");
+    assert!(permit.load(Ordering::Acquire));
+    click_editor(&mut rt, "scroll-finish");
+    assert!(!permit.load(Ordering::Acquire));
+    assert_eq!(
+        rt.state.take_commands(),
+        [
+            ScrollAction::Step { upward: false },
+            ScrollAction::ToggleCrop,
+            ScrollAction::SetAutomatic(true),
+            ScrollAction::Finish
+        ]
+        .map(EditorCommand::Scroll)
+    );
+    let mut done = make(5);
+    done.set_long_crop(crop);
+    rt.update(|s, tx| s.apply_worker_snapshot(done, tx));
+    rt.frame(0.016);
+    assert_eq!(rt.state.crop_rect(), Some(crop));
+    assert!(rt.find("editor-long-capture").is_none());
+    let (x, y) = rt.find("crop-grip-1").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 10.);
+    rt.pointer_up(x, y + 10.);
+    rt.frame(0.016);
+    let adjusted = rt.state.crop.unwrap();
+    assert!(adjusted.height < crop.height && adjusted.y > crop.y);
+    click_editor(&mut rt, "editor-tool-number");
+    press_at(&mut rt, 450., 300.);
+    assert!(
+        matches!(rt.state.take_commands().as_slice(),[EditorCommand::CommitSelection{rect,next:PostSelectAction::ApplyAnnotation{tool:EditorTool::Number,..}}] if *rect==adjusted)
+    );
+}
+
 fn edit_runtime(marks: Vec<PreviewAnnotation>) -> rune::Runtime<EditorSnapshot> {
     let mut s = EditorSnapshot::new(640, 400, Revision::new(2));
     s.set_screenshot_available(true);

@@ -669,6 +669,7 @@ pub(super) fn draw_annotations(
 ) -> usize {
     let dpi = (scale_percent.max(100) as f32 / 100.0).clamp(1.0, 4.0);
     let mut count = 0;
+    let mut number = 0;
     for annotation in annotations {
         let color = annotation.style.color.rgba();
         let m = annotation.style.thickness.metrics(scale_percent);
@@ -680,6 +681,21 @@ pub(super) fn draw_annotations(
         let font_px = m.font_px as u32;
         let rect = annotation.rect;
         match &annotation.kind {
+            AnnotationKind::Number => {
+                number += 1;
+                let side = rect.width.min(rect.height).min(160) as usize;
+                let pixels = annotation.style.number_pixels(number, side as u32);
+                for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    blend_pixel(
+                        out,
+                        row,
+                        extent,
+                        rect.x + (i % side) as i32,
+                        rect.y + (i / side) as i32,
+                        *p,
+                    );
+                }
+            }
             AnnotationKind::Rectangle => {
                 let right = rect
                     .x

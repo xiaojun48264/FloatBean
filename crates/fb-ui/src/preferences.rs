@@ -835,10 +835,7 @@ fn caption<H: DesktopCommandHandler>() -> El {
                 .on_press(move |s: &mut DesktopAppState<H>, tx: &mut Tx| match i {
                     0 => tx.minimize(),
                     1 => tx.toggle_maximized(),
-                    _ => {
-                        while s.preferences.back() {}
-                        s.close_preferences();
-                    }
+                    _ => s.close_preferences(),
                 }),
         );
     }
@@ -889,6 +886,10 @@ pub(crate) fn view<H: DesktopCommandHandler>(s: &DesktopAppState<H>) -> El {
     let ui = &s.preferences;
     let tabs = settings_tabs(s);
     let mut panel = col().w_full().grow(1.).padding(16.).gap(12.).child(tabs);
+    if s.island_manually_hidden() {
+        panel =
+            panel.child(label("灵动岛已手动隐藏，请从托盘恢复", 13.).key("island-hidden-notice"));
+    }
     if !ui.notice.is_empty() {
         let mut warning = row().w_full().center_y().gap(8.).child(
             label(&ui.notice, 13.)

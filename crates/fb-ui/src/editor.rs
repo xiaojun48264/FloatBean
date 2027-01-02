@@ -19,7 +19,11 @@ mod output;
 pub use output::{DraftCommit, DraftReceipt};
 use output::{Output, PendingDraft};
 mod preview;
+pub(crate) mod scroll;
+pub use scroll::{ScrollAction, ScrollPreview};
 pub(crate) mod save;
+pub(crate) mod snap;
+pub use snap::SnapWindow;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -31,6 +35,7 @@ pub use view::editor_overlay_view;
 pub enum EditorTool {
     /// Idle canvas state; never exposed as a toolbar button.
     Select,
+    Number,
     Rectangle,
     Ellipse,
     Arrow,
@@ -82,6 +87,11 @@ pub enum PostSelectAction {
 /// the worker composite to finish rasterizing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveAnnotation {
+    Number {
+        rect: RectPx,
+        number: usize,
+        style: AnnotationStyle,
+    },
     Ellipse {
         rect: RectPx,
         style: AnnotationStyle,
@@ -122,6 +132,7 @@ pub enum DiscardPrompt {
 /// `EditorSession`, `Composite`, and `SubmissionProtocol` operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
+    Scroll(ScrollAction),
     CommitDraft(DraftCommit),
     ExtractText,
     FinishOcrCopy,
@@ -194,6 +205,7 @@ pub enum EditorCommand {
 /// Geometry in physical crop pixels for picking and manipulating marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewGeometry {
+    Number(usize),
     Rectangle,
     Ellipse,
     Arrow { start: (i32, i32), end: (i32, i32) },
@@ -247,6 +259,7 @@ impl PreviewAnnotation {
     fn tool(&self) -> EditorTool {
         match self.geometry {
             PreviewGeometry::Rectangle => EditorTool::Rectangle,
+            PreviewGeometry::Number(_) => EditorTool::Number,
             PreviewGeometry::Ellipse => EditorTool::Ellipse,
             PreviewGeometry::Text(_) => EditorTool::Text,
             PreviewGeometry::Arrow { .. } => EditorTool::Arrow,
@@ -360,6 +373,23 @@ pub struct EditorSnapshot {
     pub(crate) pending_live_marks: Vec<(Revision, LiveAnnotation)>,
     pub(crate) draft_crop: Option<RectPx>,
     pub(crate) loupe_copied_hex: Option<String>,
+    pub snap_windows: Arc<[SnapWindow]>,
+    pub can_scroll: bool,
+    pub scrolling: Option<ScrollPreview>,
+    /// The original source rectangle and monitor size, independent of the
+    /// dimensions of the stitched thumbnail. Only live capture exposes it.
+    pub scroll_viewport: Option<(RectPx, (u32, u32))>,
+    pub scroll_input_blocked: bool,
+    pub scroll_shield_ready: Option<Arc<AtomicBool>>,
+    pub scroll_permit: Option<Arc<AtomicBool>>,
+    pub scroll_error: Option<&'static str>,
+    pub long_image: bool,
+    window_only: bool,
+    chosen_level: Option<RectPx>,
+    pending_level: Option<((i32, i32), usize)>,
+    level_scroll: f32,
+    waiting_for_controls: bool,
+    down_target: Option<RectPx>,
     pub attached_language: bool,
     pub recognizing: bool,
     pub translating: bool,
@@ -403,6 +433,9 @@ pub struct EditorSnapshot {
     preview_pixel: Option<[u8; 4]>,
     preview_pixels: Arc<[u8]>,
     preview_image: rune::Pixels,
+    preview_tiles: Arc<[scroll::Tile]>,
+    /// Source pixel at the center of the detail viewport, or fit to window.
+    long_position: Option<f32>,
     frozen_backdrop_pixels: Arc<[u8]>,
     frozen_backdrop: Option<((u32, u32), rune::Pixels)>,
     preview_annotations: Vec<PreviewAnnotation>,
@@ -456,6 +489,21 @@ impl EditorSnapshot {
             pending_live_marks: Vec::new(),
             draft_crop: None,
             loupe_copied_hex: None,
+            snap_windows: Arc::default(),
+            can_scroll: false,
+            scrolling: None,
+            scroll_viewport: None,
+            scroll_input_blocked: false,
+            scroll_shield_ready: None,
+            scroll_permit: None,
+            long_image: false,
+            scroll_error: None,
+            window_only: false,
+            chosen_level: None,
+            pending_level: None,
+            level_scroll: 0.,
+            waiting_for_controls: false,
+            down_target: None,
             attached_language: false,
             recognizing: false,
             translating: false,
@@ -492,6 +540,8 @@ impl EditorSnapshot {
             preview_pixel: None,
             preview_pixels: Arc::default(),
             preview_image: rune::Pixels::new(),
+            preview_tiles: Arc::default(),
+            long_position: None,
             frozen_backdrop_pixels: Arc::default(),
             frozen_backdrop: None,
             preview_annotations: Vec::new(),
@@ -557,7 +607,10 @@ impl EditorSnapshot {
                 let resize = mark.style.font_family != style.font_family
                     || mark.style.thickness != style.thickness;
                 mark.style = style;
-                if resize
+                if resize && matches!(mark.geometry, PreviewGeometry::Number(_)) {
+                    mark.rect = style.resize_number(mark.rect, bounds, self.display_scale_percent);
+                    self.selection = mark.rect;
+                } else if resize
                     && let PreviewGeometry::Text(value) = &mark.geometry
                     && !value.is_empty()
                 {
@@ -637,6 +690,7 @@ impl EditorSnapshot {
     }
 
     pub(crate) fn scrub_pixels(&mut self) {
+        self.preview_tiles = Arc::default();
         self.preview_image = rune::Pixels::new();
         self.frozen_backdrop = None;
         if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
@@ -667,6 +721,7 @@ impl EditorSnapshot {
     pub(crate) fn host_mirror(&self) -> Self {
         let mut mirror = self.clone();
         mirror.preview_image = rune::Pixels::new();
+        mirror.preview_tiles = Arc::default();
         mirror.frozen_backdrop = None;
         mirror.frozen_backdrop_pixels = Arc::default();
         mirror
@@ -683,7 +738,11 @@ impl EditorSnapshot {
         let pending_style = self.pending_style_edit;
         let edit_ack = self.processed_request != snapshot.processed_request;
         let same = self.capture_id == snapshot.capture_id && snapshot.screenshot_available();
+        let same_mode = self.scrolling.is_some() == snapshot.scrolling.is_some()
+            && self.long_image == snapshot.long_image;
         let geometry_jumped = !same
+            || !same_mode
+            || self.passes_scroll_input() != snapshot.passes_scroll_input()
             || self.selecting != snapshot.selecting
             || self.preview_extent() != snapshot.preview_extent()
             || self.crop_origin != snapshot.crop_origin;
@@ -691,6 +750,7 @@ impl EditorSnapshot {
             tx.settle();
         }
         let reuse_image = same
+            && same_mode
             && self.selecting == snapshot.selecting
             && self.preview_extent() == snapshot.preview_extent()
             && self.preview_pixels() == snapshot.preview_pixels();
@@ -707,6 +767,7 @@ impl EditorSnapshot {
                 fb_core::zeroize_bytes(buf);
             }
             snapshot.preview_pixels = self.preview_pixels.clone();
+            snapshot.preview_tiles = self.preview_tiles.clone();
             Some(self.preview_image.clone())
         } else if update_in_place {
             let image = self.preview_image.clone();
@@ -716,40 +777,41 @@ impl EditorSnapshot {
         } else {
             None
         };
-        let (frozen_backdrop, frozen_backdrop_pixels) = if !same || snapshot.redactions_committed {
-            if let Some((_, pixels)) = self.frozen_backdrop.take() {
-                pixels.set_shared(0, 0, Arc::default());
-            }
-            if let Some(buf) = Arc::get_mut(&mut self.frozen_backdrop_pixels) {
-                fb_core::zeroize_bytes(buf);
-            }
-            self.frozen_backdrop_pixels = Arc::default();
-            (None, Arc::default())
-        } else if self.selecting && !snapshot.selecting && !self.preview_pixels().is_empty() {
-            // Blank out the selected crop area inside the dimmed fullscreen backdrop so
-            // pre-redaction crop pixels are never retained outside the active composite,
-            // then release & zeroize the full unredacted selecting buffer immediately.
-            let extent = self.preview_extent();
-            let masked = mask_backdrop_crop(
-                extent,
-                self.preview_pixels(),
-                snapshot.crop_origin,
-                snapshot.extent(),
-            );
-            self.preview_image.set_shared(0, 0, Arc::default());
-            self.preview_image = rune::Pixels::new();
-            if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
-                fb_core::zeroize_bytes(buf);
-            }
-            self.preview_pixels = Arc::default();
-            let pixels = rune::Pixels::from_shared(extent.0, extent.1, masked.clone());
-            (Some((extent, pixels)), masked)
-        } else {
-            (
-                self.frozen_backdrop.clone(),
-                self.frozen_backdrop_pixels.clone(),
-            )
-        };
+        let (frozen_backdrop, frozen_backdrop_pixels) =
+            if !same || !same_mode || snapshot.long_image || snapshot.redactions_committed {
+                if let Some((_, pixels)) = self.frozen_backdrop.take() {
+                    pixels.set_shared(0, 0, Arc::default());
+                }
+                if let Some(buf) = Arc::get_mut(&mut self.frozen_backdrop_pixels) {
+                    fb_core::zeroize_bytes(buf);
+                }
+                self.frozen_backdrop_pixels = Arc::default();
+                (None, Arc::default())
+            } else if self.selecting && !snapshot.selecting && !self.preview_pixels().is_empty() {
+                // Blank out the selected crop area inside the dimmed fullscreen backdrop so
+                // pre-redaction crop pixels are never retained outside the active composite,
+                // then release & zeroize the full unredacted selecting buffer immediately.
+                let extent = self.preview_extent();
+                let masked = mask_backdrop_crop(
+                    extent,
+                    self.preview_pixels(),
+                    snapshot.crop_origin,
+                    snapshot.extent(),
+                );
+                self.preview_image.set_shared(0, 0, Arc::default());
+                self.preview_image = rune::Pixels::new();
+                if let Some(buf) = Arc::get_mut(&mut self.preview_pixels) {
+                    fb_core::zeroize_bytes(buf);
+                }
+                self.preview_pixels = Arc::default();
+                let pixels = rune::Pixels::from_shared(extent.0, extent.1, masked.clone());
+                (Some((extent, pixels)), masked)
+            } else {
+                (
+                    self.frozen_backdrop.clone(),
+                    self.frozen_backdrop_pixels.clone(),
+                )
+            };
         if same && snapshot.original.is_some() && snapshot.original == self.original {
             snapshot.correction = std::mem::take(&mut self.correction);
             snapshot.correction_generation = self.correction_generation;
@@ -759,9 +821,20 @@ impl EditorSnapshot {
             fb_core::zeroize_string(&mut self.correction.text);
         }
         if same {
+            if same_mode {
+                let removed = if self.selecting && !snapshot.selecting {
+                    snapshot.crop_origin.1 as f32
+                } else {
+                    0.
+                };
+                snapshot.long_position =
+                    self.long_position.map(|center| (center - removed).max(0.));
+            }
             snapshot.show_text_drawer = self.show_text_drawer;
-            snapshot.pointer_px = self.pointer_px;
-            snapshot.loupe_copied_hex = self.loupe_copied_hex.clone();
+            if same_mode {
+                snapshot.pointer_px = self.pointer_px;
+                snapshot.loupe_copied_hex = self.loupe_copied_hex.clone();
+            }
             snapshot.frozen_backdrop = frozen_backdrop;
             snapshot.frozen_backdrop_pixels = frozen_backdrop_pixels;
             snapshot.discard_prompt = self.discard_prompt;
@@ -783,6 +856,7 @@ impl EditorSnapshot {
         // A translation can advance the output revision without changing the
         // coordinate space of the current gesture or text field.
         let same_canvas = same
+            && same_mode
             && self.selecting == snapshot.selecting
             && self.extent() == snapshot.extent()
             && self.crop_origin == snapshot.crop_origin;
@@ -813,6 +887,12 @@ impl EditorSnapshot {
             }
             snapshot.editing_text = self.editing_text;
             snapshot.down_had_crop = self.down_had_crop;
+            snapshot.down_target = self.down_target;
+            snapshot.window_only = self.window_only;
+            snapshot.chosen_level = self.chosen_level;
+            snapshot.pending_level = self.pending_level;
+            snapshot.level_scroll = self.level_scroll;
+            snapshot.waiting_for_controls = self.waiting_for_controls;
             snapshot.clearing_mark = self.clearing_mark;
             snapshot.drawing_annotation = self.drawing_annotation;
             if target_present || self.mark_drag.is_none() {
@@ -842,7 +922,7 @@ impl EditorSnapshot {
             self.preview_image = image;
         }
         if same {
-            self.tool = tool;
+            self.tool = if same_mode { tool } else { EditorTool::Select };
             self.selected_mark =
                 mark.filter(|id| self.preview_annotations.iter().any(|m| m.id == *id));
             if self.editing_text.is_some() {
@@ -1104,6 +1184,7 @@ impl EditorSnapshot {
             return;
         }
         self.anchor = None;
+        self.scroll_error = None;
         self.set_selection(rect);
         if self.selecting {
             self.crop = Some(rect);
@@ -1136,6 +1217,9 @@ impl EditorSnapshot {
 
     pub fn set_preview_pixels(&mut self, pixels: impl Into<Arc<[u8]>>) {
         self.preview_pixels = pixels.into();
+        if self.long_image {
+            self.preview_tiles = scroll::Tile::split(self.preview_extent(), &self.preview_pixels);
+        }
         self.preview_image = rune::Pixels::from_shared(
             self.preview_extent_width,
             self.preview_extent_height,
@@ -1303,6 +1387,20 @@ impl EditorSnapshot {
     }
 
     fn queue(&self, command: EditorCommand) {
+        if let Some(permit) = &self.scroll_permit
+            && (matches!(
+                command,
+                EditorCommand::Cancel
+                    | EditorCommand::ConfirmDiscard { .. }
+                    | EditorCommand::Scroll(ScrollAction::Finish)
+            ) || (self.scrolling.is_some_and(|p| p.automatic)
+                && matches!(
+                    command,
+                    EditorCommand::Scroll(ScrollAction::SetAutomatic(false))
+                )))
+        {
+            permit.store(false, Ordering::Release);
+        }
         if self.output_pending {
             return;
         }
@@ -1370,6 +1468,18 @@ pub struct PhysicalSelection {
 }
 
 impl PhysicalSelection {
+    // Rune points and viewport sizes are f32. Snap only values within the
+    // round-trip error of an integer boundary, including 4K fractional DPI.
+    fn boundary(point: f32, canvas: f32, pixels: u32) -> f64 {
+        let v = f64::from(point.clamp(0., canvas)) * f64::from(pixels) / f64::from(canvas);
+        let rounded = v.round();
+        if (rounded - v).abs() <= f64::from(f32::EPSILON) * v.max(1.) * 2. {
+            rounded
+        } else {
+            v
+        }
+    }
+
     /// Map canvas-local logical points to a clamped, half-open physical-pixel rectangle.
     /// Coordinates at the right or bottom edge map to the exclusive extent boundary.
     pub fn from_drag(
@@ -1391,16 +1501,12 @@ impl PhysicalSelection {
                 rect: RectPx::new(0, 0, 0, 0),
             };
         }
-        let clamp_x = |point: f32| point.clamp(0.0, canvas_width);
-        let clamp_y = |point: f32| point.clamp(0.0, canvas_height);
-        let sx = clamp_x(start.0).mul_add(source_width as f32 / canvas_width, 0.0);
-        let sy = clamp_y(start.1).mul_add(source_height as f32 / canvas_height, 0.0);
-        let ex = clamp_x(end.0).mul_add(source_width as f32 / canvas_width, 0.0);
-        let ey = clamp_y(end.1).mul_add(source_height as f32 / canvas_height, 0.0);
-        let left = (sx.min(ex) + 1e-4).floor().clamp(0.0, source_width as f32) as i32;
-        let top = (sy.min(ey) + 1e-4).floor().clamp(0.0, source_height as f32) as i32;
-        let right = (sx.max(ex) - 1e-4).ceil().clamp(0.0, source_width as f32) as i32;
-        let bottom = (sy.max(ey) - 1e-4).ceil().clamp(0.0, source_height as f32) as i32;
+        let x = |point| Self::boundary(point, canvas_width, source_width);
+        let y = |point| Self::boundary(point, canvas_height, source_height);
+        let left = x(start.0.min(end.0)).floor() as i32;
+        let top = y(start.1.min(end.1)).floor() as i32;
+        let right = x(start.0.max(end.0)).ceil() as i32;
+        let bottom = y(start.1.max(end.1)).ceil() as i32;
         Self {
             rect: RectPx::new(
                 left,
@@ -1538,7 +1644,13 @@ impl RuneEditorSurface {
     }
 
     pub fn clear(&mut self) {
+        if let Some(permit) = &self.snapshot.scroll_permit {
+            permit.store(false, Ordering::Release);
+        }
         self.hide();
+        if self.snapshot.passes_scroll_input() {
+            self.handle.set_input(rune::OverlayInput::All);
+        }
         self.configured_display = None;
         self.snapshot.scrub_pixels();
         let empty = EditorSnapshot::new(0, 0, Revision::new(0));
@@ -1550,6 +1662,13 @@ impl RuneEditorSurface {
     }
 
     pub fn update_snapshot(&mut self, mut snapshot: EditorSnapshot) {
+        if snapshot.passes_scroll_input() != self.snapshot.passes_scroll_input() {
+            self.handle.set_input(if snapshot.passes_scroll_input() {
+                rune::OverlayInput::Regions
+            } else {
+                rune::OverlayInput::All
+            });
+        }
         if self.snapshot.capture_id == snapshot.capture_id
             && self.snapshot.screenshot_available()
             && snapshot.screenshot_available()
@@ -1567,6 +1686,20 @@ impl RuneEditorSurface {
         self.handle.update(move |state, tx| {
             state.apply_worker_snapshot(snapshot, tx);
         });
+        // A slow Rune frame must not leave a manual input hole open while
+        // the worker starts sending wheel messages underneath it.
+        if let Some(ready) = self.snapshot.scroll_shield_ready.clone() {
+            self.handle.after_presented(move |s, outcome, _| {
+                if outcome.is_presented()
+                    && !s.passes_scroll_input()
+                    && s.scroll_shield_ready
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &ready))
+                {
+                    ready.store(true, Ordering::Release);
+                }
+            });
+        }
     }
 
     pub fn take_commands(&self) -> Vec<EditorCommand> {
@@ -1609,6 +1742,9 @@ pub(crate) fn perform(state: &mut EditorSnapshot, command: EditorCommand, tx: &m
 pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.screenshot_available() {
         return false;
+    }
+    if s.scrolling.is_some() {
+        return scroll::key(s, event);
     }
     if s.output_pending
         || (s.history_pending != 0 && !matches!(event.key, Key::Command('z' | 'y') | Key::Escape))
@@ -1695,6 +1831,22 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
     let step = if event.mods.shift { 10 } else { 1 };
     let (x, y) = s.cursor;
     match &event.key {
+        Key::Tab if s.selecting && s.crop.is_none() && !s.gesture_active() => {
+            s.chosen_level = None;
+            s.pending_level = None;
+            s.level_scroll = 0.;
+            s.window_only = !s.window_only;
+            s.probe_hover(tx);
+            tx.instant();
+        }
+        Key::Command('a') if s.selecting && !s.gesture_active() => {
+            let (w, h) = s.extent();
+            let full = RectPx::new(0, 0, w, h);
+            s.apply_rect(full, tx);
+            if s.intent == CaptureIntent::Translate {
+                s.submit_selection(full);
+            }
+        }
         Key::Text(value)
             if s.selecting
                 && !event.mods.ctrl
@@ -1719,7 +1871,7 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
             s.set_tool(EditorTool::Select);
             s.live_draft = None;
             s.drawing_annotation = false;
-            s.set_status("已取消选区，单击截全屏或重新拖拽框选");
+            s.set_status("已取消选区，单击选取或重新拖拽框选");
             s.selection = RectPx::new(0, 0, 0, 0);
         }
         Key::Enter if s.selecting => {
@@ -1744,7 +1896,18 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
         Key::Command('z') => perform(s, EditorCommand::Undo, tx),
         Key::Command('y') => perform(s, EditorCommand::Redo, tx),
         Key::Text(value) if value == " " => {
-            if let Some((a, b)) = s.anchor {
+            if !s.selecting && s.tool() == EditorTool::Number {
+                let (w, h) = s.extent();
+                s.selected_mark = None;
+                s.apply_rect(
+                    s.annotation_style.number_rect(
+                        s.cursor,
+                        RectPx::new(0, 0, w, h),
+                        s.display_scale_percent,
+                    ),
+                    tx,
+                );
+            } else if let Some((a, b)) = s.anchor {
                 s.apply_rect(
                     RectPx::new(x.min(a), y.min(b), x.abs_diff(a), y.abs_diff(b)),
                     tx,
@@ -1771,17 +1934,35 @@ pub(crate) fn editor_key(s: &mut EditorSnapshot, event: &KeyEvent, tx: &mut Tx) 
                 return true;
             }
             if let Some(rect) = s.crop {
-                let rect = shift_rect(rect, dx, dy, (width, height));
+                let rect = if event.mods.ctrl || event.mods.alt {
+                    let dir = if event.mods.alt { -1 } else { 1 };
+                    preview::resize_rect(
+                        rect,
+                        (dir, dir),
+                        (dx, dy),
+                        RectPx::new(0, 0, width, height),
+                        (1, 1),
+                    )
+                } else {
+                    shift_rect(rect, dx, dy, (width, height))
+                };
                 s.crop = Some(rect);
+                s.scroll_error = None;
                 s.selection = rect;
                 return true;
             }
+            let last = (
+                width.saturating_sub(1) as i32,
+                height.saturating_sub(1) as i32,
+            );
+            let exclusive = i32::from(s.anchor.is_some());
             let (x, y) = (
-                (x + dx).clamp(0, width as i32),
-                (y + dy).clamp(0, height as i32),
+                (x + dx).clamp(0, last.0 + exclusive),
+                (y + dy).clamp(0, last.1 + exclusive),
             );
             s.cursor = (x, y);
-            s.pointer_px = Some((x, y));
+            s.pointer_px = Some((x.min(last.0), y.min(last.1)));
+            s.probe_hover(tx);
             if let Some((a, b)) = s.anchor {
                 s.set_selection(RectPx::new(
                     x.min(a),

@@ -135,7 +135,7 @@ fn translation_card_can_switch_retry_pin_and_close_without_leaking_to_status() {
 #[test]
 fn registered_hotkeys_are_recorded_instead_of_dispatched_only_while_listening() {
     let mut state = DesktopAppState::new(FakeHandler::default());
-    state.open_preferences();
+    state.restore();
     let mut rt = rune::Runtime::new(
         state,
         desktop_view::<FakeHandler>,
@@ -220,18 +220,182 @@ fn failed_dispatch_does_not_toggle_island_surface() {
 }
 
 #[test]
-fn shell_view_contains_product_actions() {
-    let state = DesktopAppState::new(FakeHandler::default());
-    let mut runtime = rune::Runtime::new(
-        state,
+fn tray_and_reopen_show_settings_without_a_launcher_or_status_page() {
+    let mut rt = rune::Runtime::new(
+        DesktopAppState::new(FakeHandler::default()),
         desktop_view::<FakeHandler>,
-        (480.0, 320.0),
+        (520., 660.),
         rune::Env::new(false, 1.0),
     );
-    runtime.frame(0.0);
-    assert!(runtime.find("translate-selection").is_some());
-    assert!(runtime.find("capture-translation").is_some());
-    assert!(runtime.find("open-editor").is_some());
+    rt.frame(0.);
+    assert!(!rt.state.is_visible());
+    for token in [false, true] {
+        rt.update(|s, tx| {
+            if token {
+                assert!(s.prepare_activation());
+            } else {
+                reopen_state(s);
+            }
+            tx.settle();
+        });
+        rt.frame(0.016);
+        assert!(rt.state.is_visible() && rt.state.preferences.open);
+        assert!(rt.find("settings-caption").is_some());
+        assert!(rt.find("island-hotkeys").is_some());
+        for old in [
+            "open-editor",
+            "open-preferences",
+            "open-translation",
+            "ticks",
+            "status",
+        ] {
+            assert!(rt.find(old).is_none(), "unexpected {old}");
+        }
+        let (x, y) = rt.find("island-settings-close").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(!rt.state.is_visible() && !rt.state.preferences.open);
+        assert!(!rt.state.take_quit_requested());
+    }
+}
+
+#[test]
+fn system_close_drops_main_window_restore_intent_and_private_translation() {
+    for translation in [false, true] {
+        let mut s = DesktopAppState::new(FakeHandler::default());
+        if translation {
+            s.view_result();
+            s.panel.edit.text = "private".into();
+        } else {
+            s.restore();
+        }
+        assert!(s.is_visible());
+        assert!(matches!(
+            views::desktop_on_close(&mut s, &mut Tx::default()),
+            rune::CloseResponse::Defer
+        ));
+        assert!(!s.is_visible() && !s.has_main_content() && !s.take_quit_requested());
+        assert!(s.panel.edit.text.is_empty());
+        for visible in [false, true] {
+            s.apply_surface_request(DesktopSurfaceRequest {
+                capture: fb_core::CaptureId::new(1),
+                surface: DesktopSurface::MainWindow,
+                visible,
+                reply: mpsc::sync_channel(1).0,
+            });
+        }
+        assert!(!s.is_visible());
+    }
+}
+
+#[test]
+fn a_hidden_host_does_not_get_reopened_by_a_late_capture_restore() {
+    let mut s = DesktopAppState::new(FakeHandler::default());
+    let bridge = DesktopSurfaceBridge::new();
+    *bridge.main_visible.lock().unwrap() = Some(Arc::new(|| false));
+    s.attach_surface_bridge(bridge);
+    s.restore();
+    for visible in [false, true] {
+        s.apply_surface_request(DesktopSurfaceRequest {
+            capture: fb_core::CaptureId::new(1),
+            surface: DesktopSurface::MainWindow,
+            visible,
+            reply: mpsc::sync_channel(1).0,
+        });
+    }
+    assert!(!s.is_visible());
+}
+
+#[test]
+fn editor_result_temporarily_borrows_the_settings_window() {
+    // Include settings that were already hidden and settings intentionally
+    // left on screen by the capture preference.
+    for (settings_open, on_screen, include) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let mut s = DesktopAppState::new(FakeHandler::default());
+        if settings_open {
+            s.restore();
+        }
+        let bridge = DesktopSurfaceBridge::new();
+        *bridge.main_visible.lock().unwrap() = Some(Arc::new(move || on_screen));
+        s.attach_surface_bridge(bridge);
+        s.preferences.value.capture.hide_windows_during_capture = !include;
+        let main = |visible| DesktopSurfaceRequest {
+            capture: fb_core::CaptureId::new(2),
+            surface: DesktopSurface::MainWindow,
+            visible,
+            reply: mpsc::sync_channel(1).0,
+        };
+        s.apply_surface_request(main(false));
+        let mut snap = EditorSnapshot::new(1, 1, fb_core::Revision::new(1));
+        snap.set_screenshot_available(true);
+        snap.set_original(fb_core::Revision::new(1), "Hello");
+        s.attach_editor(RuneEditorSurface::new(
+            rune::OverlayHandle::pending().1,
+            snap,
+        ));
+        s.show_editor();
+        s.apply_surface_request(main(true));
+        s.editor_snapshot()
+            .unwrap()
+            .queue_command(EditorCommand::OpenResult("Hello".into()));
+        s.drain_commands();
+        assert!(s.is_visible() && s.panel.open && !views::showing_preferences(&s));
+        assert!(views::desktop_on_key(
+            &mut s,
+            &rune::Key::Escape.into(),
+            &mut Tx::default()
+        ));
+        assert!(!s.is_visible() && !s.panel.open && s.editor_visible());
+        s.close_editor();
+        assert_eq!(s.is_visible(), on_screen);
+        assert_eq!(views::showing_preferences(&s), on_screen);
+    }
+}
+
+#[test]
+fn capture_failure_back_and_escape_return_only_to_the_original_view() {
+    for previous in [None, Some("island-settings"), Some("translation-panel")] {
+        for keyboard in [false, true] {
+            let mut s = DesktopAppState::new(FakeHandler::default());
+            match previous {
+                Some("island-settings") => s.restore(),
+                Some(_) => s.view_result(),
+                None => {}
+            }
+            s.report_capture_failure(CaptureFailure {
+                action: ShellAction::CaptureRegion,
+                message: "截图超时".into(),
+            });
+            let mut rt = rune::Runtime::new(
+                s,
+                desktop_view::<FakeHandler>,
+                (520., 660.),
+                rune::Env::new(false, 1.),
+            );
+            rt.on_key = Some(views::desktop_on_key);
+            rt.frame(0.);
+            let (x, y) = rt.find("capture-dismiss").unwrap();
+            if keyboard {
+                rt.key(rune::Key::Escape.into());
+            } else {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            rt.frame(0.016);
+            assert!(rt.state.capture_failure.is_none());
+            assert_eq!(rt.state.is_visible(), previous.is_some());
+            if let Some(key) = previous {
+                assert!(rt.find(key).is_some(), "missing {key}");
+            }
+            assert!(rt.find("open-editor").is_none());
+        }
+    }
 }
 
 #[test]
@@ -300,15 +464,24 @@ fn lock_drops_private_ui_and_unlock_requires_explicit_restore() {
 #[test]
 fn capture_hides_settings_immediately_unless_explicitly_included() {
     let mut state = DesktopAppState::new(FakeHandler::default());
-    state.open_preferences();
+    state.restore();
     let bridge = DesktopSurfaceBridge::new();
     state.attach_surface_bridge(bridge.clone());
     let (wake, ready) = mpsc::channel();
     bridge.set_waker(Arc::new(move || wake.send(()).unwrap()));
     let (send, events) = mpsc::channel();
+    let native_visible = Arc::new(AtomicBool::new(true));
+    let probe = native_visible.clone();
+    *bridge.main_visible.lock().unwrap() = Some(Arc::new(move || {
+        probe.load(std::sync::atomic::Ordering::Acquire)
+    }));
     let event = |name| -> DesktopWake {
         let send = send.clone();
-        Arc::new(move || send.send(name).unwrap())
+        let visible = native_visible.clone();
+        Arc::new(move || {
+            visible.store(name == "show", std::sync::atomic::Ordering::Release);
+            send.send(name).unwrap();
+        })
     };
     state.set_hide_callback(event("hide"));
     state.capture_hide_callback = Some(event("hide_now"));
@@ -329,7 +502,6 @@ fn capture_hides_settings_immediately_unless_explicitly_included() {
     assert!(state.is_visible() && state.preferences.open);
 
     state.preferences.value.capture.hide_windows_during_capture = false;
-    *bridge.main_visible.lock().unwrap() = Some(Arc::new(|| true));
     request(&mut state, DesktopSurface::MainWindow, false);
     request(&mut state, DesktopSurface::Island, false);
     assert!(state.is_visible());
@@ -339,7 +511,6 @@ fn capture_hides_settings_immediately_unless_explicitly_included() {
     assert!(state.hidden.is_empty());
 
     // Other views sharing the same window must still be excluded.
-    *bridge.main_visible.lock().unwrap() = Some(Arc::new(|| false));
     state.confirm = Some(DesktopConfirm::ExitStickers { count: 1 });
     request(&mut state, DesktopSurface::MainWindow, false);
     assert_eq!(events.try_recv().unwrap(), "hide_now");
@@ -352,6 +523,7 @@ fn capture_hides_settings_immediately_unless_explicitly_included() {
 #[test]
 fn only_the_owning_capture_can_restore_a_previously_visible_surface() {
     let mut state = DesktopAppState::new(FakeHandler::default());
+    state.restore();
     let request = |id, visible| DesktopSurfaceRequest {
         capture: fb_core::CaptureId::new(id),
         surface: DesktopSurface::MainWindow,
@@ -435,6 +607,7 @@ fn cancel_drops_the_ui_copy_of_pixels_and_private_text() {
 fn editor_cancel_closes_only_editor_surface_and_dispatches_public_command() {
     let (_, handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
     let mut state = DesktopAppState::new(FakeHandler::default());
+    state.restore();
     state.attach_editor(RuneEditorSurface::new(
         handle,
         EditorSnapshot::new(640, 480, fb_core::Revision::new(2)),
@@ -443,8 +616,41 @@ fn editor_cancel_closes_only_editor_surface_and_dispatches_public_command() {
     assert!(state.editor_visible());
     state.close_editor();
     assert!(!state.editor_visible());
-    assert!(state.is_visible());
+    assert!(state.is_visible() && state.preferences.open);
     assert_eq!(state.handler.editor_commands, [EditorCommand::Cancel]);
+}
+
+#[test]
+fn cancelling_a_background_capture_cannot_reveal_the_main_window() {
+    let mut state = DesktopAppState::new(FakeHandler::default());
+    state.set_show_callback(Arc::new(|| panic!("unexpected main window")));
+    state.attach_editor(RuneEditorSurface::new(
+        rune::OverlayHandle::pending().1,
+        EditorSnapshot::new(120, 80, fb_core::Revision::new(1)),
+    ));
+    let main = |visible| DesktopSurfaceRequest {
+        capture: fb_core::CaptureId::new(4),
+        surface: DesktopSurface::MainWindow,
+        visible,
+        reply: mpsc::sync_channel(1).0,
+    };
+    state.apply_surface_request(main(false));
+    state.show_editor();
+    state.apply_surface_request(main(true));
+    assert!(tray::desktop_on_reopen(
+        &mut state,
+        true,
+        &mut Tx::default()
+    ));
+    assert!(!state.prepare_activation());
+    state.close_editor();
+    assert!(!state.editor_visible() && !state.is_visible() && !state.preferences.open);
+    assert!(
+        state
+            .handler
+            .editor_commands
+            .contains(&EditorCommand::Cancel)
+    );
 }
 
 #[test]
@@ -878,6 +1084,7 @@ fn sticker_exit_and_replace_use_self_drawn_desktop_confirm_dialogs() {
 #[test]
 fn restoring_capture_surfaces_while_editor_is_visible_defers_main_window_and_hidden_island() {
     let mut state = DesktopAppState::new(FakeHandler::default());
+    state.restore();
     let (_, editor_handle) = rune::OverlayHandle::<EditorSnapshot>::pending();
     state.attach_editor(RuneEditorSurface::new(
         editor_handle,

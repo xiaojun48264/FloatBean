@@ -21,10 +21,15 @@ impl MaskColor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnnotationKind {
+    /// Its ordinal is derived from the surviving annotations in insertion order.
+    Number,
     Rectangle,
     Ellipse,
     Arrow,
-    DirectedArrow { start: (i32, i32), end: (i32, i32) },
+    DirectedArrow {
+        start: (i32, i32),
+        end: (i32, i32),
+    },
     Brush,
     Freehand(Vec<(i32, i32)>),
     Text(String),
@@ -372,6 +377,15 @@ impl EditorSession {
         id: u64,
         style: AnnotationStyle,
     ) -> Result<(), EditError> {
+        self.update_annotation_style_at_scale(id, style, 100)
+    }
+
+    pub fn update_annotation_style_at_scale(
+        &mut self,
+        id: u64,
+        style: AnnotationStyle,
+        dpi: u32,
+    ) -> Result<(), EditError> {
         self.ensure_active()?;
         let mark = self
             .annotations
@@ -379,6 +393,13 @@ impl EditorSession {
             .find(|a| a.id == id)
             .ok_or(EditError::OutOfBounds)?;
         if mark.style != style {
+            if mark.kind == AnnotationKind::Number && mark.style.thickness != style.thickness {
+                mark.rect = style.resize_number(
+                    mark.rect,
+                    RectPx::new(0, 0, self.extent.width, self.extent.height),
+                    dpi,
+                );
+            }
             mark.style = style;
             self.commit_edit(InvalidationReason::AnnotationChanged);
         }
